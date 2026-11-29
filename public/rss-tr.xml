@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Sat, 28 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 29 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Vendor Lock-in ve Abstraction Katmanı</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation/vendor-lock-in#2026-11-29</guid>
+      <pubDate>Sun, 29 Nov 2026 06:00:00 +0000</pubDate>
+      <description>LLM geçiş maliyetinin biriktiği yerler, adapter ve capability kontrolüyle kanonik sözleşmenin bunu nasıl sınırladığı, provider çıkışının fiyatı ve testi.</description>
+    </item>
     <item>
       <title>Model Versiyonlama, Deprecation ve Migration</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/</link>

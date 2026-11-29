@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Sat, 28 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 29 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Vendor Lock-in and the Abstraction Layer</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation/vendor-lock-in#2026-11-29</guid>
+      <pubDate>Sun, 29 Nov 2026 06:00:00 +0000</pubDate>
+      <description>Where LLM switching cost accumulates, how a canonical contract with adapters and capability checks contains it, and how to price and test a provider exit.</description>
+    </item>
     <item>
       <title>Model Versioning, Deprecation, and Migration</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/</link>

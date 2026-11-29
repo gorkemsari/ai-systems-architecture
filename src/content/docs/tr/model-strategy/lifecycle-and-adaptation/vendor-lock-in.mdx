@@ -1,3 +1,244 @@
 ---
 title: Vendor Lock-in ve Abstraction Katmanı
+description: LLM geçiş maliyetinin biriktiği yerler, adapter ve capability kontrolüyle kanonik sözleşmenin bunu nasıl sınırladığı, provider çıkışının fiyatı ve testi.
+lastUpdated: 2026-11-29
 ---
+
+Vendor lock-in, bir provider'dan ayrılmanın mühendislik süresi, takvim süresi, kalite riski ve sözleşmesel yükümlülük olarak ölçülen maliyetidir. Bir LLM sisteminde bu maliyet, ekiplerin genellikle baktığı yerde değildir. Wire protocol, yani istemcinin gönderip aldığı JSON, değiştirilmesi en ucuz kısımdır. Pahalı kısımlar başka yerdedir: bir modelin alışkanlıklarına göre ayarlanmış prompt'lar, sistemin geri kalanının artık varsaydığı tool ve structured output davranışı, provider tarafında saklanan konuşma durumu ve dosyalar, tek bir provider'ın modellerinden türetilmiş embedding'ler ve fine-tune'lar, tek bir judge'a göre kalibre edilmiş bir eval suite ve müzakeresi bir çeyrek süren bir veri işleme sözleşmesi.
+
+Abstraction katmanı, bu maliyetin kodda yaşayan kısmına verilen mimari cevaptır: uygulama bileşenlerinin çağırdığı, provider'dan bağımsız iç bir sözleşme ve her provider için bu sözleşmeyi o provider'ın API'sine, yanıtı da geri sözleşmeye çeviren bir adapter. Çözdüğü problem somuttur. Bu katman olmadan provider SDK tipleri her bileşene sızar, bir geçiş her çağrı noktasına dokunmayı gerektirir ve zorunlu bir çıkış (bir retirement, bir fiyat değişikliği, bir politika değişikliği, bölgesel bir kesinti, bir regülatörün sorusu) başkasının belirlediği bir son tarihe karşı yeniden yazıma dönüşür.
+
+Temel trade-off sözleşmenin kalınlığıdır. Yalnızca her provider'ın desteklediği şeyleri sunan bir sözleşme tamamen taşınabilirdir, ama çoğu zaman provider'ı seçme gerekçesi olan özellikleri engeller: prompt caching kontrolleri, genişletilmiş reasoning ayarları, citation'lar, provider'ın barındırdığı tool'lar. Her şeyi olduğu gibi geçiren bir sözleşme rahattır ve yalnızca adı taşınabilirdir. Bu sayfanın önerdiği tasarım ikisinin arasındadır: her adapter'ın uyması gereken kanonik bir çekirdek, provider'a özgü özellikler için tipli extension'lar ve extension'ların nerede kullanıldığının açık bir kaydı. Böylece geçiş maliyeti sürpriz değil, bilinen bir sayı olur. İkinci trade-off, hiçbir abstraction'ın davranışsal bağımlılığı ortadan kaldırmamasıdır. Bir geçiş her prompt'un yeniden ayarlanmasını ve yeniden değerlendirilmesini yine gerektirir; bu maliyeti öngörülebilir kılan yalnızca bakımı yapılan bir eval suite ve önceden test edilmiş bir ikincil provider'dır.
+
+## LLM Sisteminde Geçiş Maliyeti Nerede Birikir
+
+Geçiş maliyeti, bir bileşenin başka bir provider üzerinde çalışabilmesi için değişmesi, yeniden inşa edilmesi ya da yeniden onaylanması gereken her şeyin toplamıdır. Katmanlar halinde birikir ve her katmanın sahibi de çaresi de farklıdır.
+
+```mermaid
+flowchart TD
+    APP["Application components"] --> WIRE["Wire protocol: request and response shapes, SDK types"]
+    APP --> BEH["Behavioral coupling: prompts, few-shot examples, parsing assumptions"]
+    APP --> SEM["Semantics: tool calling, structured output, streaming events, errors"]
+    APP --> ST["Provider-side state: threads, files, vector stores, stored responses"]
+    APP --> DER["Derived artifacts: embeddings, fine-tunes, cached outputs"]
+    APP --> EV["Evaluation coupling: judge model, calibrated thresholds"]
+    APP --> COM["Commercial coupling: committed spend, provisioned capacity, approvals"]
+    WIRE --> R1["Removed by adapters"]
+    SEM --> R2["Reduced by canonical contract, not removed"]
+    BEH --> R3["Only re-tuning and re-evaluation remove it"]
+    ST --> R4["Avoided by keeping state on your side"]
+    DER --> R5["Rebuilt: re-embed, retrain"]
+    EV --> R3
+    COM --> R6["Contract and procurement terms"]
+```
+*Bağımlılığın yedi katmanı ve her birini neyin ortadan kaldırdığı. Abstraction katmanı listenin üst kısmını ele alır; gerçek bir çıkışın maliyetinin büyük kısmı ise daha aşağıdadır.*
+
+Wire protocol katmanı, bir adapter'ın tamamen ortadan kaldırdığı katmandır. Mesaj dizileri, rol adları, content part biçimleri ve yanıt zarfları provider'dan provider'a değişir, ama farklar mekaniktir ve test edilebilir. Problem yalnızca bundan ibaret olsaydı bir uyumluluk katmanı yeterdi.
+
+Semantik katman, aynı adın farklı anlamlara geldiği yerdir. Tool calling her yerde aynı yapıya sahiptir (model bir fonksiyon adı ve argümanlar üretir, istemci çalıştırır ve sonucu döndürür; [Tool Calling Mekanikleri](/ai-systems-architecture/tr/agents/tools-and-protocols/tool-calling/) sayfası bunu anlatır), ama belirli bir tool'u zorlamak, tool'ları paralel çalıştırmak, katı bir argüman şeması uygulatmak ve bir tool hatasını temsil etmek hem destek hem davranış açısından farklılaşır. Structured output, bir JSON Schema'ya karşı constrained decoding'den talimata en iyi çabayla uymaya kadar uzanır ve şema dilinin farklı alt kümelerine uyulur; [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfası bunu açıklar. Streaming event tipleri, finish reason'lar, usage alanları (cache'lenmiş input token'ları, reasoning token'ları) ve hata kodları da farklıdır. Kanonik bir sözleşme bu kavramları bir kez adlandırabilir, ama bir provider'ı sahip olmadığı bir özelliği desteklemeye zorlayamaz.
+
+Davranışsal katman en büyük katmandır ve hiçbir kod onu ortadan kaldırmaz. Bir prompt, tek bir modelin eğilimlerine göre ayarlanır: modelin bir formata uyması için gereken vurgu, alışkanlıklarından birini düzelten örnekler, zayıflıklarından birini dolaşan talimat sırası. Değiştirilmeden başka bir modele taşınan aynı prompt farklı bir programdır. Bir modelin tipik çıktı uzunluğu, ifade biçimi ya da reddetme üslubu etrafında kurulmuş downstream parser'lar da aynı şekilde bağımlıdır.
+
+Provider tarafındaki durum, en sık kazara oluşturulan katmandır. Konuşmaları, dosyaları, assistant'ları ya da vector store'ları provider tarafında saklayan API'ler ilk entegrasyonu kısaltır, çıkışı uzatır. Belgelenmiş örnek OpenAI'ın Assistants API'sidir: Responses API lehine deprecate edildi ve 26 Ağustos 2026'da kapatıldı. Migration rehberi assistant'ları istek konfigürasyonuna, thread'leri Conversations'a, run'ları Responses'a eşler ve eski okuma çağrıları artık çalışmadığı için thread verisinin müşterinin kendi sakladığı mesajlardan taşınması gerektiğini belirtir (OpenAI migration rehberi, Kasım 2026 itibarıyla). Ders geneldir: yalnızca provider'ın API'si içinde yaşayan durum, API giderken onunla gider ve onu taşımak sizin projenizdir.
+
+Türetilmiş artefaktlar onları üreten modele bağlıdır. İki embedding modelinin ürettiği vektörler karşılaştırılamaz; dolayısıyla embedding provider'ını değiştirmek korpusu yeniden embed etmek demektir. Bu maliyet [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında ele alınır. Bir fine-tune tek bir provider'ın base modeline bağlıdır ve hosted bir platformdan genellikle dışa aktarılamaz; bu yüzden taşınabilir varlık ağırlıkları değil, eğitim verisi ve eval setidir. Bkz. [Fine-Tuning ve Distillation: Entegrasyon Perspektifi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/finetuning-distillation/). Değerlendirme bağımlılığı en ince olanıdır: aynı provider'dan gelen, eşikleri o provider'ın çıktılarıyla kalibre edilmiş bir LLM judge, bir rakibin üslubunu görev kalitesiyle ilgisi olmayan sebeplerle daha düşük puanlayabilir.
+
+Ticari bağımlılık tamamen kodun dışındadır. Taahhütlü harcama anlaşmaları, rezerve ya da provisioned kapasite, kurumsal veri işleme koşulları, data residency onayları ve yeni bir veri işleyicinin güvenlik incelemesi haftalar ya da aylarla ölçülen hazırlık süreleri gerektirir. Regüle bir kurumda ikinci bir provider'ı devreye almak çoğu zaman bir çıkış planının en uzun kalemidir.
+
+### Tasarımla Taşınabilir, Emekle Taşınabilir
+
+Sayfanın geri kalanını düzenleyen ayrım, tasarımla ortadan kaldırılabilen geçiş maliyeti ile yalnızca önceden ödenebilen geçiş maliyeti arasındadır. Wire format, hata eşlemesi ve provider tarafındaki durum tasarımla taşınabilirdir: bir adapter ve durumu kendi tarafınızda tutma kuralı bunları kalıcı olarak ucuzlatır. Davranışsal bağımlılık, türetilmiş artefaktlar, değerlendirme bağımlılığı ve ticari bağımlılık ise emekle taşınabilirdir: bunları taşımanın maliyeti mimari ne olursa olsun vardır ve tek seçim, bu maliyetin test edilmiş bir ikincil provider'ın bakımıyla sürekli olarak mı, yoksa zorunlu bir çıkış sırasında bir seferde mi ödeneceğidir. Lock-in'in çözümü olarak sunulan bir abstraction katmanı birinci kategoriyi çözer, ikincisini gizler.
+
+## Abstraction Katmanı: Kanonik Sözleşme, Adapter'lar ve Capability Kontrolleri
+
+Desen, Distributed Systems Handbook'un [Bozulma Önleme Katmanı (ACL)](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/structural-patterns/anti-corruption-layer/) olarak anlattığı desendir: dış bir dünya modelinin sizin modelinize sızmasını engelleyen bir çeviri sınırı. LLM'lere özgü olan, iç modelin neleri içermesi gerektiği ve katmanın yalnızca bazı provider'larda bulunan özellikleri nasıl ele aldığıdır.
+
+Kanonik istek, konuşmayı tipli mesajlar (sistem talimatları, kullanıcı ve assistant turları, tool sonuçları) ve tipli content part'lar (metin, görsel, doküman) olarak taşır; ayrıca JSON Schema ile tool tanımlarını, isteğe bağlı bir çıktı şemasını ve provider parametreleri yerine üretim niyetini içerir: bir çıktı token bütçesi, bir reasoning effort seviyesi, bir sampling modu. Niyeti ifade etmek, her adapter'ın bunu o provider'ın sunduğu karşılığa eşlemesine ve karşılığı olmayan bir eşlemeyi katmanın reddetmesine imkân verir. Kanonik yanıt içeriği, argümanlarıyla tool call'ları, sabit bir iç listeden gelen bir finish reason'ı (tamamlandı, uzunluk sınırı, tool call, içerik filtrelendi, reddedildi), input, cache'lenmiş input, output ve reasoning token'larına ayrılmış usage'ı, provider'ın gerçekte döndürdüğü model tanımlayıcısını ve provider bildiriyorsa işlem bölgesini taşır. Hatalar, retry ve fallback mantığının üzerinde işlem yapabileceği bir iç sınıflandırmaya eşlenir: rate-limited, overloaded, context çok uzun, geçersiz istek, içerik engellendi, kimlik doğrulama, bilinmeyen.
+
+Katmanı güvenli kılan bileşen capability registry'dir. Her route hedefi (provider, model snapshot'ı, deployment) hangi kanonik özellikleri nasıl desteklediğini beyan eder: katı structured output, zorlanmış tool seçimi, paralel tool call'lar, görsel ve doküman girdileri, prompt caching, reasoning kontrolleri, logprobs, en fazla context ve çıktı uzunluğu. Her route da hangi özellikleri gerektirdiğini beyan eder. Katman ikisini, bir route ya da fallback zinciri tanımlanırken konfigürasyon zamanında ve isteğe bağlı özellikler için istek zamanında yeniden karşılaştırır. Uyumsuzluk bir hatadır; asla sessizce düşürülmez.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Component
+    participant L as Abstraction layer
+    participant K as Capability registry
+    participant A as Adapter for provider B
+    participant P as Provider B
+    C->>L: canonical request, route invoice-extract
+    L->>K: requires strict schema, document input, 4k output
+    K-->>L: target B supports all three
+    L->>A: canonical request plus target
+    A->>A: map messages, schema, effort to B parameters
+    A->>P: native API call
+    P-->>A: native response or native error
+    A->>A: normalize content, finish reason, usage, error class
+    A-->>L: canonical response, returned model id
+    L-->>C: canonical response
+    L->>L: emit span with provider, model id, usage, extension use
+```
+*Katmandan geçen bir istek. 2-3. adımlardaki capability kontrolü herhangi bir provider çağrılmadan önce çalışır; 8. adımdaki normalizasyon ise metrikleri, retry'ları ve maliyet atfını provider'dan bağımsız kılan adımdır.*
+
+Taşınabilirlik 2. adımda uygulatılır. Route'un fallback hedefi katı bir şemaya uyamıyorsa sorun, fallback'in JSON bekleyen bir parser'a serbest metin döndürdüğü kesinti gününde değil, fallback zinciri konfigüre edilirken ortaya çıkar. 8. adım en az 5. adım kadar önemlidir. İstekleri özenle çeviren ama native yanıtları olduğu gibi geçiren bir katman, usage, finish reason ve hata tüketicilerinin hepsini provider'a bağımlı bırakır; o zaman maliyet atfı, retry politikası ve dashboard'lar çıkış anında yeniden yazılmak zorunda kalır. 11. adım trace'i provider'dan bağımsız bir biçimde kaydeder; [OpenTelemetry GenAI Semantic Conventions](/ai-systems-architecture/tr/llmops/observability/otel-genai/) tam da bunun için tasarlanmıştır.
+
+Katman process içinde, her servisin bağladığı bir kütüphane olarak ya da process dışında, paylaşılan bir gateway'de yaşayabilir. Sözleşme aynıdır; gateway merkezi credential yönetimi, kotalar, caching ve telemetri ekler ve [LLM Gateway Deseni](/ai-systems-architecture/tr/platform/ai-gateway/llm-gateway/) sayfasında ele alınır. Bu sayfa sözleşmeyle ilgilidir, çünkü nerede çalışırsa çalışsın taşınabilirliği belirleyen sözleşmedir.
+
+### En Küçük Ortak Payda ve Tipli Extension'lar
+
+Pratikte üç tasarım görülür. Katı bir en küçük ortak payda sözleşmesi yalnızca desteklenen her provider'da bulunan özellikleri sunar. Dürüsttür ve her route'u değiştirilebilir tutar, ama ekipleri maliyeti ya da kaliteyi kayda değer biçimde değiştiren provider özelliklerinden vazgeçmeye zorlar; bu özelliklere ihtiyaç duyan ekipler katmanı atlar ve lock-in'i herhangi bir envanterin dışında yeniden yaratır. Pass-through bir sözleşme ise rastgele provider parametrelerini tipsiz bir torbada kabul eder. Rahattır ve geçiş maliyetini görünmez kılar: kod her provider'a karşı derlenir, yalnızca birine karşı çalışır.
+
+Üçüncü tasarım, kanonik bir çekirdek artı tipli extension'lardır. Çekirdek, her adapter'ın uygulaması gereken kümedir. Extension ise bazı hedeflerin desteklediği, adı konmuş ve şemayla kontrol edilen bir özelliktir; örneğin bir prompt cache breakpoint'i, provider'ın barındırdığı bir arama tool'u ya da bir citation modu. Bir extension kullanan route bunu beyan eder, capability registry hangi hedeflerin ona uyduğunu bilir ve route onsuz ne yapılacağını da beyan etmedikçe (cache ipucunu düşürmek güvenlidir, citation'ları düşürmek değildir) katman o extension'ı desteklemeyen bir fallback hedefini konfigüre etmeyi reddeder. Extension envanteri, yani hangi route'un hangi extension'ları kullandığı, lock-in defterine dönüşür: bir provider kaybedildiğinde yeniden tasarlanması gerekecek şeylerin listesi.
+
+:::tip[Extension envanterini lock-in defteri olarak tutun]
+Route başına kullanılan extension listesini görüşmelerden değil, konfigürasyondan üretin ve bir route oluşturulduğunda ve her provider incelemesinde gözden geçirin. Her kayıt bir karardır: özelliğin ölçülmüş faydası (tasarruf edilen maliyet, kazanılan kalite) ile kaldırılmasının gerektireceği iş karşılaştırılır. Kimsenin bir sayıyla gerekçelendiremediği bir extension, varsayılan olarak üstlenilmiş lock-in'dir.
+:::
+
+### Adapter'ı Küçülten Standartlar ve Kütüphaneler
+
+Yazılması gereken adapter kodunu azaltan birkaç arayüz vardır ve her birinde bir isteği kabul etmekle ona uymak arasında bir boşluk bulunur.
+
+OpenAI Chat Completions istek biçimi, birçok provider'ın, proxy'nin ve açık kaynak sunucunun kabul ettiği fiilî bir wire format haline geldi. Kabul kısmidir. Örneğin Anthropic, OpenAI SDK uyumluluk katmanını uzun vadeli bir production çözümü olarak değil, öncelikle model yeteneklerini test etmek ve karşılaştırmak için tasarlanmış olarak belgeler; tool şemalarındaki `strict`, `seed`, `logprobs` ve `reasoning_effort` dahil çeşitli alanları yok sayar, 1 dışındaki `n` değerlerini reddeder, tüm system ve developer mesajlarını tek bir üst seviye system prompt'ta birleştirir ve uyumluluk yolu üzerinden prompt caching'i desteklemez (Anthropic dokümantasyonu, Kasım 2026 itibarıyla). Amazon Bedrock'un Converse API'si, Bedrock'taki mesaj destekleyen modellerde tek bir mesaj tabanlı arayüz sunar ve modele özgü parametreler `additionalModelRequestFields` içinde geçirilir (AWS dokümantasyonu, Kasım 2026 itibarıyla); bu kaçış kapısı o sözleşmenin extension mekanizmasıdır ve onu kullanan kod arkasındaki modele bağlıdır. Open Responses, OpenAI'ın Ocak 2026'da Hugging Face, OpenRouter, Vercel ve vLLM gibi ortaklarla yayımladığı, OpenAI Responses API'sine dayanan açık bir spesifikasyondur; bir Linux Foundation kuruluşu olan LF Projects altında bir seri olarak barındırılır ve bir kabul test paketiyle gelir (InfoQ, Şubat 2026; openresponses.org, Kasım 2026 itibarıyla). Henüz gençtir ve büyük kapalı provider'ların native API'lerinde benimsenme durumu varsayılmamalı, kontrol edilmelidir.
+
+Tool'lar tarafında Model Context Protocol, tool implementasyonlarını modeli çağıran istemciden ayırır; böylece model değiştiğinde tool server'larının yeniden yazılması gerekmez. [Birlikte Çalışabilirlik Protokolleri: MCP ve A2A](/ai-systems-architecture/tr/agents/tools-and-protocols/mcp-a2a/) sayfası bunu ele alır. Tek bir kanonik formatı onlarca provider'a eşleyen açık kaynak çeviri kütüphaneleri ve proxy'ler de adapter kodundan tasarruf ettirir, ama kendi bağımlılıklarını getirir: kendi kanonik formatları, kendi release temposu ve kendi tedarik zinciri riskleri. Bu risk [AI Tedarik Zinciri Güvenliği](/ai-systems-architecture/tr/security/defenses/supply-chain/) sayfasında tartışılır.
+
+:::caution[Uyumlu, kabul edildi demektir; uyuldu demek değildir]
+OpenAI biçimli bir isteği kabul eden bir provider endpoint'i, bileşenin dayandığı bir parametreyi, örneğin katı bir tool şemasını ya da bir seed'i yok sayıp 200 döndürebilir. İstek başarılı olur ve garanti ortadan kalkar. Bir route'un dayandığı her parametreyi zincirdeki her hedefe karşı test edin ve hedefin yok saydığı belgelenmiş her parametreyi adapter'ın iletmesini değil, reddetmesini sağlayın.
+:::
+
+## Davranışsal Taşınabilirlik: Hiçbir Adapter'ın Kaldıramadığı Kısım
+
+Provider'ı değiştirilmiş bir sistem, aynı kanonik isteği farklı bir modelden geçirir. [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındaki migration prosedürünün bir snapshot değişikliği için istediği her şey burada da geçerlidir, yalnızca farklar daha büyüktür: farklı bir tokenizer token sayılarını ve context'e sığmayı değiştirir, farklı bir model ailesi çıktı uzunluğunu, reddetme sınırlarını, biçimlendirme alışkanlıklarını ve tool calling üslubunu değiştirir ve prompt'un taşınması gerekir. Bu yüzden taşınabilir varlık prompt değil, route paketidir (prompt versiyonu, model hedefi, parametreler, şemalar) ve onunla birlikte bileşen için doğrunun ne olduğunu tanımlayan eval suite'tir. İyi bir golden set'e ve eşleştirilmiş değerlendirme araçlarına sahip bir ekip bir bileşeni günler içinde taşıyabilir; yalnızca prompt'lara sahip bir ekip ise bileşenin ne yapması gerektiğini yeniden keşfetmek zorunda kalır.
+
+Davranışsal taşınabilirliğin pratik ölçüsü, bileşen başına bir taşınabilirlik oranıdır: ikincil hedefin, prompt'u taşınmış ve ayarlanmış halde, bileşenin kendi eval seti üzerindeki skorunun birincil hedefin skoruna oranı. Bakımı yapılan bir ikincil prompt üzerinde geçen çeyrek ölçülmüş bir oran, çıkış hakkında bir olgudur; hiç ölçülmemiş bir oran ise bir umuttur. Oranı güncel tutmak, eval suite'i ikincil hedefe karşı bir takvime göre ve birincil prompt'taki her değişiklikte çalıştırmak demektir; bu da eval token'larına ve biraz prompt bakımına mal olur. Bu sürekli maliyet, sigortanın primidir.
+
+```mermaid
+quadrantChart
+    title Lock-in surfaces by switching cost and feature value
+    x-axis Low switching cost --> High switching cost
+    y-axis Low feature value --> High feature value
+    quadrant-1 Use and budget the exit
+    quadrant-2 Use freely
+    quadrant-3 Remove needless coupling
+    quadrant-4 Avoid or isolate
+    Wire format: [0.1, 0.3]
+    Error codes: [0.2, 0.2]
+    Prompt caching hints: [0.25, 0.75]
+    Strict structured output: [0.45, 0.8]
+    Tuned prompts: [0.7, 0.85]
+    Provider-hosted tools: [0.65, 0.55]
+    Server-side threads: [0.8, 0.35]
+    Hosted fine-tune: [0.9, 0.7]
+```
+*Yaygın lock-in yüzeylerinin temsili konumları. Sağ alt çeyrek, terk etmesi pahalı olup karşılığında az şey kazandıran bağımlılığı içerir; tasarım kurallarının ilk karşılığını verdiği yer burasıdır.*
+
+Çeyrek grafiği defteri kararlara dönüştürür. Üst yarıdaki özellikler kullanılmaya değerdir; sağdakiler ise bütçelenmesi gereken bir çıkış maliyeti taşır. Prompt caching ipuçları soldadır, çünkü başka bir provider'da bunları düşürmek doğruluğa değil paraya mal olur. Sunucu tarafındaki thread'ler sağ alttadır, çünkü konuşmayı kendi tarafınızda saklamak birkaç günlük iştir ve bütün bir çıkış işi sınıfını ortadan kaldırır; bu yüzden konuşma geçmişinin kayıt sistemi uygulama olmalıdır. Bu geçmişin her isteğe nasıl yerleştirildiği [Konuşma Context Yönetimi](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/) sayfasında ele alınır. Hosted bir fine-tune en sağdadır, çünkü ağırlıkları platformda kalır; çare, eğitim verisini, tarifini ve eval'ini taşınabilir tutmaktır. Konumlar tipik bir bileşen için yapılmış yargılardır ve her sistem için yeniden yerleştirilmelidir.
+
+### Hesaplamalı Örnek: Çıkışın Fiyatını Belirlemek
+
+Temsili olarak, bir bankanın tek bir hosted provider üzerinde 12 LLM bileşeni çalıştırdığını ve mimari incelemenin bir çıkışın neye mal olacağını sorduğunu varsayın. Ekip, son migration'ında gerçekten yaptığı işten yola çıkarak bileşen başına mühendis-gün cinsinden tahmin yapar. Abstraction katmanı yokken provider SDK çağrıları her servise dağılmıştır: bileşen başına 15 mühendis-gün kod değişikliği, artı prompt'u taşımak, ayarlamak ve eşleştirilmiş değerlendirmeyi çalıştırmak için 10 gün; bileşen başına 25, toplamda 300 gün. Abstraction katmanıyla kod değişikliği bileşen başına 2 güne iner (bir route hedefi eklemek ya da değiştirmek ve extension kullanımlarını düzeltmek); böylece soğuk bir çıkış 12 çarpı 12, yani 144 gün tutar. Sıcak bir ikincil provider'la, yani her bileşenin prompt'u ikinci bir provider'a önceden taşınmış ve üç ayda bir değerlendiriliyorken, bir çıkış 2 gün kod ve yaklaşık 3 gün son ayar ve yeniden değerlendirme ister; toplamda 60 gün. Tüm sayılar temsilidir.
+
+Sürekli maliyetler ters yönde farklılaşır. Katmanın kurulmasının 40 mühendis-gün, bakımının yılda 24 gün tuttuğunu varsayın. Sıcak ikincil provider, prompt bakımı ve inceleme için bileşen başına çeyrekte yaklaşık bir gün, yani yılda 48 gün ekler; bunun üzerine eval token'ları gelir: 12 bileşen, eval başına 2.000 öğe, yılda 4 çalıştırma, judge çağrıları dahil öğe başına varsayılan 1 sent; yılda yaklaşık 960 dolar, yani ihmal edilebilir. Bir model ailesinin retirement'ı, bir fiyat ya da politika değişikliği veya bir regülasyon bulgusu yüzünden yılda %15 olasılıkla bir çıkışın zorunlu hale geldiğini varsayın. Beklenen yıllık mühendislik maliyeti katman yokken 0,15 çarpı 300, yani 45 gün; katmanla 24 artı 0,15 çarpı 144, yani yaklaşık 46 gün; sıcak ikincil provider'la 24 artı 48 artı 0,15 çarpı 60, yani 81 gündür. Beklenen mühendis-gün açısından katman ancak başa baş gelir ve sıcak ikincil provider en pahalı seçenektir.
+
+Takvim süresi fiyatlandığında hesap değişir. Çıkış üzerinde beş mühendisin çalışabileceğini ve ikinci provider'la henüz sözleşme yapılmadığını, satın alma ve güvenlik onboarding'inin 90 gün sürdüğünü varsayın. Katman yokken beş mühendis için 300 günlük iş 60 iş günü, yani yaklaşık 12 haftadır ve 90 günlük onboarding'le paralel yürür; çıkış en iyi ihtimalle yaklaşık 90 günde tamamlanır. Zorunlu çıkış 60 günlük bir bildirimle gelirse bileşenler yaklaşık 30 gün boyunca kapalı ya da degrade kalır. Sözleşmesi yapılmış ve onaylanmış sıcak bir ikincil provider'la, beş mühendis için 60 günlük iş 12 iş günüdür; üç haftanın altında ve bildirim süresinin içindedir. Etkilenen servislerin bir gün kullanılamamasının işletmeye, örneğin, 20 mühendis-gün eşdeğerine mal olduğunu varsayarsak, 30 günlük bir boşluk 600'e mal olur ve 0,15 çarpı 600 yılda 90 günlük beklenen kayıp ekler. Katmansız seçenek artık yılda 45 artı 90, yani 135 gün tutar. Yalnızca katman seçeneği daha iyi değildir: 144 günlük işi yaklaşık altı hafta sürer, ama çıkış yine 90 günlük onboarding'i bekler; dolayısıyla aynı 30 günlük boşluğu taşır ve yaklaşık 136'ya mal olur. 81 ile sıcak ikincil provider artık en ucuz seçenektir. Sayıların desteklediği sonuç "abstraction kazandırır" ifadesinden daha dardır: abstraction katmanı esas olarak diğer her migration'ı ucuzlatarak kazandırır; sıcak ikincil provider ise çıkış son tarihi soğuk çıkış yolundan kısa olduğunda kazandırır ve bu yolun uzunluğunu genellikle kod değil satın alma süreci belirler.
+
+## Taşınabilirlik Stratejilerinin Karşılaştırması
+
+| Strateji | Kod geçiş maliyeti | Davranışsal geçiş maliyeti | Provider özelliklerine erişim | Sürekli maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Her serviste native SDK | Yüksek, her çağrı noktası | Tam yeniden ayar ve eval | Tam | Yok | Çıkış son tarihi olmayan prototipler ve tek bileşenli sistemler |
+| İnce iç arayüz, process içinde | Çekirdek özellikler için düşük | Tam yeniden ayar ve eval | Plansız eklemelerle | Düşük | Az bileşenli ve tek provider'lı küçük ekipler |
+| Katı en küçük ortak payda katmanı | En düşük | Tam yeniden ayar ve eval | Yalnızca ortak özellikler | Orta | Aktif kullanımda çok sayıda provider, değeri az farklılaşan özellikler |
+| Kanonik çekirdek ve tipli extension'lar | Düşük, artı deftere kayıtlı extension'lar | Tam yeniden ayar ve eval | Tam, kayıtlı | Orta | Birkaç bileşenden fazlasına sahip çoğu production platformu |
+| Katman üzerinde sıcak ikincil provider | Düşük | Önceden ödenmiş, ölçülmüş oran | Birincil için tam | Yüksek | Kritik fonksiyonlar, kısa çıkış süreleri, regülasyonla gelen çıkış planı yükümlülükleri |
+| Çıkış hedefi olarak self-hosted open weights | Katmanla düşük | Kendi modelinize karşı önceden ödenmiş | Kendi stack'inizle sınırlı | Yüksek, serving stack | Data residency kısıtları, uzun doğrulama döngüleri, hiçbir vendor'a bağlı olamayacak çıkışlar |
+
+Davranışsal sütun ilk dört satırda aynıdır ve tablonun asıl söylediği budur: adapter'lar bir geçişin ne kadar hızlı uygulanabileceğini değiştirir, modelin davranışının ne kadar değiştiğini değil. Davranışsal maliyeti çıkıştan önce yalnızca son iki satır öder. Self-hosted satırı, hiçbir vendor kararının ortadan kaldıramayacağı bir çıkış ekler; işletme maliyeti [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) ve [Self-Hosted ve API: Toplam Sahip Olma Maliyeti](/ai-systems-architecture/tr/economics/understanding-cost/tco/) sayfalarında anlatılır.
+
+### Capability'leri ve Extension'ları Beyan Etmek
+
+Capability registry ve extension defteri konfigürasyondur ve [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) sayfasında anlatıldığı gibi route'larla aynı registry'de tutulur. Alan adları temsili olan asgari bir biçim:
+
+```yaml
+target: provider-b/model-x-2026-09-15
+capabilities:
+  structured_output: strict_json_schema
+  tool_choice_forced: true
+  parallel_tool_calls: true
+  inputs: [text, image, pdf]
+  max_context_tokens: 200000
+extensions_supported: [prompt_cache_breakpoints]
+---
+route: invoice-extract
+requires: [structured_output.strict_json_schema, inputs.pdf]
+extensions_used:
+  prompt_cache_breakpoints: { on_missing: drop }   # cost only, safe to drop
+targets:
+  primary: provider-a/model-y-2026-08-01
+  secondary: provider-b/model-x-2026-09-15        # prompt invoice-extract-b-7
+portability:
+  secondary_score_ratio: 0.97                     # measured 2026-11-02
+  max_ratio_age_days: 100
+```
+
+Alanlar önceki bölümlerdeki kuralları kodlar. `requires`, route kaydedilirken her hedefin `capabilities` alanına karşı kontrol edilir; böylece katı bir şemaya uyamayan bir ikincil hedef, ihtiyaç duyulmadan çok önce reddedilir. `on_missing`, her extension için açık bir karar vermeye zorlar; `drop` değeri yalnızca yokluğu doğruluğa değil paraya mal olan özellikler için kabul edilebilir. İkincil hedef kendi prompt versiyonunu taşır, çünkü iki model ailesi arasında paylaşılan bir prompt nadiren ikisi için de en iyisidir. En fazla yaşla birlikte `secondary_score_ratio`, sıcak ikincil provider'ı izlenen bir iddiaya dönüştürür: ölçüm sınırdan eskiyse route, doğrulanmamış bir çıkışa sahip olarak raporlanır.
+
+## Hata Türleri ve Operasyon
+
+Taşınabilirlik hataları doğası gereği gizlidir. Bir çıkış sırasında çalışacak kod, yani ikincil hedefin adapter'ı, ikincil prompt ve trafik almayan bir provider için hata eşlemesi, tam da production'ın çalıştırmadığı koddur. Bu hataların çoğu, çıkışa ya da failover'a ihtiyaç duyulan gün keşfedilir.
+
+```mermaid
+timeline
+    title Illustrative forced exit with an untested secondary
+    Month 0 : Abstraction layer in place, secondary adapter written
+            : Secondary prompts copied from primary, never evaluated
+    Month 5 : Primary adds strict schema use on three routes
+            : Secondary adapter forwards strict flag, provider ignores it
+    Month 9 : Primary provider announces policy change, 45-day notice
+    Notice day 10 : Traffic moved to secondary for two routes
+                  : Extraction JSON invalid on 6 percent of documents
+    Notice day 12 : Parsers fail, manual queue grows
+    Notice day 20 : Prompts re-tuned, adapter rejects ignored flag, validation added
+```
+*Temsili bir olay. Katman geçişi hızlandırdı; ama ikincil hedefin davranışı hiç ölçülmediği için geçiş yine de bir production regresyonuydu.*
+
+Olayın birbirinden bağımsız iki sebebi vardır ve her biri ayrı bir kontrol ister. Adapter, ikincil hedefin yok saydığını belgelediği bir parametreyi iletti; böylece katı şema garantisi bir 200 yanıtıyla birlikte kayboldu. Uyulan davranışı doğrulayan hedef başına bir sözleşme testi, [Tüketici Güdümlü Sözleşme Testi](https://gorkemsari.github.io/distributed-systems/tr/communication/api-gateway/contract-testing/) tarzında, 5. ayda başarısız olurdu. İkincil prompt'lar hiç değerlendirilmemiş kopyalardı; dolayısıyla taşınabilirlik oranı bilinmiyordu. İkincil hedefe karşı takvime bağlı bir eval, açığı aylar önce raporlardı. Gerçek trafiğin bir kısmını sınırlı bir süre için ikincil hedefe taşıyan planlı bir tatbikat olan çıkış tatbikatı, bir [GameDay](https://gorkemsari.github.io/distributed-systems/tr/resilience/chaos-engineering/gameday/) gibi yürütüldüğünde ikisini birden test eder.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Sessizce yok sayılan parametre | Hedef bir alanı kabul eder ama uymaz | 200 yanıtlarıyla kaybolan garanti: geçersiz JSON, determinizm kaybı | Hedef başına sözleşme testleri; hedefe göre şema doğrulama hata oranı | Adapter belgelenmiş yok sayılan alanları reddeder; konfigürasyon zamanında capability kontrolü |
+| Talimatların üste taşınması | Adapter system ya da developer mesajlarını birleştirir | İkincil hedefte değişen talimat önceliği, format ya da güvenlik kayması | İkincil hedefte dilim bazında eşleştirilmiş eval | Açık yerleşimli kanonik mesaj modeli; prompt'ları hedef başına taşımak |
+| Desteklenmeyen zorlama ya da sampling | Zorlanmış tool seçimi ya da varsayılan dışı sampling bir hedefçe reddedilir | Yalnızca failover'da 400 hataları | Zincirdeki her hedeften geçen sentetik problar | Zorlama ve sampling için capability registry kayıtları; route'a özgü fallback kuralları |
+| Hata sınıflandırması uyumsuzluğu | Native hatalar yanlış sınıfa eşlenir | Retry edilemeyen hatalarda retry ya da overload'da backoff yok | İç hata sınıfına ve hedefe göre retry oranı ve sonucu | Provider başına eşleme testleri; iç sınıfa göre retry politikası |
+| Usage muhasebesi kayması | Cache'lenmiş ya da reasoning token'ları farklı alanlarda raporlanır | Geçişten sonra yanlış maliyet atfı | Katman usage'ını provider faturalarıyla aylık mutabakat | Normalize usage şeması; hedef başına eşleme testleri |
+| Provider tarafında mahsur kalan durum | Konuşmalar, dosyalar ya da vector store'lar provider'da tutulur | Çıkış, kimsenin planlamadığı bir veri migration'ı gerektirir | Route başına provider'da saklanan nesnelerin envanteri | Durumu kendi tarafınızda tutun; erişim varken takvime bağlı export |
+| Katmanın atlanması | Bir ekip katmanda olmayan bir özelliğe ihtiyaç duyar | Envanter dışında native SDK çağrıları | Doğrudan provider çağrıları için egress ve credential denetimi | Hızlı extension süreci; katman dışında doğrudan credential vermemek |
+| Eskimiş taşınabilirlik iddiası | Birincil prompt değişir, ikincil yeniden değerlendirilmez | Çıkış kalitesi bilinmiyor | Route başına `secondary_score_ratio` yaşı | Her birincil prompt değişikliğinde ikincil eval'i yeniden çalıştırmak |
+
+Tespit sütunu, katmanın her span'de hedefi ve iç hata sınıfını içeren, provider'dan bağımsız telemetri üretmesine dayanır. Bu sayede trafik almayan bir hedefin bile sentetik probları ve sözleşme testleri, birincil hedefle aynı dashboard'lara rapor verir. Bu olmadan ikincil hedefin sağlığı bir inançtan ibarettir.
+
+Taşınabilirlik yönetişim yükümlülükleri de taşır. AB'de Digital Operational Resilience Act (DORA, Regulation (EU) 2022/2554), finansal kuruluşların kritik ya da önemli fonksiyonları destekleyen ICT hizmetleri için çıkış stratejileri oluşturmasını şart koşar; Madde 28(8) ise kapsamlı, belgelenmiş, yeterince test edilmiş ve düzenli olarak gözden geçirilen çıkış planları ile belirlenmiş alternatif çözümler ve geçiş planları ister. Kritik bir fonksiyonun içindeki bir LLM bileşeni, provider'ı üzerinden bu yükümlülüğün kapsamına girer ve test edilmemiş bir ikincil provider "yeterince test edilmiş" şartını karşılamaz. AB Data Act'in veri işleme hizmetleri için geçiş kuralları 12 Eylül 2025'ten beri uygulanmaktadır ve geçiş ücretleri 12 Ocak 2027'den itibaren yasaktır; belirli bir model API'sinin kapsamda olup olmadığı her sözleşme için ayrı bir hukuki sorudur. Türk bankacılığının dış hizmet alımı ve data residency gereklilikleri [Türkiye Regülasyonu ve Data Residency: KVKK ve BDDK](/ai-systems-architecture/tr/governance/regulation/turkish-regulation/) sayfasında ele alınır. Her yeni provider aynı zamanda kendi saklama koşulları ve yönetilmesi gereken kendi credential'larıyla yeni bir veri işleyicidir.
+
+:::danger[Failover hedefi alacağı veri için onaylı olmalıdır]
+Bir fallback zincirine bağlanmış ikincil provider, zincir tetiklendiği anda birincilin aldığı her şeyi, kişisel ya da regüle veri dahil, almaya başlar. İkincil provider o veri sınıfı ve bölge için sözleşmeli ve onaylı değilse, failover kurumun yetkilendirmediği ve bir olay sırasında otomatik olarak tetiklenen bir veri aktarımıdır. Her hedefi işleyebileceği veri sınıflarına bağlayın ve [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) sayfasındaki routing değişmezinin gerektirdiği gibi, katmanın bunu herhangi bir maliyet ya da erişilebilirlik mantığından önce uygulatmasını sağlayın.
+:::
+
+## Taşınabilirliğe Ne Zaman ve Ne Kadar Yatırım Yapılmalı
+
+Birkaç bileşenden fazlasının model çağırdığı her platformda, tek provider olsa bile, adapter'larla birlikte kanonik bir sözleşme kurun. İlk getirisi bir çıkış değil, sıradan her migration'dır: snapshot değişiklikleri, daha iyi bir model çıktığında yeniden seçim ve platformun geri kalanının zaten ihtiyaç duyduğu provider'dan bağımsız telemetri ve hata yönetimi. Provider özellikleri maliyeti ya da kaliteyi kayda değer biçimde değiştiriyorsa katı bir en küçük ortak payda yerine tipli extension'lar kullanın ve extension envanterini bir çıkışın gerektireceklerin defteri olarak tutun.
+
+Konuşma durumunu, dosyaları ve retrieval index'lerini varsayılan olarak kendi tarafınızda tutun. Provider'da barındırılan bir durum API'sini yalnızca faydası ölçülmüşse ve export yolu mevcut olup düzenli olarak işletiliyorsa kullanın; çünkü mahsur kalan durum, bir kod değişikliğini bir veri migration'ına çeviren bağımlılıktır.
+
+Kritik fonksiyonları destekleyen, regülasyonla gelen bir çıkış planı yükümlülüğü taşıyan ya da soğuk bir çıkış satın alma sürecini beklemek zorunda kalırsa işletmenin kabul edebileceğinden uzun süre kullanılamayacak bileşenler için taşınmış prompt'lara, ölçülmüş bir taşınabilirlik oranına, imzalı bir sözleşmeye ve veri onaylarına sahip sıcak bir ikincil provider sürdürün. Çıkış tatbikatını en az çıkış planının gözden geçirildiği sıklıkta yapın.
+
+Bir prototip, çıkış son tarihi olmayan tek bir bileşen ya da provider sözleşmesi bitmeden yeniden yazılması beklenen bir sistem için taşınabilirlik katmanı kurmayın; native SDK'lar daha hızlıdır ve geçiş maliyeti bir kerede ödenecek kadar küçüktür. Her bileşen için sıcak ikincil provider sürdürmeyin: sürekli maliyet gerçektir ve kritikliği düşük bileşenler için katman üzerinden soğuk bir çıkış daha iyi bir trade-off'tur. Bir abstraction katmanını çıkış planı saymayın; kod değişikliğini kısaltır, davranışı, durumu, türetilmiş artefaktları ve sözleşmeleri ise tam olarak bulundukları yerde bırakır.
+
+Bu konuyla sık sık birleştirilen birkaç komşu konu vardır. Birincil başarısız olduğunda isteği başka bir provider'a göndermek, önceden değerlendirilmiş kalite kaybıyla çalışan bir güvenilirlik mekanizmasıdır ve [Fallback Zincirleri ve Graceful Degradation](/ai-systems-architecture/tr/reliability/provider-failures/fallback-degradation/) sayfasına aittir; aynı katmanı ve aynı ikincil provider'ı kullanır, ama sorusu çıkış değil erişilebilirliktir. İstek başına modeller arasında seçim yapmak [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) konusudur. Modeli ve sözleşmesi bir vendor'ın uygulamasının içine paketlenmiş üçüncü parti bir AI ürününü değerlendirmek [Üçüncü Parti AI Ürünlerini Değerlendirmek](/ai-systems-architecture/tr/governance/organization/vendor-evaluation/) sayfasının konusudur. Adapter'ların arkasındaki genel entegrasyon deseni, Distributed Systems Handbook'taki [Adapter Deseni](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/structural-patterns/adapter-pattern/) sayfasında anlatılır.
+
+## İleri Okuma
+
+- European Parliament and Council, *Regulation (EU) 2022/2554 on digital operational resilience for the financial sector (DORA)*, Official Journal of the European Union, 2022.
+- European Parliament and Council, *Regulation (EU) 2023/2854 on harmonised rules on fair access to and use of data (Data Act)*, Official Journal of the European Union, 2023.
+- Open Responses, *Open Responses Specification*, LF Projects, 2026.
+- Amazon Web Services, *Carry out a conversation with the Converse API operations*, Amazon Bedrock User Guide.
+- Anthropic, *OpenAI SDK compatibility*, Claude platform documentation.
+- Alistair Cockburn, *Hexagonal Architecture (Ports and Adapters)*, 2005.

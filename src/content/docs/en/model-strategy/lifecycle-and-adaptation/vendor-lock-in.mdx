@@ -1,3 +1,244 @@
 ---
 title: Vendor Lock-in and the Abstraction Layer
+description: Where LLM switching cost accumulates, how a canonical contract with adapters and capability checks contains it, and how to price and test a provider exit.
+lastUpdated: 2026-11-29
 ---
+
+Vendor lock-in is the cost of leaving a provider, measured in engineering time, calendar time, quality risk, and contractual exposure. In an LLM system that cost is rarely where teams look for it. The wire protocol, the JSON a client sends and receives, is the cheapest part to replace. The expensive parts are prompts tuned to one model's habits, tool and structured-output behavior that the rest of the system now assumes, conversation state and files stored on the provider's side, embeddings and fine-tunes derived from one provider's models, an eval suite calibrated against one judge, and a data-processing agreement that took a quarter to negotiate.
+
+An abstraction layer is the architectural answer to the part of that cost that lives in code: an internal, provider-neutral contract that application components call, with one adapter per provider that translates the contract into that provider's API and translates the response back. The problem it solves is concrete. Without it, provider SDK types leak into every component, a switch means touching every call site, and a forced exit (a retirement, a price change, a policy change, a regional outage, a regulator's question) becomes a rewrite on someone else's deadline.
+
+The core trade-off is the thickness of the contract. A contract that exposes only what every provider supports is fully portable and blocks the features that often justified choosing the provider: prompt caching controls, extended reasoning settings, citations, provider-hosted tools. A contract that passes everything through is convenient and portable in name only. Between them sits the design this page recommends: a canonical core that every adapter must honor, typed extensions for provider-specific features, and an explicit record of where extensions are used, so that the switching cost is a known number rather than a surprise. The second trade-off is that no abstraction removes behavioral coupling. A switch still requires re-tuning and re-evaluating every prompt, and only a maintained eval suite and a pre-tested secondary make that cost predictable.
+
+## Where Switching Cost Accumulates in an LLM System
+
+Switching cost is the sum of everything that must change, be rebuilt, or be re-approved for a component to run on another provider. It accumulates in layers, and each layer has a different owner and a different remedy.
+
+```mermaid
+flowchart TD
+    APP["Application components"] --> WIRE["Wire protocol: request and response shapes, SDK types"]
+    APP --> BEH["Behavioral coupling: prompts, few-shot examples, parsing assumptions"]
+    APP --> SEM["Semantics: tool calling, structured output, streaming events, errors"]
+    APP --> ST["Provider-side state: threads, files, vector stores, stored responses"]
+    APP --> DER["Derived artifacts: embeddings, fine-tunes, cached outputs"]
+    APP --> EV["Evaluation coupling: judge model, calibrated thresholds"]
+    APP --> COM["Commercial coupling: committed spend, provisioned capacity, approvals"]
+    WIRE --> R1["Removed by adapters"]
+    SEM --> R2["Reduced by canonical contract, not removed"]
+    BEH --> R3["Only re-tuning and re-evaluation remove it"]
+    ST --> R4["Avoided by keeping state on your side"]
+    DER --> R5["Rebuilt: re-embed, retrain"]
+    EV --> R3
+    COM --> R6["Contract and procurement terms"]
+```
+*Seven layers of coupling and what removes each. An abstraction layer addresses the top of the list; most of the cost of a real exit sits further down.*
+
+The wire protocol layer is what an adapter removes completely. Message arrays, role names, content-part shapes, and response envelopes differ between providers, but the differences are mechanical and testable. If this were the whole problem, a compatibility shim would be enough.
+
+The semantic layer is where the same name means different things. Tool calling has the same structure everywhere (the model emits a function name and arguments, the client executes and returns a result, as [Tool Calling Mechanics](/ai-systems-architecture/en/agents/tools-and-protocols/tool-calling/) describes) but forcing a specific tool, running tools in parallel, enforcing a strict argument schema, and representing a tool error differ in support and in behavior. Structured output ranges from constrained decoding against a JSON Schema to best-effort instruction following, with different subsets of the schema language honored, as [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/) explains. Streaming event types, finish reasons, usage fields (cached input tokens, reasoning tokens), and error codes all differ. A canonical contract can name these concepts once, but it cannot make a provider support a feature it lacks.
+
+The behavioral layer is the largest and the one no code removes. A prompt is tuned against one model's tendencies: the emphasis it needed to follow a format, the examples that corrected one of its habits, the instruction order that worked around one of its weaknesses. Moved unchanged to another model, the same prompt is a different program. Downstream parsers built around one model's typical output length, phrasing, or refusal style are coupled in the same way.
+
+Provider-side state is the layer most often created by accident. APIs that store conversations, files, assistants, or vector stores on the provider's side make the first integration short and the exit long. OpenAI's Assistants API is the documented example: it was deprecated in favor of the Responses API and shut down on 26 August 2026, and its migration guide maps assistants to request configuration, threads to Conversations, and runs to Responses, while stating that thread data has to be migrated from the customer's own stored messages because the old retrieval calls no longer work (OpenAI migration guide, as of November 2026). The lesson is general: state that lives only inside the provider's API leaves when the API does, and moving it is your project.
+
+Derived artifacts are bound to the model that produced them. Vectors from two embedding models are not comparable, so changing the embedding provider means re-embedding the corpus, a cost covered in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/). A fine-tune is tied to one provider's base model and usually cannot be exported from a hosted platform, so its training data and eval set are the portable asset, not its weights; see [Fine-Tuning and Distillation: An Integration Perspective](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/finetuning-distillation/). Evaluation coupling is the subtle one: an LLM judge from the same provider, with thresholds calibrated on that provider's outputs, can score a competitor's style lower for reasons unrelated to task quality.
+
+Commercial coupling is outside the code entirely. Committed-spend agreements, reserved or provisioned capacity, enterprise data-processing terms, residency approvals, and the security review of a new data processor all have lead times measured in weeks or months. In a regulated institution, onboarding a second provider is often the longest item in an exit plan.
+
+### Portable by Construction, Portable by Effort
+
+The distinction that organizes the rest of this page is between switching cost that can be designed away and switching cost that can only be pre-paid. Wire format, error mapping, and provider-side state are portable by construction: an adapter and a rule to keep state on your side make them cheap permanently. Behavioral coupling, derived artifacts, evaluation coupling, and commercial coupling are portable by effort: the cost of moving them exists whatever the architecture, and the only choice is whether it is paid continuously, by maintaining a tested secondary, or all at once, during a forced exit. An abstraction layer that is presented as the solution to lock-in solves the first category and hides the second.
+
+## The Abstraction Layer: Canonical Contract, Adapters, and Capability Checks
+
+The pattern is the one the Distributed Systems Handbook describes as an [Anti-Corruption Layer](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/structural-patterns/anti-corruption-layer/): a translation boundary that keeps an external model of the world from leaking into your own. What is specific to LLMs is what the internal model must contain, and how the layer handles features that only some providers have.
+
+The canonical request carries the conversation as typed messages (system instructions, user and assistant turns, tool results) with typed content parts (text, image, document), tool definitions in JSON Schema, an optional output schema, and generation intent rather than provider parameters: an output-token budget, a reasoning-effort level, a sampling mode. Expressing intent lets each adapter map it to whatever that provider exposes, and lets the layer refuse a mapping that does not exist. The canonical response carries content, tool calls with arguments, a finish reason from a fixed internal enumeration (completed, length limit, tool call, content filtered, refused), usage broken into input, cached input, output, and reasoning tokens, the model identifier the provider actually returned, and the processing region where the provider reports one. Errors are mapped into an internal taxonomy that the retry and fallback logic can act on: rate-limited, overloaded, context too long, invalid request, content blocked, authentication, unknown.
+
+The component that makes the layer safe is the capability registry. Every route target (provider, model snapshot, deployment) declares which canonical features it supports and how: strict structured output, forced tool choice, parallel tool calls, image and document inputs, prompt caching, reasoning controls, logprobs, maximum context and output length. Every route declares which features it requires. The layer checks the two at configuration time, when a route or a fallback chain is defined, and again at request time for features that depend on the request. A mismatch is an error, never a silent drop.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Component
+    participant L as Abstraction layer
+    participant K as Capability registry
+    participant A as Adapter for provider B
+    participant P as Provider B
+    C->>L: canonical request, route invoice-extract
+    L->>K: requires strict schema, document input, 4k output
+    K-->>L: target B supports all three
+    L->>A: canonical request plus target
+    A->>A: map messages, schema, effort to B parameters
+    A->>P: native API call
+    P-->>A: native response or native error
+    A->>A: normalize content, finish reason, usage, error class
+    A-->>L: canonical response, returned model id
+    L-->>C: canonical response
+    L->>L: emit span with provider, model id, usage, extension use
+```
+*A request through the layer. The capability check in steps 2-3 runs before any provider is called; normalization in step 8 is what makes metrics, retries, and cost attribution provider-independent.*
+
+Step 2 is where portability is enforced. If the route's fallback target cannot honor a strict schema, the problem appears when the fallback chain is configured, not on the day of an outage when the fallback returns free text to a parser that expects JSON. Step 8 matters as much as step 5. A layer that translates requests carefully and passes native responses through unchanged leaves every consumer of usage, finish reasons, and errors coupled to the provider; cost attribution, retry policy, and dashboards then need rewriting at exit time. Step 11 records the trace in a provider-neutral form, which the [OpenTelemetry GenAI Semantic Conventions](/ai-systems-architecture/en/llmops/observability/otel-genai/) are designed for.
+
+The layer can live in process, as a library every service links, or out of process, in a shared gateway. The contract is the same; the gateway adds central credentials, quotas, caching, and telemetry, and is covered in [The LLM Gateway Pattern](/ai-systems-architecture/en/platform/ai-gateway/llm-gateway/). This page is about the contract, which is what determines portability wherever it runs.
+
+### Lowest Common Denominator Versus Typed Extensions
+
+Three designs are found in practice. A strict lowest-common-denominator contract exposes only features every supported provider has. It is honest and keeps every route switchable, but it forces teams to give up provider features that change cost or quality materially, and teams that need them bypass the layer, which recreates the lock-in outside any inventory. A pass-through contract accepts arbitrary provider parameters in an untyped bag. It is convenient and makes the switching cost invisible: the code compiles against every provider and works against one.
+
+The third design is a canonical core plus typed extensions. The core is the set every adapter must implement. An extension is a named, schema-checked feature that some targets support, such as a prompt-cache breakpoint, a provider-hosted search tool, or a citation mode. A route that uses an extension declares it, the capability registry knows which targets honor it, and the layer refuses to configure a fallback target that lacks it unless the route also declares what to do without it (drop the cache hint, which is safe; drop the citations, which is not). The extension inventory, which routes use which extensions, becomes the lock-in ledger: the list of things that will need redesign if a provider is lost.
+
+:::tip[Keep the extension inventory as the lock-in ledger]
+Generate the list of extensions in use per route from configuration, not from interviews, and review it when a route is created and at each provider review. Each entry is a decision: the feature's measured benefit (cost saved, quality gained) against the work its removal would require. An extension nobody can justify with a number is lock-in that was taken on by default.
+:::
+
+### Standards and Libraries That Shrink the Adapter
+
+Several interfaces reduce the amount of adapter code to write, and each has a gap between accepting a request and honoring it.
+
+The OpenAI Chat Completions request shape has become a de facto wire format that many providers, proxies, and open-source servers accept. Acceptance is partial. Anthropic, for example, documents its OpenAI SDK compatibility layer as intended primarily for testing and comparing model capabilities rather than as a long-term production solution; it ignores fields including `strict` in tool schemas, `seed`, `logprobs`, and `reasoning_effort`, rejects `n` other than 1, concatenates all system and developer messages into a single top-level system prompt, and does not support prompt caching through the compatibility path (Anthropic documentation, as of November 2026). Amazon Bedrock's Converse API offers one message-based interface across the Bedrock models that support messages, with model-specific parameters passed in `additionalModelRequestFields` (AWS documentation, as of November 2026); the escape hatch is the extension mechanism of that contract, and code that uses it is coupled to the model behind it. Open Responses, an open specification based on the OpenAI Responses API that OpenAI released in January 2026 with partners including Hugging Face, OpenRouter, Vercel, and vLLM, is hosted as a series of LF Projects, a Linux Foundation entity, and ships an acceptance test suite (InfoQ, February 2026; openresponses.org, as of November 2026). It is young, and adoption across the large closed providers' native APIs should be checked rather than assumed.
+
+For tools, the Model Context Protocol separates tool implementations from the client that calls the model, so tool servers do not have to be rewritten when the model changes; [Interoperability Protocols: MCP and A2A](/ai-systems-architecture/en/agents/tools-and-protocols/mcp-a2a/) covers it. Open-source translation libraries and proxies that map one canonical format onto dozens of providers save adapter code too, and they bring their own coupling: their canonical format, their release cadence, and their supply-chain risk, discussed in [AI Supply Chain Security](/ai-systems-architecture/en/security/defenses/supply-chain/).
+
+:::caution[Compatible means accepted, not honored]
+A provider endpoint that accepts an OpenAI-shaped request may ignore a parameter the component depends on, such as a strict tool schema or a seed, and return 200. The request succeeds and the guarantee disappears. Test every parameter a route relies on against every target in its chain, and have the adapter reject, not forward, any parameter the target is documented to ignore.
+:::
+
+## Behavioral Portability: The Part No Adapter Removes
+
+A switched provider runs the same canonical request through a different model. Everything the model-migration procedure in [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) requires for a snapshot change applies, with larger deltas: a different tokenizer changes token counts and context fit, a different model family changes output length, refusal boundaries, formatting habits, and tool-calling style, and the prompt needs porting. The portable asset is therefore not the prompt but the route bundle (prompt version, model target, parameters, schemas) together with the eval suite that defines what correct means for the component. A team that owns a good golden set and paired-evaluation tooling can move a component in days; a team that owns only prompts has to rediscover what the component was supposed to do.
+
+The practical measure of behavioral portability is a portability ratio per component: the secondary target's score divided by the primary's, on the component's own eval set, with the secondary's prompt ported and tuned. A ratio measured last quarter on a maintained secondary prompt is a fact about the exit; a ratio never measured is a hope. Keeping it current means running the eval suite against the secondary on a schedule and on every prompt change to the primary, which costs eval tokens and some prompt maintenance. That standing cost is the premium of the insurance.
+
+```mermaid
+quadrantChart
+    title Lock-in surfaces by switching cost and feature value
+    x-axis Low switching cost --> High switching cost
+    y-axis Low feature value --> High feature value
+    quadrant-1 Use and budget the exit
+    quadrant-2 Use freely
+    quadrant-3 Remove needless coupling
+    quadrant-4 Avoid or isolate
+    Wire format: [0.1, 0.3]
+    Error codes: [0.2, 0.2]
+    Prompt caching hints: [0.25, 0.75]
+    Strict structured output: [0.45, 0.8]
+    Tuned prompts: [0.7, 0.85]
+    Provider-hosted tools: [0.65, 0.55]
+    Server-side threads: [0.8, 0.35]
+    Hosted fine-tune: [0.9, 0.7]
+```
+*Illustrative positions of common lock-in surfaces. The lower-right quadrant holds coupling that costs a lot to leave and buys little; it is where design rules pay off first.*
+
+The quadrant turns the ledger into decisions. Features in the upper half are worth using, and those on the right carry an exit cost that must be budgeted. Prompt caching hints sit to the left because dropping them on another provider costs money but not correctness. Server-side threads sit in the lower right because storing the conversation on your side costs a few days of work and removes a whole class of exit work, which is why the application should be the system of record for conversation history; how that history is then assembled into each request is covered in [Managing Conversation Context](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/). A hosted fine-tune sits far right because its weights stay with the platform; keeping its training data, recipe, and eval portable is the mitigation. The positions are judgments for a typical component and should be re-placed for each system.
+
+### Worked Example: Pricing the Exit
+
+Assume, for illustration, a bank runs 12 LLM components on one hosted provider and the architecture review asks what an exit would cost. The team estimates in engineer-days per component, from the work it actually did in its last migration. Without an abstraction layer, provider SDK calls are spread through each service: 15 engineer-days of code change per component, plus 10 days to port and tune the prompt and run the paired evaluation, for 25 days per component and 300 in total. With an abstraction layer, the code change drops to 2 days per component (adding or switching a route target and fixing extension uses), so a cold exit costs 12 times 12, or 144 days. With a warm secondary, where each component's prompt is already ported to a second provider and evaluated quarterly, an exit needs 2 days of code and about 3 days of final tuning and re-evaluation, 60 days in total. All numbers are illustrative.
+
+The standing costs differ in the other direction. Assume the layer costs 40 engineer-days to build and 24 days a year to maintain. The warm secondary adds about one day per component per quarter for prompt upkeep and review, 48 days a year, plus eval tokens: 12 components, 2,000 items per eval, 4 runs a year, at an assumed 1 cent per item including judge calls, which is about 960 dollars a year and negligible. Assume a 15% chance per year that an exit is forced by a retirement of a model family, a price or policy change, or a regulatory finding. The expected annual engineering cost is 0.15 times 300, or 45 days, with no layer; 24 plus 0.15 times 144, or about 46 days, with the layer; and 24 plus 48 plus 0.15 times 60, or 81 days, with a warm secondary. On expected engineer-days, the layer only breaks even and the warm secondary is the most expensive option.
+
+The calculation changes when calendar time is priced. Assume five engineers can work on the exit and that the second provider is not yet contracted, with a procurement and security onboarding of 90 days. With no layer, 300 days of work for five engineers is 60 working days, about 12 weeks, running in parallel with the 90-day onboarding; the exit completes in about 90 days at best. If the forced exit comes with a 60-day notice, the components are down or degraded for about 30 days. With a warm secondary that is already contracted and approved, 60 days of work for five engineers is 12 working days, under three weeks, inside the notice. If one day of the affected services being unavailable costs the business, say, 20 engineer-day equivalents, a 30-day gap costs 600, and 0.15 times 600 adds 90 days a year of expected loss. The no-layer option now costs 45 plus 90, or 135 days a year. The layer-only option is no better: its 144 days of work take about six weeks, but the exit still waits for the 90-day onboarding, so it carries the same 30-day gap and costs about 136. The warm secondary, at 81, is now the cheapest. The conclusion the numbers support is narrower than "abstraction pays": the abstraction layer pays mainly by making every other migration cheaper, and the warm secondary pays when the exit deadline is shorter than the cold exit path, which is usually decided by procurement rather than by code.
+
+## Comparing Portability Strategies
+
+| Strategy | Code switching cost | Behavioral switching cost | Access to provider features | Standing cost | When to prefer |
+|---|---|---|---|---|---|
+| Native SDK in each service | High, every call site | Full re-tune and re-eval | Complete | None | Prototypes and single-component systems with no exit deadline |
+| Thin internal interface, in process | Low for core features | Full re-tune and re-eval | Through ad hoc additions | Low | Small teams with few components and one provider |
+| Strict lowest-common-denominator layer | Lowest | Full re-tune and re-eval | Only shared features | Medium | Many providers in active use, features that differ little in value |
+| Canonical core with typed extensions | Low, plus ledgered extensions | Full re-tune and re-eval | Complete, recorded | Medium | Most production platforms with more than a few components |
+| Warm secondary on top of a layer | Low | Pre-paid, measured ratio | Complete for primary | High | Critical functions, short exit deadlines, regulated exit-plan obligations |
+| Self-hosted open weights as exit target | Low with a layer | Pre-paid against own model | Limited to own stack | High, serving stack | Residency constraints, long validation cycles, exits that cannot depend on any vendor |
+
+The behavioral column is the same in the first four rows, and that is the table's point: adapters change how fast a switch can be executed, not how much the model's behavior changes. Only the last two rows pay the behavioral cost before the exit. The self-hosted row adds an exit that no vendor decision can remove, at the operating cost described in [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) and [Self-Hosted vs. API: Total Cost of Ownership](/ai-systems-architecture/en/economics/understanding-cost/tco/).
+
+### Declaring Capabilities and Extensions
+
+The capability registry and the extension ledger are configuration, kept in the same registry as routes, as described in [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/). A minimal shape, with illustrative field names:
+
+```yaml
+target: provider-b/model-x-2026-09-15
+capabilities:
+  structured_output: strict_json_schema
+  tool_choice_forced: true
+  parallel_tool_calls: true
+  inputs: [text, image, pdf]
+  max_context_tokens: 200000
+extensions_supported: [prompt_cache_breakpoints]
+---
+route: invoice-extract
+requires: [structured_output.strict_json_schema, inputs.pdf]
+extensions_used:
+  prompt_cache_breakpoints: { on_missing: drop }   # cost only, safe to drop
+targets:
+  primary: provider-a/model-y-2026-08-01
+  secondary: provider-b/model-x-2026-09-15        # prompt invoice-extract-b-7
+portability:
+  secondary_score_ratio: 0.97                     # measured 2026-11-02
+  max_ratio_age_days: 100
+```
+
+The fields encode the rules from the previous sections. `requires` is checked against each target's `capabilities` when the route is saved, so a secondary that cannot honor a strict schema is rejected before it is ever needed. `on_missing` forces an explicit decision for every extension; a value of `drop` is acceptable only for features whose absence costs money rather than correctness. The secondary carries its own prompt version, because a shared prompt across two model families is rarely optimal for either. `secondary_score_ratio` with a maximum age turns the warm secondary into a monitored claim: when the measurement is older than the limit, the route is reported as having an unverified exit.
+
+## Failure Modes and Operations
+
+Portability failures are latent by nature. The code that would run during an exit, the adapter for the secondary, the secondary prompt, the error mapping for a provider that serves no traffic, is exactly the code that production does not exercise. Most of these failures are discovered on the day the exit or failover is needed.
+
+```mermaid
+timeline
+    title Illustrative forced exit with an untested secondary
+    Month 0 : Abstraction layer in place, secondary adapter written
+            : Secondary prompts copied from primary, never evaluated
+    Month 5 : Primary adds strict schema use on three routes
+            : Secondary adapter forwards strict flag, provider ignores it
+    Month 9 : Primary provider announces policy change, 45-day notice
+    Notice day 10 : Traffic moved to secondary for two routes
+                  : Extraction JSON invalid on 6 percent of documents
+    Notice day 12 : Parsers fail, manual queue grows
+    Notice day 20 : Prompts re-tuned, adapter rejects ignored flag, validation added
+```
+*An illustrative incident. The layer made the switch fast, and the switch was still a production regression because the secondary's behavior had never been measured.*
+
+The incident has two independent causes, and each needs its own control. The adapter forwarded a parameter that the secondary documented as ignored, so the strict-schema guarantee disappeared with a 200 response; a contract test per target that asserts the honored behavior, in the style of [Consumer-Driven Contract Testing](https://gorkemsari.github.io/distributed-systems/en/communication/api-gateway/contract-testing/), would have failed in month 5. The secondary prompts were copies, never evaluated, so the portability ratio was unknown; a scheduled eval against the secondary would have reported the gap months earlier. An exit drill, a planned exercise that moves a share of real traffic to the secondary for a bounded period, run like a [GameDay](https://gorkemsari.github.io/distributed-systems/en/resilience/chaos-engineering/gameday/), tests both at once.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Silently ignored parameter | Target accepts but does not honor a field | Lost guarantee with 200 responses: invalid JSON, nondeterminism | Per-target contract tests; schema validation failure rate by target | Adapter rejects documented-ignored fields; capability check at configuration time |
+| Instruction hoisting | Adapter merges system or developer messages | Changed instruction priority, format or safety drift on the secondary | Paired eval by slice on the secondary | Canonical message model with explicit placement; port prompts per target |
+| Unsupported forcing or sampling | Forced tool choice or non-default sampling rejected by a target | 400 errors only on failover | Synthetic probes through every target in the chain | Capability registry entries for forcing and sampling; route-specific fallback rules |
+| Error taxonomy mismatch | Native errors mapped to the wrong class | Retries on non-retryable errors, or no backoff on overload | Retry rate and outcome by internal error class and target | Mapping tests per provider; retry policy keyed on the internal class |
+| Usage accounting drift | Cached or reasoning tokens reported in different fields | Cost attribution wrong after a switch | Reconcile layer usage against provider invoices monthly | Normalized usage schema; per-target mapping tests |
+| Stranded provider-side state | Conversations, files, or vector stores held by the provider | Exit requires a data migration nobody planned | Inventory of provider-stored objects per route | Keep state on your side; export on a schedule while access exists |
+| Layer bypass | Team needs a feature the layer lacks | Native SDK calls outside the inventory | Egress and credential audit for direct provider calls | Fast extension process; deny direct credentials outside the layer |
+| Stale portability claim | Primary prompt changes, secondary not re-evaluated | Exit quality unknown | Age of `secondary_score_ratio` per route | Re-run secondary eval on every primary prompt change |
+
+The detection column relies on the layer emitting provider-neutral telemetry with the target and the internal error class on every span. With that, a target that serves no traffic still has synthetic probes and contract tests reporting into the same dashboards as the primary. Without it, the secondary's health is a belief.
+
+Portability also carries governance obligations. In the EU, the Digital Operational Resilience Act (Regulation (EU) 2022/2554) requires financial entities to put exit strategies in place for ICT services supporting critical or important functions, and Article 28(8) requires exit plans that are comprehensive, documented, sufficiently tested, and periodically reviewed, together with identified alternative solutions and transition plans. An LLM component inside a critical function falls under that obligation through its provider, and an untested secondary does not satisfy "sufficiently tested". The EU Data Act's switching rules for data processing services have applied since 12 September 2025, with switching charges prohibited from 12 January 2027; whether a given model API is in scope is a legal question for each contract. Turkish banking requirements on outsourcing and data residency are covered in [Turkish Regulation and Data Residency: KVKK and BDDK](/ai-systems-architecture/en/governance/regulation/turkish-regulation/). Each new provider is also a new data processor, with its own retention terms and its own credentials to manage.
+
+:::danger[A failover target must be approved for the data it will receive]
+A secondary provider wired into a fallback chain receives whatever the primary was receiving, including personal or regulated data, the moment the chain fires. If the secondary is not contracted and approved for that data class and region, a failover is a data transfer the institution has not authorized, triggered automatically during an incident. Bind every target to the data classes it may process and have the layer enforce it before any cost or availability logic, as the routing invariant in [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) requires.
+:::
+
+## When to Invest in Portability, and How Much
+
+Build a canonical contract with adapters for any platform where more than a few components call models, even with one provider. Its first payoff is not an exit but every ordinary migration: snapshot changes, re-selection after a better model appears, and the provider-neutral telemetry and error handling that the rest of the platform needs anyway. Use typed extensions rather than a strict lowest common denominator when provider features change cost or quality materially, and keep the extension inventory as the ledger of what an exit will require.
+
+Keep conversation state, files, and retrieval indexes on your side by default. Use a provider-hosted state API only when its benefit is measured and its export path exists and is exercised, because stranded state is the coupling that converts a code change into a data migration.
+
+Maintain a warm secondary, with ported prompts, a measured portability ratio, a signed contract, and data approvals, for components that support critical functions, carry a regulated exit-plan obligation, or would be unavailable for longer than the business can accept if a cold exit had to wait for procurement. Run an exit drill at least as often as the exit plan is reviewed.
+
+Do not build a portability layer for a prototype, a single component with no exit deadline, or a system that is expected to be rewritten before its provider contract ends; native SDKs are faster and the switching cost is small enough to pay once. Do not maintain warm secondaries for every component: the standing cost is real, and for low-criticality components a cold exit through the layer is the better trade. Do not count an abstraction layer as an exit plan; it shortens the code change and leaves behavior, state, derived artifacts, and contracts exactly where they were.
+
+Several adjacent concerns are often merged with this one. Sending a request to another provider when the primary fails is a reliability mechanism with pre-evaluated quality loss, owned by [Fallback Chains and Graceful Degradation](/ai-systems-architecture/en/reliability/provider-failures/fallback-degradation/); it uses the same layer and the same secondary, but its question is availability, not exit. Choosing among models per request is [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/). Assessing a third-party AI product whose model and contract are bundled inside a vendor's application is [Evaluating Third-Party AI Products](/ai-systems-architecture/en/governance/organization/vendor-evaluation/). The general integration pattern behind adapters is the [Adapter Pattern](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/structural-patterns/adapter-pattern/) in the Distributed Systems Handbook.
+
+## Further Reading
+
+- European Parliament and Council, *Regulation (EU) 2022/2554 on digital operational resilience for the financial sector (DORA)*, Official Journal of the European Union, 2022.
+- European Parliament and Council, *Regulation (EU) 2023/2854 on harmonised rules on fair access to and use of data (Data Act)*, Official Journal of the European Union, 2023.
+- Open Responses, *Open Responses Specification*, LF Projects, 2026.
+- Amazon Web Services, *Carry out a conversation with the Converse API operations*, Amazon Bedrock User Guide.
+- Anthropic, *OpenAI SDK compatibility*, Claude platform documentation.
+- Alistair Cockburn, *Hexagonal Architecture (Ports and Adapters)*, 2005.
