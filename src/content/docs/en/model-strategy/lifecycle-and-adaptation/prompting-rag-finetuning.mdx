@@ -1,3 +1,262 @@
 ---
 title: "Prompting vs. RAG vs. Fine-Tuning: A Decision Framework"
+description: How to classify a quality gap as knowledge, behavior, or capability, test it with oracle context, and pick prompting, retrieval, or fine-tuning by evidence.
+lastUpdated: 2026-11-30
 ---
+
+Prompting, retrieval-augmented generation (RAG), and fine-tuning are three places to put a change when a model does not yet do what a component needs. Prompting changes the instructions and examples sent with each request. RAG changes the evidence sent with each request, fetched at query time from a store the system owns. Fine-tuning changes the weights, so the model computes a different function for every request that reaches it. The first two edit the input; the third edits the component.
+
+The choice is often framed as a ranking of sophistication. It is a choice about where a correction lives, and that location decides everything operational: how fast the correction can be changed, whether it can be audited per answer, whether it can be deleted, and whether it survives the next model migration. A prompt edit ships in minutes and rolls back in minutes. A retrieval index changes in hours and can be corrected one document at a time. A fine-tune takes days to weeks to produce, cannot be inspected to explain one answer, cannot forget one record, and is bound to a single base model snapshot.
+
+The core trade-off is reach against reversibility. Weights reach every request with no per-request token cost and no dependency on a retriever, but a correction stored in weights is the hardest to change, explain, or remove. Context is cheap to change and fully auditable, but it costs tokens on every call and works only when the right content reaches the context window. The decision framework on this page turns that trade-off into a procedure: classify the gap first, prove the classification with an experiment, then apply the cheapest lever that closes it.
+
+```mermaid
+flowchart LR
+    U["User request"] --> T["Prompt template: instructions, examples"]
+    U --> R["Retriever"]
+    R --> IDX[("Index the system owns")]
+    IDX --> R
+    R --> C["Context window"]
+    T --> C
+    C --> M["Model weights"]
+    M --> O["Output"]
+    FT["Fine-tuning job, offline"] -.->|"changes"| M
+    ED["Prompt edit, minutes"] -.->|"changes"| T
+    IX["Index update, hours"] -.->|"changes"| IDX
+```
+*Where each lever enters the inference path. Prompting and RAG change what goes into the context window per request; fine-tuning changes the function that processes it.*
+
+The diagram shows why the three are not substitutes. Two of the dotted arrows end on the left of the context window and can be changed per request, per tenant, or per document. The third ends on the weights and applies to everything at once. It also shows why they compose: a fine-tuned model still reads a prompt and can still receive retrieved evidence, so the real question is never which one, but which gap each one is assigned to close.
+
+## Three Kinds of Gap, and Which Lever Reaches Each
+
+Before choosing a lever, name the failure. Errors that a component makes on its evaluation set fall into a small number of classes, and each class responds to a different lever.
+
+A knowledge gap means the output is wrong because the information needed was not available to the model: a product launched after the training cutoff, an internal policy that was never public, a price that changed yesterday. A model without that information produces a plausible substitute, which is how most confident wrong answers in enterprise assistants arise.
+
+A behavior gap means the information was available and the output is still wrong in form: the wrong format, tone, length, or classification boundary, a citation convention ignored, a refusal where the business wants an answer, an answer where it wants a refusal, a tool called with the wrong argument conventions. The model can produce the right output; it does not produce it reliably for this task's conventions.
+
+A capability gap means the task exceeds what the model computes reliably even with perfect information and perfect instructions: multi-step arithmetic, long chains of deduction, planning over many constraints. A fourth gap, cost or latency, is different in kind: the task works, but only with a model that is too expensive or too slow at the target volume.
+
+| Gap class | Typical symptom | First lever | Why it reaches the gap | What does not work |
+|---|---|---|---|---|
+| Knowledge: missing, private, or changing facts | Plausible but wrong facts, outdated answers | RAG | Puts the fact into the context at query time, with a source | Fine-tuning on documents: slow to absorb, raises hallucination |
+| Knowledge: small and stable | Same few facts missing everywhere | Prompting (facts in the system prompt) | A few hundred tokens of stable text is cheaper than a retriever | A retrieval pipeline for ten facts |
+| Behavior: format and schema | Invalid JSON, missing fields | Structured output, then prompting | Constrained decoding enforces the schema mechanically | Fine-tuning before trying the schema |
+| Behavior: style, boundary, conventions | Inconsistent tone, wrong labels on borderline cases | Prompting with examples, then fine-tuning | Examples demonstrate the convention; weights make it default | RAG: retrieved facts do not change style |
+| Capability | Wrong reasoning with correct facts in context | Stronger or reasoning model, decomposition, tools | Adds computation or offloads it to deterministic code | All three levers, mostly |
+| Cost or latency | Task passes only on a large model | Distillation or a smaller model with fine-tuning | Moves a proven behavior into a cheaper model | Prompt trimming alone, beyond a point |
+
+The table compresses the evidence into a routing rule, and the evidence behind its first row deserves the most attention, because it contradicts a common intuition. Ovadia, Brief, Mishaeli, and Elisha compared knowledge injection through unsupervised fine-tuning with RAG and report that RAG "consistently outperforms" fine-tuning, both for knowledge the model had seen during pretraining and for entirely new knowledge, and that models "struggle to learn new factual information" through unsupervised fine-tuning unless they are exposed to many variations of the same fact (EMNLP 2024). Gekhman and colleagues studied supervised fine-tuning on examples that contain facts the model did not already hold and found that such examples are learned "significantly slower" than examples consistent with existing knowledge, and that as they are eventually learned, they "linearly increase the model's tendency to hallucinate" (EMNLP 2024). Taken together, the results describe weights as a good channel for shaping how a model uses what it holds and a poor channel for adding what it does not.
+
+Both studies used specific open models, datasets, and question-answering tasks, so the magnitude of the effect is not a law. The direction matches what providers document: OpenAI's model optimization guide lists supervised fine-tuning as best for classification, translation nuances, output formats, and correcting instruction-following failures, and Google's documentation for supervised tuning of Gemini models frames it as tuning behavior on a well-defined labeled task (both as of November 2026). Neither presents fine-tuning as the way to teach a model a changing body of facts.
+
+The capability row is the one most often misrouted. A model that fails a calculation with the correct figures in its context has no knowledge gap, and a fine-tune on worked calculations yields a model that produces more confident-looking arithmetic, not reliably correct arithmetic. The levers that address it are more computation at inference time, covered in [Reasoning Models and Test-Time Compute](/ai-systems-architecture/en/model-strategy/model-landscape/reasoning-models/), a different model chosen as in [Model Selection Criteria](/ai-systems-architecture/en/model-strategy/selection-and-deployment/selection-criteria/), or moving the computation into a tool.
+
+## The Decision Procedure: Diagnose, Prove, Escalate Cheapest First
+
+The procedure has five steps, and the order is the point.
+
+First, build the evaluation before touching any lever. A labeled set of representative inputs with a pass criterion per case, built as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), is the instrument every later step reads. Without it, a lever is chosen by anecdote, and its effect cannot be told apart from noise. The discipline of writing the eval first is covered in [Eval-Driven Development](/ai-systems-architecture/en/evaluation/testing-foundations/eval-driven-development/).
+
+Second, establish a prompting baseline on a strong model: clear instructions, the output schema, and a handful of examples. This baseline is the ceiling of what the cheapest lever delivers, and it is often higher than teams expect. OpenAI's own optimization guidance says that prompt engineering "may be all you need" for many use cases and recommends writing evals before writing prompts (as of November 2026).
+
+Third, run an error analysis. Read every failing case and label it with a gap class from the table. This is manual work, usually an afternoon for a few hundred cases. Its output is a count per class, which converts "the model is not good enough" into a statement such as "60% of failures are missing facts, 25% are format violations, 15% are reasoning errors."
+
+Fourth, prove the knowledge classification with an oracle-context test. For each case labeled as a knowledge gap, put the correct supporting passage into the prompt by hand and rerun it. If the case now passes, the gap is reachable by retrieval: the model can use the fact when it has it, so the remaining problem is getting the fact to it. If it still fails, the label was wrong. The failure is behavior or capability, and building a retriever would add cost without fixing anything.
+
+Fifth, apply levers to the classes they reach, in order of reversibility: prompting changes first, then retrieval for proven knowledge gaps, then fine-tuning for behavior gaps that survive prompt iteration and structured output, and a model change for capability gaps. Re-run the eval after each step, because each lever changes the error distribution the next one faces.
+
+```mermaid
+flowchart TD
+    A["Golden set and pass criteria"] --> B["Prompt baseline on strong model"]
+    B --> C{"Meets the bar?"}
+    C -->|"yes"| Z["Ship prompting; stop"]
+    C -->|"no"| D["Label each failure by gap class"]
+    D --> E{"Knowledge failures?"}
+    E -->|"yes"| F["Oracle-context test"]
+    F -->|"passes with evidence"| G["Add or fix retrieval"]
+    F -->|"still fails"| D
+    E -->|"no"| H{"Behavior failures?"}
+    H -->|"yes"| I["Structured output, examples, prompt iteration"]
+    I --> J{"Still failing at volume?"}
+    J -->|"yes"| K["Fine-tuning candidate"]
+    H -->|"no"| L["Capability: stronger model, decomposition, tools"]
+    G --> B
+    J -->|"no"| B
+```
+*The gated decision procedure. Every branch returns to the evaluation, and fine-tuning is reachable only through a behavior failure that survived cheaper levers.*
+
+Two features of the procedure carry its correctness argument. The oracle-context test separates "the model lacks the fact" from "the model cannot use the fact", which are indistinguishable when looking at a wrong answer, and it does so with an experiment that costs minutes. The full method for telling retrieval failures from generation failures in a running RAG system is in [Diagnosing RAG Failures: Retrieval or Generation?](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/); here it serves a narrower purpose, deciding whether to build retrieval at all. The loop back to the baseline after every change matters because levers interact: adding retrieval lengthens the prompt and can introduce new format failures, and fixing format with examples can move borderline classification cases. A decision taken from the first error analysis alone assigns levers to a distribution that no longer exists.
+
+The order is cheapest-first for a reason beyond cost: the expensive steps are the hardest to undo. A fine-tune trained before the prompt and retrieval were settled learns from training examples written for a prompt that later changes, and it bakes in whatever conventions those examples carried. Escalating in order means the weights, when they are changed at all, are changed for a gap that is known to exist and known not to yield to anything cheaper.
+
+:::tip[Run the oracle-context test before writing an ingestion pipeline]
+Pick twenty failing cases labeled as missing knowledge, paste the correct passage into each prompt by hand, and rerun them. If fewer than half pass, the knowledge label is wrong for most of them, and a retrieval project would fix little. The test costs an hour; an ingestion pipeline with chunking, embeddings, and an index costs weeks and has its own failure modes.
+:::
+
+### Worked Example: A Policy Assistant for Branch Staff
+
+Assume, for illustration, an assistant that answers branch employees' questions about internal banking procedures, at 2 million requests a month. The golden set has 400 cases. The prompting baseline on a strong hosted model passes 248 of them, 62%, against a target of 90%.
+
+Error analysis of the 152 failures gives 88 knowledge failures (procedures that are internal or changed recently), 41 behavior failures (missing the procedure identifier that every answer must cite, register too informal for internal communication, answers given where the policy requires escalation), and 23 capability failures (fee calculations with several conditions). The oracle-context test on the 88 knowledge cases makes 79 pass when the correct passage is supplied; 9 still fail and are relabeled, 6 as behavior and 3 as capability. The corrected counts are 79 knowledge, 47 behavior, 26 capability.
+
+Retrieval is built for the 79. Assume the retriever puts the right passage in the top results for 90% of them: about 71 cases convert. Prompt iteration with an explicit citation rule, three examples, and a structured-output schema that makes the procedure identifier a required field fixes 31 of the 47 behavior failures. The new pass count is 248 + 71 + 31 = 350, or 87.5%. The remaining 50 failures are 8 knowledge (retrieval misses), 16 behavior, and 26 capability.
+
+Fine-tuning can reach at most the 16 behavior failures, 4 points of accuracy. The capability failures, worth 6.5 points, are larger and belong to a different lever: routing the fee calculations to a deterministic calculator tool removes most of them for a few days of work. With that tool fixing, say, 22 of the 26, the component reaches 372 of 400, 93%, above target without any change to the weights.
+
+The cost side shows why fine-tuning to save tokens is not automatically a saving. Assume an average prompt of 4,000 input tokens: 2,500 of instructions, question, and retrieved passages, plus 1,500 of few-shot examples. Assume an illustrative input price of $2.00 per million tokens and that the stable example block is served from a prompt cache at an assumed 10% of the base rate (caching mechanics are in [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/)). Monthly input cost is 2,500 × 2M × $2.00 / 1M = $10,000 for the variable part and 1,500 × 2M × $0.20 / 1M = $600 for the cached examples: $10,600.
+
+A fine-tuned model would no longer need the 1,500 example tokens. Assume, again for illustration, that inference on the fine-tuned model is billed at 1.5 times the base rate, a premium some platforms have charged, and that its prompts cannot share the same cache benefit. Input cost becomes 2,500 × 2M × $3.00 / 1M = $15,000 a month, $4,400 more than the prompted version, before counting the training runs, the data preparation, and a retraining every time the base model is retired. The token argument for fine-tuning holds only when the removed prompt is long, uncached, and the fine-tuned inference price is close to the base price. Every one of those conditions is a dated, provider-specific fact to check before the decision, not an assumption to carry from a blog post.
+
+The numbers are illustrative; the structure holds: the largest class left after retrieval and prompting is frequently not a behavior gap at all.
+
+## Comparing the Levers in Production
+
+The three levers differ along axes that matter after launch more than before it. The comparison below assumes each is applied to the gap class it fits.
+
+| Dimension | Prompting | RAG | Fine-tuning |
+|---|---|---|---|
+| What changes | Instructions and examples per request | Evidence per request | Weights, for all requests |
+| Time to change | Minutes, via a prompt release | Hours, via index update | Days to weeks, via a training run and eval |
+| Rollback | Revert the prompt version | Remove or re-index documents | Redeploy the previous model, if still served |
+| Per-request cost | Prompt tokens, partly cacheable | Retrieval call plus evidence tokens | Possible inference premium or dedicated capacity |
+| Per-answer audit | Full: the prompt is logged | Full: sources can be cited | None: behavior is not attributable to a record |
+| Deleting one record | Edit the prompt | Delete from the index | Retrain without it |
+| Coupling to model version | Low to moderate, prompts are re-validated on migration | Low, the index is model-independent except embeddings | Total, bound to one base snapshot |
+| Data needed | A few examples | A corpus with access control | Hundreds to thousands of curated examples |
+| When to prefer | Default, and for every gap it closes | Knowledge that is private, large, or changing | Stable behavior that prompting cannot make reliable, or a cheaper model for a proven task |
+
+Two rows decide most real cases. The coupling row means a fine-tune is a liability on the migration schedule described in [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/): when the base model retires, the fine-tune goes with it, and the replacement is a new training run with its own eval. OpenAI's documentation states that fine-tuned models remain available for inference only until their base models are deprecated, and, as of November 2026, that OpenAI is winding down its self-serve fine-tuning platform: it is closed to new users, and its supervised fine-tuning guide gives 15 December 2026 as the last date on which eligible existing customers can create training jobs. Amazon Bedrock, by contrast, documents supervised fine-tuning, reinforcement fine-tuning with reward functions, and distillation as customization methods (as of November 2026). Where the fine-tuning offer itself can change, the portable assets are the training data and the eval set, not the weights, as [Vendor Lock-in and the Abstraction Layer](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) argues.
+
+The audit and deletion rows decide regulated cases. An answer produced from retrieved passages can cite the passages, and a wrong answer can be traced to a wrong document and fixed by fixing that document. A behavior learned from training examples cannot be traced back to an example, and it cannot be removed without retraining.
+
+The levers combine, and combined designs are common. Retrieval supplies facts while a fine-tune enforces the citation format and the abstention behavior on top of them; such a fine-tune should be trained on examples that include realistic retrieved context, including irrelevant passages, so that it learns the conventions in the setting it will run in. Prompting stays in every design, because the instructions that change with business rules belong in a release that takes minutes, not in weights.
+
+```mermaid
+quadrantChart
+    title What is being taught, and how often it changes
+    x-axis Stable --> Changes often
+    y-axis Behavior --> Knowledge
+    quadrant-1 Retrieval
+    quadrant-2 Retrieval or prompt facts
+    quadrant-3 Fine-tuning candidate
+    quadrant-4 Prompting
+    Product prices: [0.9, 0.85]
+    Internal procedures: [0.65, 0.75]
+    Regulatory text: [0.2, 0.8]
+    Glossary of 30 terms: [0.15, 0.6]
+    Brand tone: [0.15, 0.2]
+    Ticket label boundaries: [0.3, 0.3]
+    Escalation rules: [0.75, 0.3]
+    Output schema: [0.1, 0.1]
+```
+*An illustrative positioning of what components commonly need to learn. Volatile knowledge belongs in retrieval; volatile behavior belongs in prompts; only stable behavior is a fine-tuning candidate.*
+
+The chart adds the second question that decides the lever: how often the thing being taught changes. Escalation rules are behavior, but they change whenever compliance publishes a circular, so weights are the wrong home for them even though they are not facts. Regulatory text is stable knowledge, and whether it goes into retrieval or directly into a long prompt depends on its size, the subject of [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/). Output schemas are stable behavior but sit in the corner where a mechanical tool beats training. Only the lower-left quadrant, stable behavior that prompting cannot make reliable, justifies the lifecycle cost of a fine-tune.
+
+:::caution[Most format gaps are not fine-tuning problems]
+Invalid JSON, missing fields, and wrong enum values are the most common reason teams reach for fine-tuning, and the least justified one. Constrained decoding against a JSON Schema enforces structure at generation time, independent of training, as [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/) describes. Fine-tune for conventions a schema cannot express, such as which label applies to a borderline case, never for conventions a schema can enforce.
+:::
+
+### Security and Governance Implications of Each Lever
+
+Each lever introduces a different attack surface and a different compliance obligation, and these often decide the choice in regulated settings before quality does.
+
+Retrieval makes every document in the index a potential instruction channel. A passage that contains text addressed to the model reaches the context with the same standing as the user's question, which is indirect prompt injection, covered in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/). The index must also enforce the caller's permissions at query time, or the assistant becomes a way to read documents the user could not open, as [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/) explains, and a document planted to steer answers is a poisoning attack, covered in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). In exchange, retrieval makes erasure and correction tractable: deleting or fixing a document removes it from every future answer. Keeping the index in step with the source systems is a change-propagation problem, typically solved with [Change Data Capture (CDC)](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) feeding the incremental indexing described in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/).
+
+Fine-tuning moves data into weights, where it cannot be listed, audited per answer, or selectively removed. Language models can emit memorized training sequences verbatim: Carlini and colleagues extracted hundreds of verbatim sequences from GPT-2's training data, including names, phone numbers, and email addresses that appeared in public web text (USENIX Security 2021). A right-to-erasure request under KVKK or the GDPR that touches a training example therefore has no local fix; it requires retraining without the record, a process covered in [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/). Fine-tuning can also weaken safety behavior the base model was trained to have. Qi and colleagues removed the safety guardrails of GPT-3.5 Turbo by fine-tuning it on 10 adversarial examples at a cost of less than $0.20 through OpenAI's API, and found that fine-tuning on benign, commonly used datasets also degraded safety alignment, to a lesser extent (ICLR 2024). Every fine-tune is therefore a new model for security purposes, and it needs its own safety and red-team evaluation, not inheritance of the base model's results; see [Red Teaming and Jailbreak Testing](/ai-systems-architecture/en/security/defenses/red-teaming/).
+
+Prompting has the smallest new surface: the prompt is a versioned artifact, reviewed like code, with the caveat that anything placed in it can be extracted by a user who asks for it, which is why secrets never belong there ([Secrets and Credentials in Context](/ai-systems-architecture/en/security/defenses/secrets-in-context/)).
+
+:::danger[Never fine-tune on records you may have to erase]
+Personal data, customer conversations, and anything under a retention limit become irrecoverable once trained into weights: there is no delete operation, and the only remedy is retraining without them. Keep such data in a retrieval index where deletion is an operation, or remove it from training sets before the first run and record that decision in the data lineage.
+:::
+
+## Recording the Decision So It Can Be Revisited
+
+A lever choice is a decision with a shelf life. The base model improves, the corpus changes rate, the provider withdraws a fine-tuning offer. Recording the decision with its evidence and its re-evaluation triggers turns a one-off judgment into something the next migration can re-run.
+
+```yaml
+# Illustrative decision record; field names are not a standard
+component: branch-policy-assistant
+eval_set: golden/policy-v7            # hash pinned in the registry
+baseline: {model: strong-hosted-2026-10, pass_rate: 0.62}
+gap_counts: {knowledge: 79, behavior: 47, capability: 26}
+oracle_test: {cases: 88, passed_with_evidence: 79}
+levers:
+  prompting: {version: p-41, closes: [behavior]}
+  retrieval: {index: policies-v3, closes: [knowledge]}
+  tool: {name: fee_calculator, closes: [capability]}
+  fine_tuning: rejected               # 16 cases, below cost threshold
+revisit_when:
+  - base_model_retired
+  - pass_rate_below: 0.90
+  - behavior_failures_above: 30       # per 400 cases
+```
+
+The rejected fine-tune is recorded with its rejection reason, so that a later reviewer who sees a growing behavior failure count knows the threshold at which it should be reconsidered. The oracle-test counts record why retrieval was justified. The `revisit_when` triggers connect the decision to monitoring: a sustained drop in the online pass rate, detected as described in [Quality Monitoring and Drift Detection](/ai-systems-architecture/en/llmops/observability/quality-drift/), or a retirement notice for the base model, reopens the decision rather than prompting an ad hoc fix.
+
+Three parameters in a record of this kind govern most decisions. The eval set version determines whether two decisions are comparable at all. The behavior-failure threshold for fine-tuning expresses the business's error cost: a component where one wrong label costs a regulatory finding has a lower threshold than one where it costs a re-ask. The base model identifier ties the decision to the lifecycle: when a fine-tune is in place, the retirement date of its base snapshot is the deadline for the next training run, not a surprise.
+
+## Failure Modes and Operations
+
+A misassigned lever crashes nothing; it produces a component that passes its launch eval and degrades in a way nobody connects to the original choice.
+
+Fine-tuning for knowledge is the canonical one. A team fine-tunes on its product documentation so that the assistant "knows" the products. At launch the eval, drawn from the same documentation, passes. Three months later prices and features have changed, the weights still hold the old values, and the model states them with the same fluency as anything else. The research above predicts a second symptom: answers on questions outside the training data get more confidently wrong. Detection requires an eval slice built from facts changed since the training date and a tracked abstention rate; a falling abstention rate together with stable accuracy on old facts is the signature.
+
+Retrieval for a behavior gap is its mirror. A team builds a RAG pipeline because answers are "inaccurate", when the failures were format and tone. Accuracy does not move, the prompt is now longer and more expensive, and a new failure class, irrelevant retrieved passages distracting the model, appears. The oracle-context test, run before the build, would have shown no gain.
+
+Prompt accretion is the failure of the cheapest lever. Every incident adds an instruction, nobody removes one, and after a year the system prompt has thousands of tokens of rules that partly contradict each other. Cost rises, latency rises, and instructions placed in the middle of a long prompt are followed less reliably, as [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/) explains. The signal is prompt length growing release over release with a flat or falling pass rate; the remedy is the prompt treated as a versioned software artifact with removal as a normal change ([Prompt Authoring](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-authoring/)).
+
+A stranded fine-tune is the lifecycle failure, and the one with the longest fuse.
+
+```mermaid
+timeline
+    title Illustrative stranded fine-tune
+    Month 0 : Fine-tune trained on base snapshot S1
+            : Training data kept in a notebook, eval set not versioned
+    Month 9 : Provider closes fine-tuning job creation to new customers
+    Month 14 : Retirement notice for S1, 60 days
+    Month 15 : Team tries to retrain on S2
+             : Training data incomplete, original eval set lost
+    Month 16 : S1 retired, fine-tuned endpoint returns errors
+             : Fallback to base S2 with prompt, behavior failures triple
+```
+*An illustrative timeline in which the weights outlived nothing and the assets that could have rebuilt them were not kept.*
+
+The timeline shows that the fine-tune failed long before the endpoint did. The decisive events were in month 0, when the training data and eval set were not treated as release artifacts, and in month 9, when a change to the provider's offer was not recorded against the components that depended on it. A team that versions training data and eval sets as build inputs, in the manner of [Artifact Management](https://gorkemsari.github.io/distributed-systems/en/deployment/gitops-cicd/artifact-management/), can rebuild on a new base or another platform within the notice window; a team that kept only the weights cannot. The mitigation is an inventory of fine-tuned models with their base snapshots and retirement dates, a rebuild rehearsal on each new base release, and a prompted fallback whose quality is measured, not assumed.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Fine-tuned facts go stale | Facts in training data change | Fluent outdated answers | Eval slice of facts changed since training; source-citation rate | Move facts to retrieval; keep weights for behavior only |
+| Hallucination rise after fine-tuning | Training examples contain facts new to the model | More confident errors outside the training distribution | Abstention rate drop; out-of-distribution eval slice | Filter training examples to known facts; retrieval for new ones |
+| Retrieval built for a behavior gap | Gap classified without an oracle test | No accuracy gain, higher cost | Pass rate flat after RAG launch | Oracle test; return to prompting and structured output |
+| Prompt accretion | Instructions added per incident, never removed | Rising tokens and latency, contradictory behavior | Prompt length per release versus pass rate | Prompt review with deletions; move stable behavior to examples or weights |
+| Safety regression in a fine-tune | Fine-tuning, even on benign data | Policy violations the base model refused | Safety and red-team suite run on every fine-tune | Gate fine-tune release on safety eval; mix safety data into training |
+| Eval contamination | Golden cases overlap training data | Eval pass rate high, production quality lower | Deduplication of training set against eval set | Strict hold-out; rebuild eval from fresh cases |
+| Stranded fine-tune | Base retired or platform offer withdrawn | Endpoint errors or forced fallback | Base snapshot retirement dates in inventory | Versioned training data and eval; rebuild rehearsal; measured fallback |
+| Stale decision | Base model improves after the decision | Fine-tune no better than the new base with a prompt | Re-run prompting baseline on each new base | Retire the fine-tune when the prompted baseline matches it |
+
+The last row is the least visible. Base models improve between releases, and a behavior gap that justified a fine-tune on one generation is often closed by prompting on the next. The fine-tune then costs training, a possible inference premium, and lifecycle risk for no quality gain. Re-running the prompting baseline on every new base model is cheap, and it is the only way to discover that a fine-tune has become unnecessary.
+
+## When to Prompt, When to Retrieve, When to Fine-Tune
+
+Use prompting as the default and for every gap it closes. It is the right final answer more often than teams expect: for behavior that examples and clear instructions make reliable, for knowledge that fits in a few hundred to a few thousand stable tokens, and for rules that change with business decisions. Do not keep extending a prompt to compensate for missing knowledge that is large or changing; that is what retrieval is for.
+
+Use retrieval when the oracle-context test shows that the model answers correctly once it has the right evidence, and the evidence is private, larger than a prompt can carry economically, changing, or subject to per-user permissions or deletion. Do not use retrieval for gaps in format, tone, or reasoning, and do not build it before the oracle test, because a retrieval pipeline is a system with its own failure modes, covered from [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) onward.
+
+Use fine-tuning when a behavior gap is stable, survives prompt iteration, examples, and structured output, and is large or costly enough at production volume to justify a lifecycle that includes retraining on every base model retirement. Use it also to move a proven behavior into a smaller, cheaper model once the task is well defined, the case covered with its training and serving mechanics in [Fine-Tuning and Distillation: An Integration Perspective](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/finetuning-distillation/). Do not fine-tune to add facts, to fix what a schema can enforce, on data that may need to be erased, without a versioned training set and eval that can rebuild it, or on a platform whose fine-tuning offer you have not confirmed will outlast the component.
+
+Use none of the three for capability gaps. A component that fails with correct facts and clear instructions needs more inference-time computation, a different model, a decomposition of the task, or a deterministic tool. And if the gap analysis shows that no lever can bring the component to its required reliability, the question moves upstream to whether a model belongs on that path at all, as [When AI Is the Wrong Solution](/ai-systems-architecture/en/foundations/failure-and-fit/when-not-to-use-ai/) frames it.
+
+Several adjacent decisions are often confused with this one. Whether stable knowledge goes into a long prompt or a retrieval index is [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/). Which examples to put into a prompt is [Few-Shot Prompting and Example Selection](/ai-systems-architecture/en/context-engineering/context-design/few-shot-example-selection/). How a fine-tune is trained, evaluated, served, and versioned once chosen is the fine-tuning and distillation page. This page owns only the assignment of gaps to levers.
+
+## Further Reading
+
+- Patrick Lewis et al., *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*, NeurIPS, 2020.
+- Oded Ovadia, Menachem Brief, Moshik Mishaeli, and Oren Elisha, *Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs*, EMNLP, 2024.
+- Zorik Gekhman, Gal Yona, Roee Aharoni, Matan Eyal, Amir Feder, Roi Reichart, and Jonathan Herzig, *Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?*, EMNLP, 2024.
+- Xiangyu Qi, Yi Zeng, Tinghao Xie, Pin-Yu Chen, Ruoxi Jia, Prateek Mittal, and Peter Henderson, *Fine-tuning Aligned Language Models Compromises Safety, Even When Users Do Not Intend To!*, ICLR, 2024.
+- Nicholas Carlini et al., *Extracting Training Data from Large Language Models*, USENIX Security Symposium, 2021.
+- OpenAI, *Model optimization*, OpenAI API documentation, accessed November 2026.

@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Sun, 29 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Mon, 30 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning#2026-11-30</guid>
+      <pubDate>Mon, 30 Nov 2026 06:00:00 +0000</pubDate>
+      <description>Kalite açığını bilgi, davranış veya yetenek olarak sınıflandırmayı, oracle context ile sınamayı ve prompting, RAG ya da fine-tuning&#x27;i kanıtla seçmeyi anlatır.</description>
+    </item>
     <item>
       <title>Vendor Lock-in ve Abstraction Katmanı</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/</link>

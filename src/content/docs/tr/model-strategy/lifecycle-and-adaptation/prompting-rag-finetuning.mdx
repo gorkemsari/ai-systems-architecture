@@ -1,3 +1,262 @@
 ---
 title: "Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi"
+description: Kalite açığını bilgi, davranış veya yetenek olarak sınıflandırmayı, oracle context ile sınamayı ve prompting, RAG ya da fine-tuning'i kanıtla seçmeyi anlatır.
+lastUpdated: 2026-11-30
 ---
+
+Prompting, retrieval-augmented generation (RAG) ve fine-tuning, bir model bir bileşenin ihtiyacını henüz karşılamadığında değişikliğin konabileceği üç ayrı yerdir. Prompting her istekle gönderilen talimatları ve örnekleri değiştirir. RAG her istekle gönderilen kanıtı değiştirir; bu kanıt sorgu anında, sistemin sahip olduğu bir depodan getirilir. Fine-tuning ise ağırlıkları değiştirir; böylece model, kendisine ulaşan her istek için farklı bir fonksiyon hesaplar. İlk ikisi girdiyi düzenler, üçüncüsü bileşenin kendisini.
+
+Bu seçim çoğu zaman bir olgunluk sıralaması gibi sunulur. Oysa asıl soru, düzeltmenin nerede durduğudur ve operasyonel her şeyi bu konum belirler: düzeltmenin ne kadar hızlı değiştirilebileceği, yanıt bazında denetlenip denetlenemeyeceği, silinip silinemeyeceği ve bir sonraki model migration'ından sağ çıkıp çıkmayacağı. Bir prompt değişikliği dakikalar içinde yayına çıkar ve dakikalar içinde geri alınır. Bir retrieval index'i saatler içinde değişir ve tek tek dokümanlar üzerinden düzeltilebilir. Bir fine-tune'un üretilmesi günler ile haftalar sürer; tek bir yanıtı açıklamak için incelenemez, tek bir kaydı unutamaz ve tek bir base model snapshot'ına bağlıdır.
+
+Temel trade-off, erişim ile geri alınabilirlik arasındadır. Ağırlıklar her isteğe, istek başına token maliyeti olmadan ve bir retriever'a bağımlı olmadan ulaşır; ama ağırlıklara yazılmış bir düzeltme değiştirilmesi, açıklanması ve kaldırılması en zor olandır. Context'i değiştirmek ucuzdur ve tamamen denetlenebilirdir; ama her çağrıda token harcar ve yalnızca doğru içerik context window'a ulaştığında işe yarar. Bu sayfadaki karar çerçevesi bu trade-off'u bir prosedüre çevirir: önce açığı sınıflandır, sınıflandırmayı bir deneyle kanıtla, sonra açığı kapatan en ucuz kaldıracı uygula.
+
+```mermaid
+flowchart LR
+    U["User request"] --> T["Prompt template: instructions, examples"]
+    U --> R["Retriever"]
+    R --> IDX[("Index the system owns")]
+    IDX --> R
+    R --> C["Context window"]
+    T --> C
+    C --> M["Model weights"]
+    M --> O["Output"]
+    FT["Fine-tuning job, offline"] -.->|"changes"| M
+    ED["Prompt edit, minutes"] -.->|"changes"| T
+    IX["Index update, hours"] -.->|"changes"| IDX
+```
+*Her kaldıracın inference yoluna girdiği nokta. Prompting ve RAG istek başına context window'a girenleri değiştirir; fine-tuning ise onu işleyen fonksiyonu değiştirir.*
+
+Diyagram, üçünün neden birbirinin yerine geçmediğini gösterir. Noktalı oklardan ikisi context window'un solunda biter ve istek, tenant ya da doküman bazında değiştirilebilir. Üçüncüsü ağırlıklarda biter ve her şeye aynı anda uygulanır. Diyagram ayrıca neden birleştirilebildiklerini de gösterir: fine-tune edilmiş bir model yine bir prompt okur ve yine retrieval ile getirilmiş kanıt alabilir. Dolayısıyla asıl soru hiçbir zaman "hangisi" değil, her birinin hangi açığı kapatmakla görevlendirileceğidir.
+
+## Üç Tür Açık ve Her Birine Ulaşan Kaldıraç
+
+Bir kaldıraç seçmeden önce hatanın adını koyun. Bir bileşenin eval kümesinde yaptığı hatalar az sayıda sınıfa ayrılır ve her sınıf farklı bir kaldıraca yanıt verir.
+
+Bilgi açığı, gereken bilgi modelin elinde olmadığı için çıktının yanlış olması demektir: training cutoff'tan sonra çıkmış bir ürün, hiç kamuya açılmamış bir iç politika, dün değişmiş bir fiyat. Bu bilgiye sahip olmayan model makul görünen bir ikame üretir; kurumsal asistanlardaki kendinden emin yanlış yanıtların çoğu böyle doğar.
+
+Davranış açığı, bilgi mevcutken çıktının biçim olarak yine yanlış olması demektir: yanlış format, ton, uzunluk ya da sınıflandırma sınırı, göz ardı edilen bir atıf kuralı, işin yanıt beklediği yerde ret, ret beklediği yerde yanıt, yanlış argüman kurallarıyla çağrılan bir tool. Model doğru çıktıyı üretebilir; ama bu görevin kuralları için onu güvenilir biçimde üretmez.
+
+Yetenek açığı, mükemmel bilgi ve mükemmel talimatlarla bile görevin modelin güvenilir biçimde hesaplayabildiğinin ötesinde olması demektir: çok adımlı aritmetik, uzun çıkarım zincirleri, çok sayıda kısıt üzerinde planlama. Dördüncü bir açık olan maliyet ya da latency açığı türce farklıdır: görev çalışır, ama yalnızca hedef hacimde fazla pahalı ya da fazla yavaş olan bir modelle.
+
+| Açık sınıfı | Tipik belirti | İlk kaldıraç | Açığa neden ulaşır | Ne işe yaramaz |
+|---|---|---|---|---|
+| Bilgi: eksik, özel veya değişen olgular | Makul ama yanlış olgular, güncelliğini yitirmiş yanıtlar | RAG | Olguyu sorgu anında, kaynağıyla birlikte context'e koyar | Dokümanlar üzerinde fine-tuning: yavaş öğrenir, hallucination'ı artırır |
+| Bilgi: küçük ve kararlı | Aynı birkaç olgu her yerde eksik | Prompting (olgular system prompt'ta) | Birkaç yüz token'lık kararlı metin bir retriever'dan ucuzdur | On olgu için bir retrieval pipeline'ı |
+| Davranış: format ve şema | Geçersiz JSON, eksik alanlar | Structured output, ardından prompting | Constrained decoding şemayı mekanik olarak zorlar | Şemayı denemeden fine-tuning |
+| Davranış: üslup, sınır, kurallar | Tutarsız ton, sınırdaki vakalarda yanlış etiket | Örnekli prompting, ardından fine-tuning | Örnekler kuralı gösterir; ağırlıklar onu varsayılan yapar | RAG: getirilen olgular üslubu değiştirmez |
+| Yetenek | Context'te doğru olgular varken yanlış akıl yürütme | Daha güçlü veya reasoning model, ayrıştırma, tool'lar | Hesaplama ekler ya da onu deterministik koda devreder | Üç kaldıracın çoğu |
+| Maliyet veya latency | Görev yalnızca büyük bir modelde geçiyor | Distillation ya da fine-tuning ile daha küçük model | Kanıtlanmış bir davranışı daha ucuz bir modele taşır | Belli bir noktadan sonra yalnızca prompt kısaltmak |
+
+Tablo, kanıtı bir yönlendirme kuralına sıkıştırır. İlk satırın arkasındaki kanıt en çok dikkati hak eder, çünkü yaygın bir sezgiyle çelişir. Ovadia, Brief, Mishaeli ve Elisha, gözetimsiz (unsupervised) fine-tuning yoluyla bilgi eklemeyi RAG ile karşılaştırmış ve RAG'in hem modelin pretraining sırasında gördüğü bilgi hem de tamamen yeni bilgi için fine-tuning'den "tutarlı biçimde daha iyi" sonuç verdiğini, modellerin aynı olgunun çok sayıda varyasyonuna maruz bırakılmadıkça gözetimsiz fine-tuning ile "yeni olgusal bilgiyi öğrenmekte zorlandığını" bildirmiştir (EMNLP 2024). Gekhman ve arkadaşları, modelin önceden sahip olmadığı olgular içeren örneklerle supervised fine-tuning'i incelemiş; bu örneklerin mevcut bilgiyle tutarlı örneklerden "belirgin biçimde daha yavaş" öğrenildiğini ve sonunda öğrendikçe modelin "hallucination eğilimini doğrusal olarak artırdığını" bulmuştur (EMNLP 2024). Birlikte okunduğunda bu sonuçlar ağırlıkları, modelin elindekini nasıl kullandığını şekillendirmek için iyi, elinde olmayanı eklemek için ise zayıf bir kanal olarak tarif eder.
+
+İki çalışma da belirli açık modeller, veri kümeleri ve soru-cevap görevleri kullanmıştır; dolayısıyla etkinin büyüklüğü bir yasa değildir. Yönü ise provider'ların dokümante ettiğiyle örtüşür: OpenAI'ın model optimization rehberi supervised fine-tuning'i en çok sınıflandırma, çeviri nüansları, çıktı formatları ve talimat izleme hatalarının düzeltilmesi için uygun olarak listeler; Google'ın Gemini modellerinin supervised tuning dokümantasyonu da onu iyi tanımlanmış, etiketli bir görevde davranışı ayarlamak olarak çerçeveler (ikisi de Kasım 2026 itibarıyla). Hiçbiri fine-tuning'i bir modele değişen bir olgu kümesini öğretmenin yolu olarak sunmaz.
+
+Yetenek satırı en sık yanlış yönlendirilendir. Context'inde doğru rakamlar varken bir hesaplamayı başaramayan modelin bilgi açığı yoktur; çözülmüş hesaplamalar üzerinde yapılan bir fine-tune, güvenilir biçimde doğru aritmetik değil, daha kendinden emin görünen aritmetik üreten bir model verir. Bu açığa ulaşan kaldıraçlar inference anında daha fazla hesaplamadır ([Reasoning Model'ler ve Test-Time Compute](/ai-systems-architecture/tr/model-strategy/model-landscape/reasoning-models/)), [Model Seçim Kriterleri](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/selection-criteria/) sayfasındaki gibi seçilmiş farklı bir model ya da hesaplamanın bir tool'a taşınmasıdır.
+
+## Karar Prosedürü: Teşhis Et, Kanıtla, En Ucuzdan Başlayarak Yükselt
+
+Prosedür beş adımdır ve asıl mesele sıralamadır.
+
+Birincisi, herhangi bir kaldıraca dokunmadan önce eval'i kurun. [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulmuş, her vaka için bir geçme kriteri olan, temsil edici girdilerden oluşan etiketli bir küme, sonraki her adımın okuduğu ölçüm aracıdır. Bu olmadan kaldıraç anekdotla seçilir ve etkisi gürültüden ayırt edilemez. Eval'i önce yazma disiplini [Eval-Driven Development](/ai-systems-architecture/tr/evaluation/testing-foundations/eval-driven-development/) sayfasında ele alınır.
+
+İkincisi, güçlü bir model üzerinde bir prompting baseline'ı kurun: net talimatlar, çıktı şeması ve birkaç örnek. Bu baseline, en ucuz kaldıracın verebileceğinin tavanıdır ve çoğu zaman ekiplerin beklediğinden yüksektir. OpenAI'ın kendi optimizasyon rehberi, prompt engineering'in birçok kullanım için "ihtiyacınız olan her şey olabileceğini" söyler ve eval'lerin prompt'lardan önce yazılmasını önerir (Kasım 2026 itibarıyla).
+
+Üçüncüsü, bir hata analizi yapın. Başarısız her vakayı okuyun ve tablodaki bir açık sınıfıyla etiketleyin. Bu el işidir; birkaç yüz vaka için genellikle bir öğleden sonra sürer. Çıktısı sınıf başına bir sayımdır ve "model yeterince iyi değil" ifadesini "hataların %60'ı eksik olgu, %25'i format ihlali, %15'i akıl yürütme hatası" gibi bir ifadeye dönüştürür.
+
+Dördüncüsü, bilgi sınıflandırmasını bir oracle-context testiyle kanıtlayın. Bilgi açığı olarak etiketlenen her vaka için doğru destekleyici pasajı elle prompt'a koyun ve vakayı yeniden çalıştırın. Vaka artık geçiyorsa açık retrieval ile kapatılabilir: model olguya sahip olduğunda onu kullanabiliyordur, geriye kalan problem olguyu ona ulaştırmaktır. Hâlâ başarısızsa etiket yanlıştır. Hata davranış ya da yetenek kaynaklıdır ve bir retriever kurmak hiçbir şeyi düzeltmeden maliyet ekler.
+
+Beşincisi, kaldıraçları ulaştıkları sınıflara, geri alınabilirlik sırasıyla uygulayın: önce prompting değişiklikleri, sonra kanıtlanmış bilgi açıkları için retrieval, sonra prompt iterasyonundan ve structured output'tan sağ çıkan davranış açıkları için fine-tuning, yetenek açıkları için de model değişikliği. Her adımdan sonra eval'i yeniden çalıştırın, çünkü her kaldıraç bir sonrakinin karşılaşacağı hata dağılımını değiştirir.
+
+```mermaid
+flowchart TD
+    A["Golden set and pass criteria"] --> B["Prompt baseline on strong model"]
+    B --> C{"Meets the bar?"}
+    C -->|"yes"| Z["Ship prompting; stop"]
+    C -->|"no"| D["Label each failure by gap class"]
+    D --> E{"Knowledge failures?"}
+    E -->|"yes"| F["Oracle-context test"]
+    F -->|"passes with evidence"| G["Add or fix retrieval"]
+    F -->|"still fails"| D
+    E -->|"no"| H{"Behavior failures?"}
+    H -->|"yes"| I["Structured output, examples, prompt iteration"]
+    I --> J{"Still failing at volume?"}
+    J -->|"yes"| K["Fine-tuning candidate"]
+    H -->|"no"| L["Capability: stronger model, decomposition, tools"]
+    G --> B
+    J -->|"no"| B
+```
+*Kapılı karar prosedürü. Her dal eval'e geri döner ve fine-tuning'e yalnızca daha ucuz kaldıraçlardan sağ çıkmış bir davranış hatası üzerinden ulaşılabilir.*
+
+Prosedürün doğruluk argümanını iki özelliği taşır. Oracle-context testi, yanlış bir yanıta bakıldığında birbirinden ayırt edilemeyen "model olguya sahip değil" ile "model olguyu kullanamıyor" durumlarını dakikalar süren bir deneyle ayırır. Çalışan bir RAG sisteminde retrieval hatasını generation hatasından ayırmanın tam yöntemi [RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasındadır; burada test daha dar bir amaca hizmet eder: retrieval'ı kurup kurmamaya karar vermek. Her değişiklikten sonra baseline'a geri dönmek önemlidir, çünkü kaldıraçlar etkileşir: retrieval eklemek prompt'u uzatır ve yeni format hataları getirebilir; formatı örneklerle düzeltmek ise sınırdaki sınıflandırma vakalarını kaydırabilir. Yalnızca ilk hata analizinden alınan bir karar, kaldıraçları artık var olmayan bir dağılıma atar.
+
+Sıralamanın en ucuzdan başlaması maliyetin ötesinde bir nedene dayanır: pahalı adımlar geri alınması en zor olanlardır. Prompt ve retrieval oturmadan eğitilen bir fine-tune, sonradan değişecek bir prompt için yazılmış training örneklerinden öğrenir ve bu örneklerin taşıdığı kuralları kalıcı hale getirir. Sırayla yükseltmek, ağırlıklar değiştirilecekse, var olduğu bilinen ve daha ucuz hiçbir şeye boyun eğmediği bilinen bir açık için değiştirilmesi demektir.
+
+:::tip[Bir ingestion pipeline'ı yazmadan önce oracle-context testini çalıştırın]
+Eksik bilgi olarak etiketlenmiş başarısız vakalardan yirmisini seçin, her birinin prompt'una doğru pasajı elle yapıştırın ve yeniden çalıştırın. Yarısından azı geçiyorsa, bilgi etiketi çoğu için yanlıştır ve bir retrieval projesi az şey düzeltir. Test bir saat sürer; chunking, embedding ve index içeren bir ingestion pipeline'ı ise haftalar sürer ve kendi hata modlarını getirir.
+:::
+
+### Çalışılmış Örnek: Şube Personeli İçin Bir Politika Asistanı
+
+Örnek olarak, şube çalışanlarının iç bankacılık prosedürleriyle ilgili sorularını yanıtlayan ve ayda 2 milyon istek alan bir asistan varsayalım. Golden set 400 vakadan oluşur. Güçlü bir hosted model üzerindeki prompting baseline'ı bunlardan 248'ini, yani %62'sini geçer; hedef %90'dır.
+
+152 hatanın analizi 88 bilgi hatası (iç ya da yakın zamanda değişmiş prosedürler), 41 davranış hatası (her yanıtın atıf yapması gereken prosedür kimliğinin eksik olması, iç yazışma için fazla gayriresmî üslup, politikanın eskalasyon gerektirdiği yerde yanıt verilmesi) ve 23 yetenek hatası (birden çok koşullu ücret hesaplamaları) verir. 88 bilgi vakasındaki oracle-context testinde doğru pasaj verildiğinde 79 vaka geçer; 9'u hâlâ başarısızdır ve yeniden etiketlenir: 6'sı davranış, 3'ü yetenek. Düzeltilmiş sayımlar 79 bilgi, 47 davranış, 26 yetenektir.
+
+Retrieval bu 79 vaka için kurulur. Retriever'ın bunların %90'ında doğru pasajı üst sonuçlara koyduğunu varsayalım: yaklaşık 71 vaka geçer hale gelir. Açık bir atıf kuralı, üç örnek ve prosedür kimliğini zorunlu alan yapan bir structured output şemasıyla yapılan prompt iterasyonu 47 davranış hatasının 31'ini düzeltir. Yeni geçen vaka sayısı 248 + 71 + 31 = 350, yani %87,5'tir. Kalan 50 hata 8 bilgi (retrieval ıskaları), 16 davranış ve 26 yetenek hatasıdır.
+
+Fine-tuning en fazla 16 davranış hatasına, yani 4 puanlık doğruluğa ulaşabilir. 6,5 puan değerindeki yetenek hataları daha büyüktür ve başka bir kaldıraca aittir: ücret hesaplamalarını deterministik bir hesaplayıcı tool'una yönlendirmek, birkaç günlük işle çoğunu ortadan kaldırır. Bu tool'un 26 hatanın örneğin 22'sini düzelttiği varsayılırsa bileşen 400'de 372'ye, %93'e ulaşır; ağırlıklarda hiçbir değişiklik yapmadan hedefin üstüne çıkar.
+
+Maliyet tarafı, token tasarrufu için fine-tuning'in neden kendiliğinden bir tasarruf olmadığını gösterir. Ortalama 4.000 input token'lık bir prompt varsayalım: talimatlar, soru ve getirilen pasajlar için 2.500, few-shot örnekleri için 1.500 token. Milyon token başına örnek amaçlı 2,00 dolarlık bir input fiyatı ve kararlı örnek bloğunun prompt cache'ten, taban fiyatın varsayılan %10'u ile sunulduğunu varsayalım (caching mekaniği [Prompt Caching: Yapı, Kazanım ve Geçersizleşme](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasındadır). Aylık input maliyeti değişken kısım için 2.500 × 2M × 2,00 $ / 1M = 10.000 $, cache'lenmiş örnekler için 1.500 × 2M × 0,20 $ / 1M = 600 $, toplam 10.600 $'dır.
+
+Fine-tune edilmiş bir model artık 1.500 örnek token'ına ihtiyaç duymaz. Yine örnek amaçlı olarak, fine-tune edilmiş model üzerindeki inference'ın taban fiyatın 1,5 katından faturalandığını (bazı platformların uyguladığı türden bir prim) ve prompt'larının aynı cache avantajını paylaşamadığını varsayalım. Input maliyeti ayda 2.500 × 2M × 3,00 $ / 1M = 15.000 $ olur; bu, training koşularını, veri hazırlığını ve base model her emekliye ayrıldığında yapılacak yeniden eğitimi saymadan, prompt'lu sürümden 4.400 $ fazladır. Fine-tuning için token argümanı yalnızca kaldırılan prompt uzun ve cache'lenmemiş olduğunda ve fine-tune edilmiş inference fiyatı taban fiyata yakın olduğunda geçerlidir. Bu koşulların her biri, bir blog yazısından taşınacak bir varsayım değil, karardan önce kontrol edilecek tarihli ve provider'a özgü bir olgudur.
+
+Rakamlar örnek amaçlıdır; yapı ise geçerlidir: retrieval ve prompting'den sonra kalan en büyük sınıf çoğu zaman bir davranış açığı bile değildir.
+
+## Kaldıraçları Production'da Karşılaştırmak
+
+Üç kaldıraç, lansmandan önceye göre lansmandan sonra daha çok önem taşıyan eksenlerde ayrışır. Aşağıdaki karşılaştırma her birinin uyduğu açık sınıfına uygulandığını varsayar.
+
+| Boyut | Prompting | RAG | Fine-tuning |
+|---|---|---|---|
+| Neyi değiştirir | İstek başına talimatlar ve örnekler | İstek başına kanıt | Tüm istekler için ağırlıklar |
+| Değişiklik süresi | Dakikalar, bir prompt release'i ile | Saatler, index güncellemesiyle | Günler ile haftalar, bir training koşusu ve eval ile |
+| Geri alma | Prompt sürümünü geri al | Dokümanları kaldır veya yeniden indexle | Hâlâ sunuluyorsa önceki modeli yeniden deploy et |
+| İstek başına maliyet | Prompt token'ları, kısmen cache'lenebilir | Retrieval çağrısı artı kanıt token'ları | Olası inference primi veya ayrılmış kapasite |
+| Yanıt bazında denetim | Tam: prompt loglanır | Tam: kaynaklara atıf yapılabilir | Yok: davranış bir kayda atfedilemez |
+| Tek bir kaydı silmek | Prompt'u düzenle | Index'ten sil | Onsuz yeniden eğit |
+| Model sürümüne bağlılık | Düşük ile orta, prompt'lar migration'da yeniden doğrulanır | Düşük, embedding'ler dışında index modelden bağımsız | Tam, tek bir base snapshot'a bağlı |
+| Gereken veri | Birkaç örnek | Erişim kontrollü bir korpus | Yüzlerce ile binlerce özenle seçilmiş örnek |
+| Ne zaman tercih edilir | Varsayılan olarak ve kapattığı her açık için | Özel, büyük veya değişen bilgi | Prompting'in güvenilir kılamadığı kararlı davranış veya kanıtlanmış bir görev için daha ucuz model |
+
+Gerçek vakaların çoğuna iki satır karar verir. Bağlılık satırı, bir fine-tune'un [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasında anlatılan migration takviminde bir yük olduğu anlamına gelir: base model emekliye ayrıldığında fine-tune da onunla gider ve yerine geçecek olan, kendi eval'i olan yeni bir training koşusudur. OpenAI dokümantasyonu, fine-tune edilmiş modellerin yalnızca base modelleri deprecate edilene kadar inference için erişilebilir kaldığını ve Kasım 2026 itibarıyla OpenAI'ın self-serve fine-tuning platformunu kapatmakta olduğunu belirtir: platform yeni kullanıcılara kapalıdır ve supervised fine-tuning rehberi, uygun mevcut müşterilerin training job oluşturabileceği son tarih olarak 15 Aralık 2026'yı verir. Amazon Bedrock ise buna karşılık supervised fine-tuning'i, reward fonksiyonlarıyla reinforcement fine-tuning'i ve distillation'ı özelleştirme yöntemleri olarak dokümante eder (Kasım 2026 itibarıyla). Fine-tuning teklifinin kendisinin değişebildiği yerde taşınabilir varlıklar ağırlıklar değil, training verisi ve eval kümesidir; [Vendor Lock-in ve Abstraction Katmanı](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) sayfası da bunu savunur.
+
+Denetim ve silme satırları düzenlemeye tabi vakalara karar verir. Getirilen pasajlardan üretilmiş bir yanıt bu pasajlara atıf yapabilir; yanlış bir yanıt yanlış bir dokümana kadar izlenip o doküman düzeltilerek düzeltilebilir. Training örneklerinden öğrenilmiş bir davranış ise bir örneğe kadar geriye izlenemez ve yeniden eğitim olmadan kaldırılamaz.
+
+Kaldıraçlar birleşir ve birleşik tasarımlar yaygındır. Retrieval olguları sağlarken bir fine-tune bunların üzerinde atıf formatını ve çekimser kalma (abstention) davranışını zorlar; böyle bir fine-tune, ilgisiz pasajlar da dahil gerçekçi retrieval context'i içeren örneklerle eğitilmelidir ki kuralları çalışacağı ortamda öğrensin. Prompting her tasarımda kalır, çünkü iş kurallarıyla değişen talimatların yeri ağırlıklar değil, dakikalar süren bir release'tir.
+
+```mermaid
+quadrantChart
+    title What is being taught, and how often it changes
+    x-axis Stable --> Changes often
+    y-axis Behavior --> Knowledge
+    quadrant-1 Retrieval
+    quadrant-2 Retrieval or prompt facts
+    quadrant-3 Fine-tuning candidate
+    quadrant-4 Prompting
+    Product prices: [0.9, 0.85]
+    Internal procedures: [0.65, 0.75]
+    Regulatory text: [0.2, 0.8]
+    Glossary of 30 terms: [0.15, 0.6]
+    Brand tone: [0.15, 0.2]
+    Ticket label boundaries: [0.3, 0.3]
+    Escalation rules: [0.75, 0.3]
+    Output schema: [0.1, 0.1]
+```
+*Bileşenlerin yaygın olarak öğrenmesi gerekenlerin örnek amaçlı konumlandırılması. Değişken bilginin yeri retrieval, değişken davranışın yeri prompt'lardır; yalnızca kararlı davranış bir fine-tuning adayıdır.*
+
+Grafik, kaldıraca karar veren ikinci soruyu ekler: öğretilen şeyin ne sıklıkla değiştiği. Eskalasyon kuralları davranıştır, ama uyum birimi her genelge yayımladığında değişir; dolayısıyla olgu olmasalar da ağırlıklar onlar için yanlış yerdir. Mevzuat metni kararlı bilgidir; retrieval'a mı yoksa doğrudan uzun bir prompt'a mı gireceği boyutuna bağlıdır ve bu, [Long Context ve Retrieval: Kalite, Maliyet ve Latency](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasının konusudur. Çıktı şemaları kararlı davranıştır, ama mekanik bir aracın eğitimi yendiği köşede durur. Fine-tune'un yaşam döngüsü maliyetini yalnızca sol alt çeyrek, yani prompting'in güvenilir kılamadığı kararlı davranış haklı çıkarır.
+
+:::caution[Format açıklarının çoğu fine-tuning problemi değildir]
+Geçersiz JSON, eksik alanlar ve yanlış enum değerleri, ekiplerin fine-tuning'e uzanmasının en yaygın ve en az haklı nedenidir. JSON Schema'ya karşı constrained decoding, yapıyı eğitimden bağımsız olarak generation anında zorlar; [Structured Output: JSON Schema, Constrained Decoding ve Tool Tabanlı Extraction](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfası bunu anlatır. Bir şemanın ifade edemediği kurallar için fine-tune edin, örneğin sınırdaki bir vakaya hangi etiketin uygulanacağı; bir şemanın zorlayabildiği kurallar için asla.
+:::
+
+### Her Kaldıracın Güvenlik ve Yönetişim Sonuçları
+
+Her kaldıraç farklı bir saldırı yüzeyi ve farklı bir uyum yükümlülüğü getirir; düzenlemeye tabi ortamlarda bunlar seçime çoğu zaman kaliteden önce karar verir.
+
+Retrieval, index'teki her dokümanı potansiyel bir talimat kanalına dönüştürür. Modele hitap eden metin içeren bir pasaj, kullanıcının sorusuyla aynı statüde context'e ulaşır; bu, [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında ele alınan dolaylı prompt injection'dır. Index ayrıca sorgu anında çağıranın yetkilerini zorlamalıdır; aksi halde asistan, kullanıcının açamayacağı dokümanları okumanın bir yolu haline gelir; [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) bunu açıklar. Yanıtları yönlendirmek için yerleştirilmiş bir doküman ise bir zehirleme saldırısıdır ve [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında ele alınır. Buna karşılık retrieval, silmeyi ve düzeltmeyi yönetilebilir kılar: bir dokümanı silmek ya da düzeltmek onu gelecekteki her yanıttan çıkarır. Index'i kaynak sistemlerle uyumlu tutmak bir değişiklik yayma problemidir ve genellikle [Değişiklik Verisi Yakalama (CDC)](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) ile beslenen, [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasında anlatılan artımlı indexleme ile çözülür.
+
+Fine-tuning veriyi ağırlıklara taşır; orada listelenemez, yanıt bazında denetlenemez ve seçici olarak kaldırılamaz. Dil modelleri ezberlenmiş training dizilerini kelimesi kelimesine üretebilir: Carlini ve arkadaşları, GPT-2'nin training verisinden, kamuya açık web metninde geçen isimler, telefon numaraları ve e-posta adresleri dahil yüzlerce diziyi kelimesi kelimesine çıkarmıştır (USENIX Security 2021). Bu yüzden KVKK ya da GDPR kapsamında bir training örneğine dokunan bir silme talebinin yerel bir çözümü yoktur; kayıt olmadan yeniden eğitim gerektirir ve bu süreç [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasında ele alınır. Fine-tuning, base modelin sahip olacak şekilde eğitildiği güvenlik davranışını da zayıflatabilir. Qi ve arkadaşları, GPT-3.5 Turbo'nun güvenlik korumalarını OpenAI API'si üzerinden yalnızca 10 adversarial örnekle ve 0,20 dolardan az bir maliyetle fine-tune ederek kaldırmış; yaygın kullanılan zararsız veri kümeleriyle yapılan fine-tuning'in de güvenlik hizalamasını daha az ölçüde bozduğunu bulmuştur (ICLR 2024). Dolayısıyla her fine-tune güvenlik açısından yeni bir modeldir ve base modelin sonuçlarını miras almak yerine kendi güvenlik ve red team eval'ine ihtiyaç duyar; bkz. [Red Teaming ve Jailbreak Testleri](/ai-systems-architecture/tr/security/defenses/red-teaming/).
+
+Prompting en küçük yeni yüzeye sahiptir: prompt, kod gibi gözden geçirilen, sürümlenmiş bir artefakttır. Tek uyarı, içine konan her şeyin onu isteyen bir kullanıcı tarafından çıkarılabilmesidir; secret'ların oraya hiç ait olmamasının nedeni budur ([Context'teki Secret'lar ve Credential'lar](/ai-systems-architecture/tr/security/defenses/secrets-in-context/)).
+
+:::danger[Silmek zorunda kalabileceğiniz kayıtlar üzerinde asla fine-tune yapmayın]
+Kişisel veriler, müşteri konuşmaları ve saklama sınırına tabi her şey, ağırlıklara eğitildiği anda geri alınamaz hale gelir: bir silme işlemi yoktur, tek çare onlarsız yeniden eğitimdir. Bu tür verileri silmenin bir işlem olduğu bir retrieval index'inde tutun ya da ilk koşudan önce training kümelerinden çıkarın ve bu kararı veri lineage'ına kaydedin.
+:::
+
+## Kararı Yeniden Ele Alınabilecek Şekilde Kaydetmek
+
+Bir kaldıraç seçimi raf ömrü olan bir karardır. Base model iyileşir, korpusun değişim hızı değişir, provider bir fine-tuning teklifini geri çeker. Kararı kanıtıyla ve yeniden değerlendirme tetikleyicileriyle birlikte kaydetmek, tek seferlik bir yargıyı bir sonraki migration'ın yeniden çalıştırabileceği bir şeye dönüştürür.
+
+```yaml
+# Illustrative decision record; field names are not a standard
+component: branch-policy-assistant
+eval_set: golden/policy-v7            # hash pinned in the registry
+baseline: {model: strong-hosted-2026-10, pass_rate: 0.62}
+gap_counts: {knowledge: 79, behavior: 47, capability: 26}
+oracle_test: {cases: 88, passed_with_evidence: 79}
+levers:
+  prompting: {version: p-41, closes: [behavior]}
+  retrieval: {index: policies-v3, closes: [knowledge]}
+  tool: {name: fee_calculator, closes: [capability]}
+  fine_tuning: rejected               # 16 cases, below cost threshold
+revisit_when:
+  - base_model_retired
+  - pass_rate_below: 0.90
+  - behavior_failures_above: 30       # per 400 cases
+```
+
+Reddedilen fine-tune, ret gerekçesiyle birlikte kaydedilir; böylece artan bir davranış hatası sayısı gören sonraki bir gözden geçirici, hangi eşikte yeniden ele alınması gerektiğini bilir. Oracle testi sayımları retrieval'ın neden haklı olduğunu kaydeder. `revisit_when` tetikleyicileri kararı izlemeye bağlar: [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) sayfasında anlatıldığı gibi tespit edilen online geçme oranındaki kalıcı bir düşüş ya da base model için bir emeklilik bildirimi, geçici bir düzeltmeye yol açmak yerine kararı yeniden açar.
+
+Bu türden bir kayıttaki üç parametre kararların çoğunu yönetir. Eval kümesi sürümü, iki kararın karşılaştırılabilir olup olmadığını belirler. Fine-tuning için davranış hatası eşiği işin hata maliyetini ifade eder: tek bir yanlış etiketin bir denetim bulgusuna mal olduğu bir bileşenin eşiği, yeniden sormaya mal olduğu bir bileşeninkinden düşüktür. Base model kimliği kararı yaşam döngüsüne bağlar: bir fine-tune devredeyse, base snapshot'ının emeklilik tarihi bir sürpriz değil, bir sonraki training koşusunun son tarihidir.
+
+## Hata Modları ve Operasyon
+
+Yanlış atanmış bir kaldıraç hiçbir şeyi çökertmez; lansman eval'ini geçen ve kimsenin ilk seçimle ilişkilendirmediği bir biçimde bozulan bir bileşen üretir.
+
+Bilgi için fine-tuning bunun kanonik örneğidir. Bir ekip, asistan ürünleri "bilsin" diye ürün dokümantasyonu üzerinde fine-tune yapar. Lansmanda aynı dokümantasyondan çıkarılmış eval geçer. Üç ay sonra fiyatlar ve özellikler değişmiştir, ağırlıklar hâlâ eski değerleri tutar ve model bunları diğer her şeyle aynı akıcılıkla söyler. Yukarıdaki araştırma ikinci bir belirti öngörür: training verisinin dışındaki sorulardaki yanıtlar daha kendinden emin biçimde yanlışlaşır. Tespit, training tarihinden bu yana değişmiş olgulardan kurulmuş bir eval dilimi ve izlenen bir abstention oranı gerektirir; eski olgularda sabit doğrulukla birlikte düşen bir abstention oranı bu hatanın imzasıdır.
+
+Davranış açığı için retrieval bunun aynadaki görüntüsüdür. Bir ekip, yanıtlar "isabetsiz" diye bir RAG pipeline'ı kurar; oysa hatalar format ve üsluptur. Doğruluk kıpırdamaz, prompt artık daha uzun ve daha pahalıdır ve yeni bir hata sınıfı, modelin dikkatini dağıtan ilgisiz getirilmiş pasajlar, ortaya çıkar. Kurulumdan önce çalıştırılan oracle-context testi hiçbir kazanç göstermeyecekti.
+
+Prompt birikmesi en ucuz kaldıracın hata modudur. Her olay bir talimat ekler, kimse bir tanesini çıkarmaz ve bir yıl sonra system prompt kısmen birbiriyle çelişen binlerce token'lık kural içerir. Maliyet artar, latency artar ve [Context Window Ekonomisi: Bütçe, Önceliklendirme ve Lost-in-the-Middle](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasının açıkladığı gibi uzun bir prompt'un ortasına yerleştirilen talimatlar daha az güvenilir biçimde izlenir. Sinyal, sabit ya da düşen bir geçme oranıyla birlikte release'ten release'e büyüyen prompt uzunluğudur; çare, prompt'u silmenin normal bir değişiklik olduğu sürümlenmiş bir yazılım artefaktı olarak ele almaktır ([Prompt Yazımı: Yazılım Artefaktı Olarak Prompt'lar](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-authoring/)).
+
+Sahipsiz kalmış bir fine-tune ise yaşam döngüsü hatasıdır ve fitili en uzun olanıdır.
+
+```mermaid
+timeline
+    title Illustrative stranded fine-tune
+    Month 0 : Fine-tune trained on base snapshot S1
+            : Training data kept in a notebook, eval set not versioned
+    Month 9 : Provider closes fine-tuning job creation to new customers
+    Month 14 : Retirement notice for S1, 60 days
+    Month 15 : Team tries to retrain on S2
+             : Training data incomplete, original eval set lost
+    Month 16 : S1 retired, fine-tuned endpoint returns errors
+             : Fallback to base S2 with prompt, behavior failures triple
+```
+*Ağırlıkların hiçbir şeyden uzun yaşamadığı ve onları yeniden kurabilecek varlıkların saklanmadığı, örnek amaçlı bir zaman çizelgesi.*
+
+Zaman çizelgesi, fine-tune'un endpoint'ten çok önce başarısız olduğunu gösterir. Belirleyici olaylar, training verisinin ve eval kümesinin release artefaktı olarak ele alınmadığı 0. ayda ve provider'ın teklifindeki bir değişikliğin ona bağımlı bileşenlere karşı kaydedilmediği 9. aydaydı. Training verisini ve eval kümelerini, [Artifact Yönetimi: OCI Registry ve Helm Charts](https://gorkemsari.github.io/distributed-systems/tr/deployment/gitops-cicd/artifact-management/) sayfasındaki yaklaşımla build girdisi olarak sürümleyen bir ekip, bildirim penceresi içinde yeni bir base üzerinde ya da başka bir platformda yeniden kurulum yapabilir; yalnızca ağırlıkları saklamış bir ekip yapamaz. Önlem; fine-tune edilmiş modellerin base snapshot'ları ve emeklilik tarihleriyle birlikte tutulan bir envanteri, her yeni base sürümünde bir yeniden kurulum provası ve kalitesi varsayılan değil ölçülen, prompt'lu bir fallback'tir.
+
+| Hata | Tetikleyici | Belirti | Tespit | Önlem ve kurtarma |
+|---|---|---|---|---|
+| Fine-tune edilmiş olgular eskir | Training verisindeki olgular değişir | Akıcı ama güncelliğini yitirmiş yanıtlar | Training'den bu yana değişen olgulardan eval dilimi; kaynak atıf oranı | Olguları retrieval'a taşı; ağırlıkları yalnızca davranış için tut |
+| Fine-tuning sonrası hallucination artışı | Training örnekleri model için yeni olgular içerir | Training dağılımı dışında daha kendinden emin hatalar | Abstention oranında düşüş; dağılım dışı eval dilimi | Training örneklerini bilinen olgulara filtrele; yeniler için retrieval |
+| Davranış açığı için kurulmuş retrieval | Açık oracle testi olmadan sınıflandırılmış | Doğruluk kazancı yok, maliyet yüksek | RAG lansmanından sonra sabit geçme oranı | Oracle testi; prompting ve structured output'a geri dön |
+| Prompt birikmesi | Her olayda talimat eklenir, hiç çıkarılmaz | Artan token ve latency, çelişkili davranış | Release başına prompt uzunluğu ile geçme oranı | Silmeli prompt gözden geçirmesi; kararlı davranışı örneklere veya ağırlıklara taşı |
+| Fine-tune'da güvenlik gerilemesi | Zararsız veriyle bile fine-tuning | Base modelin reddettiği politika ihlalleri | Her fine-tune'da güvenlik ve red team suite'i | Fine-tune release'ini güvenlik eval'ine bağla; training'e güvenlik verisi kat |
+| Eval kontaminasyonu | Golden vakalar training verisiyle örtüşür | Eval geçme oranı yüksek, production kalitesi düşük | Training kümesinin eval kümesine karşı tekilleştirilmesi | Katı hold-out; eval'i taze vakalardan yeniden kur |
+| Sahipsiz kalmış fine-tune | Base emekliye ayrılır veya platform teklifi geri çekilir | Endpoint hataları veya zorunlu fallback | Envanterdeki base snapshot emeklilik tarihleri | Sürümlenmiş training verisi ve eval; yeniden kurulum provası; ölçülen fallback |
+| Eskimiş karar | Karardan sonra base model iyileşir | Fine-tune, prompt'lu yeni base'ten daha iyi değil | Her yeni base'te prompting baseline'ını yeniden çalıştır | Prompt'lu baseline ona eşit olduğunda fine-tune'u emekliye ayır |
+
+Son satır en az görünür olandır. Base modeller sürümler arasında iyileşir ve bir nesilde fine-tune'u haklı çıkaran bir davranış açığı, bir sonrakinde çoğu zaman prompting ile kapanır. Bu durumda fine-tune, hiçbir kalite kazancı olmadan training, olası bir inference primi ve yaşam döngüsü riski maliyeti taşır. Her yeni base modelde prompting baseline'ını yeniden çalıştırmak ucuzdur ve bir fine-tune'un gereksizleştiğini keşfetmenin tek yoludur.
+
+## Ne Zaman Prompt, Ne Zaman Retrieval, Ne Zaman Fine-Tuning
+
+Prompting'i varsayılan olarak ve kapattığı her açık için kullanın. Ekiplerin beklediğinden daha sık doğru nihai cevaptır: örneklerin ve net talimatların güvenilir kıldığı davranış için, birkaç yüz ile birkaç bin kararlı token'a sığan bilgi için ve iş kararlarıyla değişen kurallar için. Büyük ya da değişen eksik bilgiyi telafi etmek için bir prompt'u uzatmaya devam etmeyin; retrieval bunun içindir.
+
+Oracle-context testi modelin doğru kanıta sahip olduğunda doğru yanıt verdiğini gösterdiğinde ve kanıt özel, bir prompt'un ekonomik olarak taşıyabileceğinden büyük, değişken ya da kullanıcı bazında yetkiye veya silmeye tabi olduğunda retrieval kullanın. Format, üslup ya da akıl yürütme açıkları için retrieval kullanmayın ve oracle testinden önce kurmayın; çünkü bir retrieval pipeline'ı, [RAG Mimari Desenleri: Naive'den Agentic ve Graph RAG'e](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasından itibaren ele alınan kendi hata modlarına sahip bir sistemdir.
+
+Bir davranış açığı kararlı olduğunda, prompt iterasyonundan, örneklerden ve structured output'tan sağ çıktığında ve production hacminde, her base model emekliliğinde yeniden eğitimi içeren bir yaşam döngüsünü haklı çıkaracak kadar büyük ya da maliyetli olduğunda fine-tuning kullanın. Görev iyi tanımlandıktan sonra kanıtlanmış bir davranışı daha küçük ve ucuz bir modele taşımak için de kullanın; bu durum, training ve serving mekaniğiyle birlikte [Fine-Tuning ve Distillation: Entegrasyon Perspektifi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/finetuning-distillation/) sayfasında ele alınır. Olgu eklemek için, bir şemanın zorlayabildiğini düzeltmek için, silinmesi gerekebilecek veriler üzerinde, onu yeniden kurabilecek sürümlenmiş bir training kümesi ve eval olmadan ya da fine-tuning teklifinin bileşenden uzun yaşayacağını doğrulamadığınız bir platformda fine-tune yapmayın.
+
+Yetenek açıkları için üçünü de kullanmayın. Doğru olgular ve net talimatlarla başarısız olan bir bileşen, inference anında daha fazla hesaplamaya, farklı bir modele, görevin ayrıştırılmasına ya da deterministik bir tool'a ihtiyaç duyar. Açık analizi hiçbir kaldıracın bileşeni gereken güvenilirliğe getiremeyeceğini gösteriyorsa soru, [AI Ne Zaman Yanlış Çözümdür: Bir Karar Çerçevesi](/ai-systems-architecture/tr/foundations/failure-and-fit/when-not-to-use-ai/) sayfasının çerçevelediği gibi, o yolda bir modelin yer alıp almaması gerektiğine kayar.
+
+Bazı komşu kararlar bununla sık karıştırılır. Kararlı bilginin uzun bir prompt'a mı yoksa bir retrieval index'ine mi gireceği [Long Context ve Retrieval](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasının konusudur. Bir prompt'a hangi örneklerin konacağı [Few-Shot Prompting ve Örnek Seçimi](/ai-systems-architecture/tr/context-engineering/context-design/few-shot-example-selection/) sayfasındadır. Seçildikten sonra bir fine-tune'un nasıl eğitildiği, değerlendirildiği, sunulduğu ve sürümlendiği fine-tuning ve distillation sayfasının konusudur. Bu sayfa yalnızca açıkların kaldıraçlara atanmasının sahibidir.
+
+## İleri Okuma
+
+- Patrick Lewis et al., *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*, NeurIPS, 2020.
+- Oded Ovadia, Menachem Brief, Moshik Mishaeli, and Oren Elisha, *Fine-Tuning or Retrieval? Comparing Knowledge Injection in LLMs*, EMNLP, 2024.
+- Zorik Gekhman, Gal Yona, Roee Aharoni, Matan Eyal, Amir Feder, Roi Reichart, and Jonathan Herzig, *Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?*, EMNLP, 2024.
+- Xiangyu Qi, Yi Zeng, Tinghao Xie, Pin-Yu Chen, Ruoxi Jia, Prateek Mittal, and Peter Henderson, *Fine-tuning Aligned Language Models Compromises Safety, Even When Users Do Not Intend To!*, ICLR, 2024.
+- Nicholas Carlini et al., *Extracting Training Data from Large Language Models*, USENIX Security Symposium, 2021.
+- OpenAI, *Model optimization*, OpenAI API documentation, accessed November 2026.
