@@ -1,3 +1,241 @@
 ---
 title: "Fine-Tuning ve Distillation: Entegrasyon Perspektifi"
+description: Bir fine-tune veya distill edilmiş student'ın versiyonlu bir build artefaktına dönüşmesi, adapter serving, eval kapıları ve base emekli olunca yeniden inşa.
+lastUpdated: 2026-12-01
 ---
+
+Fine-tuning, bir modelin ağırlıklarını görevin örnekleri üzerinde ayarlar; böylece istenen davranış, aksi halde her prompt'ta taşınacak talimat ve örneklere gerek kalmadan modelin varsayılan çıktısı haline gelir. Distillation, fine-tuning'in özel bir kullanımıdır: teacher (öğretmen) denilen büyük bir model temsili girdiler üzerinde çıktı üretir, student (öğrenci) denilen daha küçük bir model de bu çıktılar üzerinde eğitilir; ta ki student, teacher'ın o görevdeki davranışını inference maliyetinin küçük bir kesrine yeniden üretene kadar. Ağırlıkların değiştirilip değiştirilmeyeceğine açık analiziyle karar verilir; bu konu [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasında ele alınır. Bu sayfa o kararın bittiği yerde başlar: ağırlıklar değişecek ve sistemin onları üretmesi, değerlendirmesi, sunması, versiyonlaması ve sonunda yerine yenisini koyması gerekecek.
+
+Bu sayfanın varlık sebebi şudur: fine-tune edilmiş bir model bir konfigürasyon değişikliği değildir. Girdileri (bir base model snapshot'ı, bir eğitim dataset'i, bir yöntem, hiperparametreler), saatler süren ve para tutan bir build adımı, tek bir cevabı açıklamak için incelenemeyen bir çıktısı ve başkasının takvimine göre emekliye ayrılacak bir base modele bağımlılığı olan yeni bir build artefaktıdır. Fine-tune'u tek seferlik bir notebook sonucu gibi ele alan ekipler bunu, base emekliye ayrıldığında ve eğitim verisi artık kullanılabilir bir biçimde bulunmadığında fark eder.
+
+Temel trade-off, sahiplik ile yaşam döngüsü yükü arasındadır. Bir fine-tune ya da distill edilmiş bir student, bir davranışı ekibin kontrol ettiği bir varlığa taşır: istek başına talimat token'ı yoktur, kanıtlanmış bir görev için daha küçük ve ucuz bir model vardır ve open-weight bir student için hiçbir provider'ın emeklilik takvimine bağımlılık kalmaz. Karşılığında ekip bir eğitim pipeline'ı, base modelde hiç olmamış regresyonları yakalaması gereken bir eval kapısı, bir serving ayak izi ve base her değiştiğinde yeniden inşa yükümlülüğü üstlenir. Belirleyici soru, davranışın yeterince kararlı ve hacmin yeterince büyük olup olmadığıdır; yani o pipeline'ın kendini amorti edip etmeyeceği.
+
+## Bir Build Artefaktı Olarak Fine-Tune
+
+Bir fine-tune, derlenmiş her artefaktın yapısına sahiptir: versiyonlu girdiler, bir build, bir test kapısı, bir registry ve bir deployment. "Kaynak kod" bir dataset'tir, "derleyici" yalnızca yaklaşık olarak tekrarlanabilen bir eğitim job'ıdır ve "testler" istatistikseldir.
+
+```mermaid
+flowchart LR
+    LOG["Production traffic and labels"] --> CUR["Curation: dedupe, PII filter, hold-out split"]
+    CUR --> DS[("Dataset version")]
+    DS --> JOB["Training job on base snapshot"]
+    CFG["Method and hyperparameters"] --> JOB
+    JOB --> CAND["Candidate weights or adapter"]
+    CAND --> GATE{"Eval gate: task, regression, safety"}
+    EV[("Eval set version")] --> GATE
+    GATE -->|"pass"| REG[("Model registry")]
+    GATE -->|"fail"| CUR
+    REG --> SRV["Serving: hosted endpoint or self-hosted"]
+    SRV --> MON["Online quality and drift"]
+    MON -.->|"retrain trigger"| CUR
+```
+*Fine-tune build pipeline'ı. Çıktının yeniden inşa edilebilmesi için kapının solundaki her kutu versiyonlanması gereken bir girdidir.*
+
+Diyagram çıktılardan geriye doğru okunur. Registry kaydı ancak onu yeniden üretmek için gereken her şeyi işaret ediyorsa işe yarar: dataset versiyonu, eval set versiyonu, base snapshot ve eğitim konfigürasyonu. Monitoring'den curation'a dönen noktalı ok, en sık eksik olan parçadır: production drift'i de base modelin emekliye ayrılması da yeniden inşa tetikleyicisidir ve bir kez çalışan bir pipeline ikisine de cevap veremez. Bu girdileri değişmez, içerik adresli artefaktlar olarak saklamak, container image'ları için [Artifact Yönetimi](https://gorkemsari.github.io/distributed-systems/tr/deployment/gitops-cicd/artifact-management/) sayfasında anlatılan disiplinin aynısıdır; farklı olan, dataset'in en uzun ömürlü artefakt olması ve ondan eğitilen her ağırlık setinden daha uzun yaşamasıdır.
+
+### Eğitim Verisi Sözleşmesi
+
+Bir eğitim örneği, kaydedilmiş bir istek ve bileşenin üretmiş olması gereken yanıttır. Bu kaydın en belirleyici özelliği, bir production isteğinin biçimine sahip olması gerektiğidir. Production bir system prompt, bir tool listesi, retrieve edilmiş pasajlar ve bir kullanıcı turu gönderiyorsa eğitim örnekleri de aynı parçaları aynı chat template içinde, ilgisiz retrieve edilmiş pasajlar gibi gerçekçi gürültüyle birlikte içermelidir. Çıplak soru-cevap çiftleriyle fine-tune edilip 2.000 token'lık bir system prompt'un arkasında sunulan bir model, hiç görmediği bir girdi dağılımında değerlendiriliyor demektir.
+
+Veri üç yerden gelir. İnsan düzeltmeleri içeren production logları en temsili girdileri ve en güvenilir etiketleri verir; ancak kişisel veri taşırlar ve her ikincil kullanım gibi aynı rıza ve veri minimizasyonu kurallarından geçmelidirler; bu konu [Production Verisini Yeniden Kullanmak: Rıza, Anonimleştirme ve Kalite](/ai-systems-architecture/tr/data-governance/data-lifecycle/reusing-production-data/) sayfasında ele alınır. Teacher çıktıları ucuza hacim sağlar ve distillation'ın temelidir. Elle yazılmış örnekler, production'ın nadiren gösterdiği nadir durumları ve sınırları kapsar. Her kaynak eğitimden önce eval set'e karşı tekilleştirilir; çünkü eğitime sızmış bir eval vakası davranışı değil ezberi ölçer.
+
+### Entegrasyon Tarafından Bakınca Yöntemler
+
+Mimari açıdan üç eğitim yöntemi önemlidir ve farkları nasıl hesaplandıklarında değil, hangi veriye ihtiyaç duyduklarındadır. Supervised fine-tuning (SFT), girdi-çıktı çiftlerine ihtiyaç duyar ve modele hedeflere benzer çıktılar üretmeyi öğretir. Yaygın kullanılan biçimi Direct Preference Optimization (DPO) olan preference optimization, aynı girdi için tercih edilen ve reddedilen bir çıktı çiftine ihtiyaç duyar ve modele birini diğerinin önüne koymayı öğretir; mükemmel cevabı yazmanın, iki cevaptan daha iyisini seçmekten zor olduğu ton ve sınır davranışlarına uygundur. Reinforcement fine-tuning ise bir grader'a, yani bir çıktıyı puanlayan bir programa ya da modele ihtiyaç duyar ve modeli o puana göre optimize eder; grader eğitim pipeline'ının production bağımlılığı ve bir saldırı yüzeyi haline gelir, çünkü açığı olan bir grader modele o açığı istismar etmeyi öğretir. Örneğin Amazon Bedrock, özelleştirme yöntemleri olarak supervised fine-tuning, reward function'larla reinforcement fine-tuning ve distillation'ı belgeler (Kasım 2026 itibarıyla).
+
+Yöntemden bağımsız ikinci eksen, kaç ağırlığın değiştiğidir. Full fine-tuning her parametreyi günceller ve base ile aynı boyutta eksiksiz bir model üretir. Parameter-efficient fine-tuning (PEFT) base'i dondurur ve eklenen küçük bir ağırlık kümesini eğitir. Baskın biçimi olan Low-Rank Adaptation (LoRA), seçilen ağırlık matrislerine rank'ı `r` olan iki ince matrisin çarpımını ekler; Hu ve arkadaşları, GPT-3 175B üzerinde bunun full fine-tuning'e kıyasla eğitilebilir parametre sayısını 10.000 kat, eğitim sırasındaki GPU belleğini üç kat azalttığını ve kendi değerlendirmelerinde kaliteyi eşit tuttuğunu raporlar (ICLR 2022). Mimari açıdan sonuç serving'dedir: bir LoRA adapter'ı, paylaşılan bir base'in üzerine yüklenebilen onlarca ila yüzlerce megabaytlık bir dosyadır; full fine-tune ise kendi GPU'larına ihtiyaç duyan modelin bir kopyasıdır.
+
+:::caution[Chat template'te eğitim-serving uyumsuzluğu]
+Bir fine-tune, üzerinde eğitildiği token dizisini birebir öğrenir; chat template'i, system prompt'un konumunu ve tool tanım biçimini de. Onu mesajları yeniden sıralayan, system bloklarını birleştiren ya da tool'ları farklı render eden bir gateway üzerinden sunmak, hiçbir hatanın açığa çıkarmadığı sessiz bir kalite kaybı üretir. Eğitim örneklerini production'ın kullandığı prompt oluşturma koduyla üretin ve loglanmış production isteklerinden bir örneklemi eval kapısının parçası olarak aday model üzerinden tekrar oynatın.
+:::
+
+## Distillation: Kanıtlanmış Bir Davranışı Daha Küçük Bir Modele Taşımak
+
+Distillation, model seçiminin alışılmış sırasını tersine çevirir. Yeterince iyi bir küçük model aramak yerine ekip önce görevi büyük bir model üzerinde kanıtlar, ardından o görevin dağılımında büyük modelle eşleşen küçük bir model üretir. Pipeline beş adımdır. Temsili girdiler, tercihen production trafiğinden, nadir ama önemli dilimler de bulunacak şekilde katmanlı olarak toplanır. Teacher her girdi için çıktı üretir; çoğu zaman production'ın ödeyeceğinden daha fazla talimat, örnek ve reasoning ile, çünkü etiketleme maliyeti bir kez ödenir. Bir filtre doğrulamadan geçemeyen teacher çıktılarını çıkarır: schema kontrolleri, bir grader, birden fazla örnek arasındaki uyum veya bir alt kümede insan incelemesi. Student, kalan çiftler üzerinde eğitilir. Son olarak student, hiç görmediği bir held-out set üzerinde, dilim dilim teacher'la karşılaştırılır.
+
+```mermaid
+flowchart TD
+    P["Stratified production inputs"] --> T["Teacher with rich prompt"]
+    T --> F{"Validate: schema, grader, self-agreement"}
+    F -->|"rejected"| X["Discard or send to human review"]
+    F -->|"accepted"| D[("Distillation set version")]
+    D --> S["Train student"]
+    H[("Held-out set, never trained on")] --> E["Compare student vs teacher by slice"]
+    S --> E
+    E --> R{"Gap within budget on every slice?"}
+    R -->|"yes"| DEP["Deploy student, teacher as fallback"]
+    R -->|"no"| P
+```
+*Bir distillation pipeline'ı. Filtre adımı student'ın neyi taklit edeceğine, held-out karşılaştırma ise nerede kullanılabileceğine karar verir.*
+
+Doğruluk argümanını iki adım taşır. Filtre adımı önemlidir, çünkü student kendisine gösterilen her şeyi, teacher'ın hataları dahil, taklit eder; zamanın %94'ünde doğru olan ve filtresiz distill edilen bir teacher, student'a kalan %6'yı aynı güvenle yeniden üretmeyi öğretir. Dilim bazlı karşılaştırma önemlidir, çünkü toplam metrik asıl önemli hataları gizler: bir student genelde teacher'la %98 eşleşip uzun, çok dilli ya da adversarial olan %3'lük girdide çok geride kalabilir; bunlar da çoğu zaman hata maliyeti en yüksek girdilerdir.
+
+Hosted platformlar bu pipeline'ı paketler. Amazon Bedrock Model Distillation, Kasım 2026 itibarıyla dokümantasyonuna göre, `.jsonl` dosyalarındaki prompt'ları ya da invocation log'larını alır, seçilen teacher'dan yanıt üretir, benzer prompt'lar üretmek ve set'i en fazla 15.000 prompt-yanıt çiftine büyütmek için kendi veri sentezi tekniklerini uygulayabilir, teacher çağrılarını teacher'ın on-demand fiyatından faturalar ve student'ı sonuç üzerinde fine-tune eder; loglanmış yanıtlar yeniden kullanıldığında job'da belirtilen teacher'ın loglardaki modelle eşleşmesi gerekir. Böyle bir servis pipeline işinden tasarruf ettirir ve student'ı aynı platformda tutar. Filtreyi ve held-out karşılaştırmayı ortadan kaldırmaz; ikisi de ekibin sorumluluğunda kalır.
+
+### Neden İşe Yarar, Nerede İşe Yaramaz Olur
+
+Distillation'ın arkasındaki mekanizma şudur: dar bir görev, büyük bir modelin yapabildiklerinin küçük bir bölümünü kaplar ve daha küçük bir model, tam olarak o bölümün çok sayıda örneğini gördüğünde o bölüm için yeterli kapasiteye sahiptir. Hinton, Vinyals ve Dean klasik versiyonu 2015'te tarif etti: küçük bir ağı büyük bir ağın çıktı dağılımı üzerinde eğitmek, yalnızca kesin etiketlerle eğitmekten daha fazlasını aktarır. Hosted teacher'larda student genellikle dağılımın tamamını değil yalnızca örneklenmiş metni görür; bu yüzden aktarım daha kabadır ve teacher'ın gerekçesini (rationale) ek eğitim sinyali olarak eklemek yardımcı olur: Hsieh ve arkadaşları, gerekçeler ve mevcut verinin %80'i kullanılarak eğitilen 770M parametreli bir student'ın bir benchmark'ta 540B parametreli bir modeli geçtiğini raporlar (Findings of ACL 2023).
+
+Sınır, aynı özelliğin diğer yüzüdür. Student, teacher'ın davranışını kendisine gösterilen dağılımda öğrenir; dışındaki hiçbir şeyi öğrenmez. Gudibande ve arkadaşları, tescilli bir asistanın çıktıları üzerinde fine-tune edilen açık modellerin onun üslubunu crowd değerlendiricileri ikna edecek kadar iyi taklit ettiğini, ancak taklit verisinin yoğun kapsamadığı görevlerde olgusal doğruluk farkını pek kapatmadığını buldu (arXiv 2023). Mimari açıdan bunun anlamı, distill edilmiş bir student'ın örtük bir girdi sözleşmesi olan bir uzman olduğudur: eğitim dağılımına benzeyen girdilerde güvenilirdir ve o dağılımın dışındaki hataları doğru cevaplarından ayırt edilemez. Bu sözleşmeye saygı gösteren tasarım teacher'ı erişilebilir tutar ve student'ın ele almaması gereken girdileri ona yönlendirir; bu, [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) sayfasında anlatılan cascade desenidir.
+
+Provider koşulları teknik değil hukuki bir kısıt ekler. OpenAI'ın Business Terms'ü, Kasım 2026 itibarıyla, çıktının OpenAI'ın ürün ve hizmetleriyle "rekabet eden herhangi bir yapay zeka modeli geliştirmek" için kullanılmasını yasaklar; OpenAI hizmetlerinin parçası olarak sunulan modellerin fine-tune edilmesi ile üçüncü taraflara dağıtılmayan kurum içi sınıflandırma veya embedding modelleri için istisnalar tanır. Diğer provider'ların koşulları ve open-weight model lisansları da çıktıların başka modelleri eğitmekte kullanılmasına dair kendi maddelerini içerir; hangi teacher'ın hangi student'ı hukuken eğitebileceği, deployment'tan sonra değil ilk distillation job'ından önce hukuk ekibine sorulacak bir sorudur.
+
+### Uygulamalı Örnek: Bir Ticket Sınıflandırma Bileşenini Distill Etmek
+
+Örnek olarak, gelen destek ticket'larını sınıflandıran ve bunlardan alan çıkaran, ayda 30 milyon istek işleyen, istek başına 1.200 girdi ve 150 çıktı token'ı kullanan bir bileşen varsayalım. Milyon girdi token'ı için $2,50 ve milyon çıktı token'ı için $10,00 varsayılan fiyatlarla hosted büyük bir modelde aylık fatura 36 milyar girdi token'ı × $2,50 / 1M = $90.000 artı 4,5 milyar çıktı token'ı × $10,00 / 1M = $45.000, yani $135.000'dır. Held-out set'te teacher vakaların %94'ünü geçer.
+
+Teacher ile 50.000 girdiyi, gerekçe dahil 2.000 girdi ve 400 çıktı token'lık daha zengin bir prompt'la etiketlemek 100 milyon × $2,50 / 1M = $250 artı 20 milyon × $10,00 / 1M = $200, yani $450 tutar; kiralık GPU'larda bir eğitim koşusunun birkaç yüz dolar tuttuğu varsayılır. Student, ekibin kendi GPU'larında sunulan 8B parametreli open-weight bir modeldir. Bir GPU'nun bu istek biçimi için saniyede 20 isteği sürdürebildiğini varsayalım. Ortalama yük 30M / (30 × 86.400 s), yani saniyede yaklaşık 11,6 istektir; ortalamanın üç katı varsayılan bir tepe değeriyle saniyede 35 istek iki GPU gerektirir, artı yedeklilik için bir tane. Varsayılan $2,50 GPU-saat fiyatıyla üç GPU ayda 3 × 730 × $2,50 = $5.475 tutar; aylık $10.000 varsayılan işletim eforuyla student ayda yaklaşık $15.500'e mal olur. Student held-out set'in %91'ini geçer.
+
+İki deployment karşılaştırılır. Yalnızca student kullanmak ayda $135.000 − $15.500 = $119.500 tasarruf sağlar ve 3 puanlık hata ekler; bu da ayda 900.000 fazladan yanlış çıktı demektir. Bir cascade, student'ın çıktısı üzerindeki bir güven kontrolünün başarısız olduğu %15'lik isteği teacher'a gönderir; bunun ek maliyeti 0,15 × $135.000 = $20.250'dir, dolayısıyla $119.500 − $20.250 = $99.250 tasarruf sağlar ve kontrolün student hatalarının çoğunu yakaladığı varsayımıyla %93'e ulaşarak yalnızca 1 puan, yani 300.000 yanlış çıktı ekler.
+
+İkisinin de para kazandırıp kazandırmadığı, bir yanlış çıktının neye mal olduğuna bağlıdır. Her biri $0,10 değerinde yeniden işleme tetikliyorsa yalnızca student $119.500 − $90.000 = $29.500, cascade ise $99.250 − $30.000 = $69.250 net kazandırır. Başabaş hata maliyeti yalnızca student için $119.500 / 900.000, yani yaklaşık $0,13; cascade için $99.250 / 300.000, yani yaklaşık $0,33'tür.
+
+```mermaid
+xychart-beta
+    title "Illustrative net monthly saving vs cost per extra error"
+    x-axis "Cost per extra wrong output (USD)" [0, 0.1, 0.2, 0.3, 0.4]
+    y-axis "Net saving (thousand USD)" -250 --> 150
+    line [119.5, 29.5, -60.5, -150.5, -240.5]
+    line [99.25, 69.25, 39.25, 9.25, -20.75]
+```
+*Fazladan bir hatanın maliyeti arttıkça yalnızca student (daha dik çizgi) ve cascade (daha yatık çizgi) seçeneklerinin net tasarrufu. Tüm girdiler örnek amaçlıdır.*
+
+Token tasarrufu sabittir; hata maliyeti ise hacimle ve kalite farkıyla ölçeklenir. Yalnızca student, hatalar neredeyse bedavaysa kazanır ve çizgisi üç kat hızlı düşer, çünkü üç kat fazla ek hata taşır. Cascade, teacher faturasının %15'i karşılığında çok daha geniş bir pay satın alır; distillation ile routing'in genellikle birlikte kullanılmasının sebebi budur. Sonucu dilim bazlı kalite farkı ve dürüst bir hata maliyeti belirler; fiyatlar yalnızca çizgileri kaydırır.
+
+:::tip[Distillation'dan sonra teacher'ı route üzerinde tutun]
+Distill edilmiş bir student en ucuz, teacher'ı fallback olarak kullanıldığında işletilir: düşük güvenli çıktıları ve eğitim dağılımının dışındaki girdileri teacher'a yönlendirin, bu vakaları da bir sonraki distillation set'i için aday olarak loglayın. Fallback payı böylece bir drift sinyali de olur, çünkü production student'ın öğrendiklerinden uzaklaştıkça yükselir.
+:::
+
+## Fine-Tune Edilmiş ve Distill Edilmiş Modelleri Sunmak
+
+Bir fine-tune'un nerede çalışacağını, onu kimin eğittiği ve neyin değiştirildiği belirler. Hosted bir fine-tune, onu eğiten provider'da, o provider'ın custom modellere ilişkin fiyatlandırma ve yaşam döngüsü kuralları altında çalışır ve yalnızca o provider'ın API'si üzerinden erişilebilir. Custom modellerin fiyat ve kapasite modelleri platformdan platforma farklıdır ve sık değişir; saatlik barındırma ücretleri, provisioned kapasite gereklilikleri ve base fiyatın üzerine eklenen inference primleri bunlara dahildir. Bunlar karar anında platform bazında kontrol edilecek tarihli bilgilerdir; deployment modellerinin genel karşılaştırması [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) sayfasındadır. Self-hosted bir full fine-tune operasyonel olarak ayrı bir modeldir: GPU belleğinde kendi ağırlıkları, kendi replikaları, kendi kapasite planı vardır. Self-hosted bir LoRA adapter'ı ise kendine özgü bir serving mimarisi olan durumdur.
+
+Multi-adapter serving, GPU belleğinde base modelin tek bir kopyasını tutar ve her isteğe farklı bir adapter uygular. Farklı adapter'lar için gelen istekler aynı batch'i paylaşabilir: base hesaplaması ortaktır, istek başına farklı olan yalnızca küçük low-rank çarpımlardır. Sheng ve arkadaşları S-LoRA ile bu tasarımın, adapter'ları host belleğinde tutup ihtiyaç anında GPU belleğine sayfalayarak tek bir GPU'dan binlerce eşzamanlı adapter sunabildiğini gösterdi (MLSys 2024). vLLM bu deseni uygular ve Kasım 2026 itibarıyla stable dokümantasyonuna göre istek, OpenAI uyumlu API'sinin sıradan `model` alanı üzerinden bir adapter seçer:
+
+```shell
+# Base model loaded once; adapters selected per request by name
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --enable-lora \
+  --lora-modules triage=/models/adapters/triage-v7 claims=/models/adapters/claims-v3 \
+  --max-loras 4 \
+  --max-lora-rank 16 \
+  --max-cpu-loras 32
+```
+
+`--max-loras` tek bir batch'te kaç adapter'ın bulunabileceğini sınırlar (konfigürasyon referansına göre varsayılan 1), `--max-lora-rank` yüklü adapter'lar arasındaki en büyük rank'tan küçük olamaz (varsayılan 16), `--max-cpu-loras` ise host belleğinde önbelleğe alınan adapter sayısını sınırlar ve `--max-loras`'tan küçük olamaz. Latency açısından önemli olan ilk parametredir: değeri 1 olduğunda farklı adapter'lara giden istekler aynı batch'i paylaşamaz ve karışık bir iş yükü adapter bazında sıraya girer. vLLM, `VLLM_ALLOW_RUNTIME_LORA_UPDATING` ortam değişkeni ayarlandığında adapter'ları özel endpoint'ler üzerinden çalışma anında yükleyip kaldırabilir; dokümantasyonu bunun güvenlik riski taşıdığını ve yalnızca izole, güvenilir ortamlarda kullanılması gerektiğini belirtir.
+
+Bellek hesabı desenin neden cazip olduğunu gösterir. Llama-3-8B boyutlarında bir model alalım: 32 katman, 4.096 hidden boyutu, 14.336 MLP boyutu ve 1.024 genişliğinde key ve value projeksiyonları. Bir katmanın yedi projeksiyon matrisinin tümüne uygulanan rank-16 bir adapter, matris başına `r × (d_in + d_out)` parametre ekler: query ve output projeksiyonları için her biri 131.072, key ve value için her biri 81.920, üç MLP matrisi için her biri 294.912; katman başına 1.310.720 ve toplamda yaklaşık 41,9 milyon. Parametre başına 2 byte ile bu yaklaşık 84 MB eder; base ağırlıklar ise yaklaşık 16 GB'tır. Bu tür yüz adapter yaklaşık 8,4 GB host belleğine sığar; aynı anda aktif olan birkaç tanesi de aksi halde KV cache'e gidecek GPU belleğini tüketir; bu trade-off [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasında tartışılır.
+
+:::danger[Bir tenant'ın verisiyle eğitilmiş adapter o tenant'ın verisidir]
+Müşteriye özel bir adapter, üzerinde eğitildiği kayıtların parçalarını üretebilir. Onu yanlış bir isim eşlemesi, önbelleğe alınmış bir routing kararı ya da varsayılan bir fallback yoluyla başka bir tenant'a sunmak, hiçbir veritabanı sorgulanmamış olsa bile tenant'lar arası bir veri ifşasıdır. Adapter seçimini istemcinin gönderdiği model adına değil, gateway'de kimliği doğrulanmış tenant'a bağlayın ve adapter kimliğini her isteğin audit log'una ekleyin.
+:::
+
+| Seçenek | Serving ayak izi | Yaşam döngüsü sahibi | Başlıca operasyonel risk | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Prompt'lanmış base model | Base dışında yok | Provider veya base'i barındıran | Prompt büyümesi, istek başına token maliyeti | Varsayılan; prompting'in güvenilir kıldığı her davranış |
+| Hosted fine-tune | Provider'ın yönettiği custom model | Provider, base emekliliğine bağlı | Teklif veya base'in geri çekilmesi; custom model fiyatı | Hosted base zaten seçilmiş; GPU operasyonu istenmiyor |
+| Self-hosted full fine-tune | Fine-tune başına tam model kopyası | Ekip | Varyant başına GPU maliyeti; yavaş rollout | Büyük davranış değişikliği veya yeni alan içeren az sayıda varyant |
+| Self-hosted LoRA adapter'ları | Bir base artı küçük adapter'lar | Ekip | Adapter routing hataları; batch etkileşimi | Tek base üzerinde görev veya tenant başına çok sayıda varyant |
+| Distill edilmiş küçük student | Küçük model, çoğu zaman self-hosted | Ekip; teacher yalnızca yeniden inşa için | Eğitim dağılımı dışında sessiz hata | Hata maliyeti ölçülmüş, yüksek hacimli, dar ve kararlı görev |
+
+Ekiplerin hafife aldığı sütun yaşam döngüsü sütunudur. Hosted bir fine-tune, base'inin emeklilik tarihini ve provider'ın fine-tuning teklifinin sürekliliğini miras alır: OpenAI'ın dokümantasyonu, Kasım 2026 itibarıyla, fine-tune edilmiş modellerin yalnızca base modelleri deprecate edilene kadar kullanılabilir kaldığını ve self-serve fine-tuning platformunun kademeli olarak kapatıldığını belirtir. Open-weight üzerinde self-hosted bir student'ın ise hiçbir dış emeklilik tarihi yoktur; teacher'ın emekliye ayrılması yalnızca bir sonraki yeniden inşayı etkiler. Bu bağımsızlık, regüle ortamlarda open-weight'e distillation lehine en güçlü argümanlardan biridir ve modeli kendiniz yamalamak, sunmak ve yeniden değerlendirmek yükümlülüğüyle birlikte gelir.
+
+## Versiyonlama, Eval Kapıları ve Emeklilik
+
+Bir fine-tune'un kimliği bir isim değil, bir demettir: base snapshot, dataset versiyonu, yöntem, eğitim konfigürasyonu ve bir student için teacher ile onun prompt'u. Aynı girdilerle yapılan iki koşu bile biraz farklı ağırlıklar üretir, çünkü eğitim donanım ve kütüphane versiyonları arasında bit düzeyinde tekrarlanabilir değildir; bu yüzden registry üretilen artefaktı digest'iyle, girdilerini ise versiyonlarıyla saklar. Registry'nin kendisi [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) sayfasında anlatılır; aşağıdaki kayıt bir fine-tune'un eklediği alanları gösterir.
+
+```yaml
+# Illustrative registry record; field names are not a standard
+artifact: triage-student
+version: 7
+weights_digest: sha256:4be1...        # the produced adapter or model
+base: {model: llama-3.1-8b-instruct, revision: pinned-commit}
+method: {type: sft-lora, rank: 16, epochs: 2}
+dataset: {id: triage-distill, version: 12, rows: 41250}
+teacher: {model: hosted-large-2026-09, prompt: triage-teacher-p5}
+eval:
+  heldout: {set: triage-heldout-v4, pass: 0.912, teacher_pass: 0.940}
+  worst_slice: {name: multilingual, pass: 0.861, budget: 0.85}
+  safety_suite: {version: s-9, regressions: 0}
+pii_filtered: true                     # recorded in data lineage
+rebuild_when: [base_retired, teacher_retired, fallback_share_above_0.25]
+```
+
+Eval bloğu üç ayrı kontrol içerir ve her biri farklı bir hatayı yakalar. Görev kontrolü, adayı yerine geçtiği referansla, yani teacher veya prompt'lanmış base ile, held-out bir set üzerinde ve tanımlanmış her dilimde karşılaştırır; tek bir toplam eşik yerine dilim başına bir bütçe kullanır. Regresyon kontrolü görevle hiçbir ilgisi olmayan bir genel yetenek dilimini çalıştırır; çünkü dar bir görev üzerinde fine-tuning, bileşenin hâlâ güvendiği davranışları, örneğin system prompt'taki talimatlara uymayı veya emin değilken cevaptan kaçınmayı, bozabilir; önceden var olan davranışın bu şekilde kaybına genellikle catastrophic forgetting denir. Güvenlik kontrolü red-team ve politika suite'ini çalıştırır; çünkü fine-tuning, zararsız veriyle bile, base'in sahip olacak şekilde eğitildiği reddetme davranışını zayıflatabilir; karar çerçevesi sayfası bunu belgeler, [Red Teaming ve Jailbreak Testleri](/ai-systems-architecture/tr/security/defenses/red-teaming/) sayfası da ele alır.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Training
+    Training --> Candidate: job finished
+    Candidate --> Rejected: eval gate failed
+    Candidate --> Canary: task, regression, safety passed
+    Canary --> Serving: online metrics within budget
+    Canary --> Rejected: online regression
+    Serving --> Superseded: newer version promoted
+    Serving --> RebuildRequired: base or teacher retirement notice
+    RebuildRequired --> Training: dataset and eval available
+    RebuildRequired --> FallbackOnly: rebuild impossible in window
+    Superseded --> Retired: rollback window over
+    FallbackOnly --> Retired
+    Rejected --> [*]
+    Retired --> [*]
+```
+*Fine-tune edilmiş bir model versiyonunun yaşam döngüsü. Emeklilik bildirimi bir incident değil, son tarihi olan bir durum geçişidir.*
+
+İki geçiş dikkat ister. `Canary`, offline kapı ile tam trafik arasında durur, çünkü offline held-out set'ler production'ın gerisinde kalır; aday gerçek trafiğin küçük bir payını alırken online kalite sinyalleri mevcut versiyonla karşılaştırılır; bunun için [Canary Sürümü](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/canary-release/) sayfasındaki trafik kaydırma mekanikleri ve [Online Deneyler: A/B Test, Shadow Mode, Canary](/ai-systems-architecture/tr/evaluation/evals-in-delivery/online-experimentation/) sayfasındaki istatistikler kullanılır. `RebuildRequired` durumuna base modelin emeklilik bildirimiyle girilir ve `Training`'e tek çıkışı, dataset'in ve eval set'in hâlâ mevcut olmasını gerektirir. Bu pencere için öncelik süresi hesabı, yani tespit artı doğrulama artı rollout'un bildirim süresine sığması, [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındadır; bir fine-tune için eğitim koşusu ve kapının tamamı doğrulama terimine eklenir.
+
+Bu geçişi ucuz tutan bir pratik yeniden inşa provasıdır: yeni bir base model kullanıma sunulduğunda, henüz hiçbir şey emekliye ayrılmamış olsa bile, mevcut dataset'i onun üzerinde yeniden eğitin ve kapıyı çalıştırın. Prova gerçek yeniden inşa süresini ölçer ve sıklıkla diğer sonucu da ortaya çıkarır: yeni base bir prompt'la artık fine-tune'la eşleşmektedir ve ağırlıklar yeniden inşa edilmek yerine emekliye ayrılabilir.
+
+## Hata Türleri ve Operasyon
+
+Fine-tune'lar ve student'lar sessizce bozulur: iyi biçimlendirilmiş çıktılar ve kararlı latency sürerken trafiğin bir kısmında kalite düşer. Aşağıdaki her hata, çıktıları bir referansla karşılaştıran bir sinyal gerektirir.
+
+```mermaid
+timeline
+    title Illustrative silent drift of a distilled student
+    Month 0 : Student distilled from three months of tickets
+            : Held-out pass 91 percent, teacher fallback 12 percent
+    Month 4 : New product line launches, new ticket vocabulary
+            : Confidence check calibrated on old traffic still passes
+    Month 5 : Fallback share flat, misrouted tickets rise in one queue
+    Month 6 : Sampled teacher comparison shows 74 percent agreement on new slice
+            : New slice added to distillation set, student v8 trained
+```
+*Distill edilmiş bir student'ın sessiz drift'ine dair örnek bir incident. Fallback kuralı tetiklenmedi, çünkü student hiç görmediği girdiler konusunda emindi.*
+
+Zaman çizelgesi, cascade'in kendi sinyalinin neden başarısız olduğunu ortaya koyar. Güven kontrolü student'ın çıktısının ne kadar emin göründüğünü ölçüyordu ve bir student çoğu zaman en emin olduğu girdileri dağılımının dışında bulur, çünkü eğitimdeki hiçbir şey ona orada emin olmamayı öğretmemiştir. İşe yarayan detektör student'tan bağımsızdı: production trafiğinin küçük, sürekli bir örnekleminin teacher'a da gönderilmesi ve uyumun dilim bazında izlenmesi; bu yöntem [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) sayfasında anlatılır. Maliyeti teacher faturasının yüzde birkaçıdır ve kendinden emin biçimde yanılan bir student'ı gören tek sinyaldir.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Eğitim-serving uyumsuzluğu | Prompt template, tool biçimi veya mesaj sırası eğitimden farklı | Offline eval'den düşük kalite, hata yok | Eval kapısında loglanmış production isteklerini tekrar oynatma | Eğitim verisini production prompt oluşturma koduyla üretme |
+| Student'ın dağılım drift'i | Distillation sonrası production girdilerinin değişmesi | Yeni bir dilimde kendinden emin yanlış çıktılar | Dilim bazında örneklenmiş teacher uyumu; fallback payı | Dilimi distillation set'ine ekleyip yeniden eğitme; fallback kuralını genişletme |
+| Teacher'dan miras hatalar | Filtrelenmemiş teacher çıktılarıyla eğitim | Student teacher'ın hatalarını yüksek güvenle tekrarlar | Eğitim örnekleminin insan denetimi; teacher ile hata örtüşmesi | Teacher çıktılarını doğrulama; nadir dilimlerde insan incelemesi |
+| Yetenek regresyonu | Dar fine-tune'un genel davranışı bozması | Yok sayılan system talimatları, daha az cevaptan kaçınma | Kapıda genel yetenek dilimi | Eğitime genel veri karıştırma; epoch veya rank'ı düşürme |
+| Güvenlik regresyonu | Fine-tuning'in reddetmeleri zayıflatması | Base'in reddettiği politika ihlalleri | Her adayda güvenlik suite'i | Sürümü güvenlik kapısına bağlama; eğitime güvenlik örnekleri ekleme |
+| Adapter'ın yanlış yönlendirilmesi | Yanlış adapter isim eşlemesi veya fallback | Görev dışı çıktılar, olası tenant'lar arası ifşa | Her trace'te adapter ID; adapter bazında çıktı kontrolleri | Gateway'de tenant'a bağlı adapter seçimi; audit log |
+| Batch etkileşimi | `max-loras` için çok fazla farklı adapter | Karışık trafikte latency sıçramaları | Adapter başına p95 latency; kuyruk süresi | Adapter slotlarını artırma; trafiği gruplama; sık kullanılan adapter'ları birleştirme |
+| Yeniden inşa edilemeyen artefakt | Dataset veya eval kaybı, base emekli | Bildirim penceresinde yeniden eğitme yolu yok | Sunulan her versiyon için girdilerin varlığını kontrol eden registry | Dataset ve eval'leri sürüm artefaktı olarak versiyonlama; yeniden inşa provası |
+| Grader istismarı | Kusurlu bir grader'a karşı reinforcement fine-tuning | Yüksek grader puanı, düşük gerçek kalite | Yüksek puanlı çıktıların insan incelemesi; ikinci grader | Grader'ı sağlamlaştırma; eğitimin hiç görmediği bir grader'ı ayrı tutma |
+
+İki satırın prompt'lanmış sistemlerde karşılığı yoktur. Grader istismarı, bir metriğin hedefe dönüşmesinin eğitim zamanındaki versiyonudur: model tam da onu ölçmesi gereken puana karşı optimize edilir; bu yüzden ikinci, bağımsız bir değerlendirme yapısı gereği zorunludur. Adapter'ın yanlış yönlendirilmesi bir konfigürasyon hatasını bir veri koruma olayına dönüştürür; bu yüzden adapter kimliği, [LLM Observability Temelleri: Trace, Token ve Maliyet](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında anlatıldığı gibi, model ve prompt versiyonlarının yanında her istek trace'inde yer almalıdır.
+
+Eğitim pipeline'ının güvenlik yüzeyi, sunulan modelden daha geniştir. Eğitim verisi bir enjeksiyon noktasıdır: geri bildirim kanalları veya loglanan trafik üzerinden dataset'e örnek yerleştirebilen bir saldırgan, yalnızca bir tetikleyiciyle ortaya çıkan bir davranış yerleştirebilir; bu, [AI Tedarik Zinciri Güvenliği: Model, Dataset, MCP Server](/ai-systems-architecture/tr/security/defenses/supply-chain/) sayfasında ele alınan bir tedarik zinciri meselesidir. Ağırlıkların kendisi de hassas bir varlıktır, çünkü eğitim kayıtlarının ezberlenmiş parçalarını içerebilir; bu yüzden üzerinde eğitildikleri veri gibi saklanır ve erişim denetimine tabi tutulur. Silme yükümlülükleri de geçerlidir: ağırlıklara eğitilmiş bir kayıt ancak o kayıt olmadan yeniden eğitimle kaldırılabilir; kişisel verinin eğitimden önce filtrelenmesinin ve bu filtrelemenin data lineage'a kaydedilmesinin sebebi budur.
+
+## Ne Zaman Fine-Tune, Ne Zaman Distillation, Ne Zaman Hiçbiri
+
+Açık analizi prompting'e, örneklere ve structured output'a rağmen süren kararlı bir davranış açığı gösterdiğinde, hacim kalan hataları pahalı kıldığında ve ekip dataset'i ve eval set'i versiyonlu sürüm girdileri olarak tutabildiğinde fine-tune edin. Aynı base'in görev veya tenant başına birkaç varyantı varsa ve ekip zaten GPU serving işletiyorsa self-hosted bir base üzerinde LoRA adapter'ını tercih edin; base hosted ise, ekip GPU işletmiyorsa ve provider'ın custom model teklifi ile base emeklilik takvimi bileşenin planlanan ömrüne karşı kontrol edilmişse hosted bir fine-tune'u tercih edin. Değişen olguları eklemek, bir schema'nın zorlayabileceği şeyi düzeltmek için, silinmesi gerekebilecek kayıtlar üzerinde ya da fine-tuning teklifinin bileşenden uzun yaşayacağı teyit edilmemiş bir platformda fine-tune etmeyin.
+
+Bir görev dar ve kararlı olduğunda, büyük bir modelde kanıtlandığında, hacmi yüksek olduğunda ve hata maliyeti uygulamalı örnektekine benzer bir başabaş hesabı yapmaya yetecek kadar iyi bilindiğinde distill edin. Bir provider'ın emeklilik takviminden veya data residency kısıtlarından bağımsızlık başlı başına bir gereklilikse, örneğin versiyonun herhangi bir vendor'ın desteklediğinden daha uzun süre sabitlenmesi gereken regüle ortamlarda, open-weight'e distillation'ı tercih edin. Student'ı, teacher'ın fallback olduğu bir cascade'in arkasında ve drift için bağımsız, örneklenmiş bir karşılaştırmayla devreye alın. Genel bir asistan gibi girdi dağılımı açık uçlu bir görevi distill etmeyin; student üslubu taklit eder ve eğitim verisinin dışında özde başarısız olur. Koşulları buna izin vermeyen bir teacher'dan distill etmeyin ve teacher'ın kendi çıktı kalitesini ölçmeden distill etmeyin, çünkü student kendisine gösterileni aşamaz.
+
+Prompt'lanmış baseline çıtayı karşıladığında, hacim token tasarruflarının bir eğitim pipeline'ını ve işletimini karşılamasına yetmeyecek kadar düşük olduğunda ya da fine-tune'u inşa edip doğrulamak için gereken süre içinde yeni bir base model bekleniyorsa hiçbirini yapmayın. Bu son koşulu her base sürümünde yeniden kontrol edin: bir model neslinde gerekçelendirilmiş bir fine-tune, bir sonrakinde çoğu zaman gereksizdir.
+
+Komşu konular başka sayfalarda ele alınır. Ağırlıkların değiştirilip değiştirilmeyeceği [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasının konusudur. Bir student ile bir teacher arasında routing [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) sayfasındadır. Bir modeli yeniden eğitmek yerine sayısal hassasiyetini düşürerek küçültmek [Quantization ve Model Sıkıştırma](/ai-systems-architecture/tr/inference/fundamentals/quantization/), sonucu sunacak GPU'ları boyutlandırmak ise [GPU Kapasite Planlaması](/ai-systems-architecture/tr/inference/production-serving/gpu-capacity-planning/) sayfasındadır. Eğitimin kendisinin nasıl hesaplandığı bu el kitabının kapsamı dışındadır; aşağıdaki makaleler giriş noktalarıdır.
+
+## İleri Okuma
+
+- Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen, *LoRA: Low-Rank Adaptation of Large Language Models*, ICLR, 2022.
+- Geoffrey Hinton, Oriol Vinyals, and Jeff Dean, *Distilling the Knowledge in a Neural Network*, NIPS Deep Learning Workshop, 2014 (arXiv 2015).
+- Ying Sheng et al., *S-LoRA: Serving Thousands of Concurrent LoRA Adapters*, MLSys, 2024.
+- Cheng-Yu Hsieh et al., *Distilling Step-by-Step! Outperforming Larger Language Models with Less Training Data and Smaller Model Sizes*, Findings of ACL, 2023.
+- Arnav Gudibande et al., *The False Promise of Imitating Proprietary LLMs*, arXiv, 2023.
+- Amazon Web Services, *Customize a model with distillation in Amazon Bedrock*, Amazon Bedrock User Guide, Kasım 2026'da erişildi.

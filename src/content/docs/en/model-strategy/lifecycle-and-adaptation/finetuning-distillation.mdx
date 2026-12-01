@@ -1,3 +1,241 @@
 ---
 title: "Fine-Tuning and Distillation: An Integration Perspective"
+description: How a fine-tune or distilled student becomes a versioned build artifact, how to serve adapters, gate releases on evals, and rebuild when the base retires.
+lastUpdated: 2026-12-01
 ---
+
+Fine-tuning adjusts a model's weights on examples of the task so that the desired behavior becomes the model's default output, without the instructions and examples that would otherwise travel in every prompt. Distillation is a specific use of fine-tuning: a large model, the teacher, produces outputs on representative inputs, and a smaller model, the student, is trained on those outputs until it reproduces the teacher's behavior on that task at a fraction of the inference cost. Whether to change the weights at all is decided by gap analysis, covered in [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/). This page starts where that decision ends: the weights are going to change, and the system has to produce, evaluate, serve, version, and eventually replace them.
+
+The problem that forces this page to exist is that a fine-tuned model is not a configuration change. It is a new build artifact with inputs (a base model snapshot, a training dataset, a method, hyperparameters), a build step that takes hours and costs money, an output that cannot be inspected to explain any single answer, and a dependency on a base model that will be retired on someone else's schedule. Teams that treat a fine-tune as a one-off notebook result discover this when the base is retired and the training data no longer exists in usable form.
+
+The core trade-off is ownership against lifecycle burden. A fine-tune or a distilled student moves a behavior into an asset the team controls: no per-request instruction tokens, a smaller and cheaper model for a proven task, and, for an open-weight student, independence from any provider's retirement calendar. In exchange, the team takes on a training pipeline, an evaluation gate that must catch regressions the base model never had, a serving footprint, and a rebuild obligation every time the base changes. The deciding question is whether the behavior is stable enough and the volume large enough for that pipeline to pay for itself.
+
+## The Fine-Tune as a Build Artifact
+
+A fine-tune has the structure of any compiled artifact: versioned inputs, a build, a test gate, a registry, and a deployment. The "source code" is a dataset, the "compiler" is a training job that is only approximately reproducible, and the "tests" are statistical.
+
+```mermaid
+flowchart LR
+    LOG["Production traffic and labels"] --> CUR["Curation: dedupe, PII filter, hold-out split"]
+    CUR --> DS[("Dataset version")]
+    DS --> JOB["Training job on base snapshot"]
+    CFG["Method and hyperparameters"] --> JOB
+    JOB --> CAND["Candidate weights or adapter"]
+    CAND --> GATE{"Eval gate: task, regression, safety"}
+    EV[("Eval set version")] --> GATE
+    GATE -->|"pass"| REG[("Model registry")]
+    GATE -->|"fail"| CUR
+    REG --> SRV["Serving: hosted endpoint or self-hosted"]
+    SRV --> MON["Online quality and drift"]
+    MON -.->|"retrain trigger"| CUR
+```
+*The fine-tune build pipeline. Every box on the left of the gate is an input that must be versioned for the output to be rebuildable.*
+
+The diagram is read from the outputs backwards. The registry entry is only useful if it points at everything needed to produce it again: the dataset version, the eval set version, the base snapshot, and the training configuration. The dotted arrow from monitoring back to curation is the part most often missing: production drift and base-model retirement are both rebuild triggers, and a pipeline that runs once cannot respond to either. Storing these inputs as immutable, content-addressed artifacts follows the same discipline as [Artifact Management](https://gorkemsari.github.io/distributed-systems/en/deployment/gitops-cicd/artifact-management/) for container images; what is different is that the dataset is the artifact with the longest useful life, outliving every set of weights trained from it.
+
+### The Training Data Contract
+
+A training example is a recorded request and the response the component should have produced. The most consequential property of that record is that it must have the shape of a production request. If production sends a system prompt, a tool list, retrieved passages, and a user turn, the training examples must contain the same parts in the same chat template, with realistic noise such as irrelevant retrieved passages. A model fine-tuned on bare question-answer pairs and then served behind a 2,000-token system prompt is being evaluated on an input distribution it never saw.
+
+The data comes from three places. Production logs with human corrections give the most representative inputs and the most trustworthy labels, but they carry personal data and must pass the same consent and minimization rules as any secondary use, covered in [Reusing Production Data: Consent, Anonymization, and Quality](/ai-systems-architecture/en/data-governance/data-lifecycle/reusing-production-data/). Teacher outputs give volume cheaply and are the basis of distillation. Hand-written examples give coverage of rare cases and boundaries that production rarely shows. Every source is deduplicated against the eval set before training, because an eval case that leaked into training measures memorization, not behavior.
+
+### Methods, Seen From the Integration Side
+
+Three training methods matter architecturally, and they differ in what data they need, not in how they are computed. Supervised fine-tuning (SFT) needs input-output pairs and teaches the model to produce outputs like the targets. Preference optimization, of which Direct Preference Optimization (DPO) is the widely used form, needs pairs of a preferred and a rejected output for the same input and teaches the model to rank one over the other; it suits tone and boundary behavior where writing the perfect answer is harder than choosing the better of two. Reinforcement fine-tuning needs a grader, a program or a model that scores an output, and optimizes the model against that score; the grader becomes a production dependency of the training pipeline and an attack surface, because a grader with a loophole trains a model to exploit it. Amazon Bedrock, for example, documents supervised fine-tuning, reinforcement fine-tuning with reward functions, and distillation as customization methods (as of November 2026).
+
+Orthogonal to the method is how many weights change. Full fine-tuning updates every parameter and produces a complete model of the same size as the base. Parameter-efficient fine-tuning (PEFT) freezes the base and trains a small set of added weights. The dominant form, Low-Rank Adaptation (LoRA), adds to selected weight matrices a product of two thin matrices of rank `r`; Hu and colleagues report that on GPT-3 175B it reduced trainable parameters by a factor of 10,000 and GPU memory during training by a factor of three compared with full fine-tuning, with quality on par in their evaluations (ICLR 2022). For architecture, the consequence is in serving: a LoRA adapter is a file of tens to hundreds of megabytes that can be loaded on top of a shared base, while a full fine-tune is another copy of the model that needs its own GPUs.
+
+:::caution[Train-serve skew in the chat template]
+A fine-tune learns the exact token sequence it was trained on, including the chat template, the position of the system prompt, and the tool-definition format. Serving it through a gateway that reorders messages, merges system blocks, or renders tools differently produces a quiet quality loss that no error reveals. Generate training examples from the same prompt-assembly code that production uses, and replay a sample of logged production requests through the candidate as part of the eval gate.
+:::
+
+## Distillation: Moving a Proven Behavior Into a Smaller Model
+
+Distillation reverses the usual order of model selection. Instead of searching for a small model that is good enough, the team first proves the task on a large model, then manufactures a small model that matches the large one on that task's distribution. The pipeline has five steps. Representative inputs are collected, ideally from production traffic, stratified so that rare but important slices are present. The teacher generates outputs for each input, often with more instructions, examples, and reasoning than production would pay for, because labeling cost is paid once. A filter removes teacher outputs that fail validation: schema checks, a grader, agreement among several samples, or human review on a subset. The student is trained on the surviving pairs. Finally, the student is evaluated against the teacher on a held-out set the student never saw, slice by slice.
+
+```mermaid
+flowchart TD
+    P["Stratified production inputs"] --> T["Teacher with rich prompt"]
+    T --> F{"Validate: schema, grader, self-agreement"}
+    F -->|"rejected"| X["Discard or send to human review"]
+    F -->|"accepted"| D[("Distillation set version")]
+    D --> S["Train student"]
+    H[("Held-out set, never trained on")] --> E["Compare student vs teacher by slice"]
+    S --> E
+    E --> R{"Gap within budget on every slice?"}
+    R -->|"yes"| DEP["Deploy student, teacher as fallback"]
+    R -->|"no"| P
+```
+*A distillation pipeline. The filter step decides what the student imitates; the held-out comparison decides where it may be used.*
+
+Two steps carry the correctness argument. The filter step matters because the student imitates whatever it is shown, including the teacher's errors; a teacher that is right 94% of the time and is distilled without filtering teaches a student to reproduce the other 6% with the same confidence. The per-slice comparison matters because the aggregate hides the failures that count: a student can match the teacher at 98% overall and fall far behind on the 3% of inputs that are long, multilingual, or adversarial, which are often the ones with the highest error cost.
+
+Hosted platforms package this pipeline. Amazon Bedrock Model Distillation, per its documentation as of November 2026, takes prompts in `.jsonl` files or invocation logs, generates responses from the chosen teacher, may apply its own data synthesis to generate similar prompts and grow the set to at most 15,000 prompt-response pairs, bills the teacher calls at the teacher's on-demand rate, and fine-tunes the student on the result; when logged responses are reused, the teacher named in the job must match the model in the logs. Such a service saves the pipeline work and keeps the student on the same platform. It does not remove the filter and held-out comparison, which remain the team's responsibility.
+
+### Why It Works, and Where It Stops Working
+
+The mechanism behind distillation is that a narrow task occupies a small part of what a large model can do, and a smaller model has enough capacity for that part when it is shown many examples of exactly it. Hinton, Vinyals, and Dean framed the classical version in 2015: training a small network on the output distribution of a large one transfers more than training on hard labels alone. With hosted teachers the student usually sees only sampled text, not the full distribution, so the transfer is coarser, and adding the teacher's rationale as extra training signal helps: Hsieh and colleagues report a 770M-parameter student outperforming a 540B-parameter model on one benchmark using rationales and 80% of the available data (Findings of ACL 2023).
+
+The limit is the same property seen from the other side. A student learns the teacher's behavior on the distribution it was shown, and nothing outside it. Gudibande and colleagues found that open models fine-tuned on outputs of a proprietary assistant imitated its style well enough to convince crowd raters, while closing little of the gap in factual accuracy on tasks not heavily covered by the imitation data (arXiv 2023). For architecture this means a distilled student is a specialist with an implicit input contract: it is reliable on inputs that resemble its training distribution, and its errors outside that distribution look exactly like its correct answers. The design that respects the contract keeps the teacher reachable and routes inputs the student should not handle to it, which is the cascade pattern described in [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/).
+
+Provider terms add a constraint that is legal rather than technical. OpenAI's Business Terms, as of November 2026, prohibit using output "to develop any artificial intelligence models that compete with" OpenAI's products and services, with exceptions for fine-tuning models provided as part of OpenAI's services and for internal classification or embedding models that are not distributed to third parties. Other providers' terms and open-weight model licenses contain their own clauses on using outputs to train other models; which teacher may legally train which student is a question for counsel before the first distillation job, not after deployment.
+
+### Worked Example: Distilling a Ticket Triage Component
+
+Assume, for illustration, a component that classifies and extracts fields from incoming support tickets at 30 million requests a month, with 1,200 input tokens and 150 output tokens per request. On a hosted large model at assumed prices of $2.50 per million input tokens and $10.00 per million output tokens, the monthly bill is 36 billion input tokens × $2.50 / 1M = $90,000 plus 4.5 billion output tokens × $10.00 / 1M = $45,000, so $135,000. On the held-out set the teacher passes 94% of cases.
+
+Labeling 50,000 inputs with the teacher, with a richer prompt of 2,000 input tokens and 400 output tokens including a rationale, costs 100 million × $2.50 / 1M = $250 plus 20 million × $10.00 / 1M = $200, so $450; a training run on rented GPUs is assumed at a few hundred dollars. The student is an 8B-parameter open-weight model served on the team's own GPUs. Assume one GPU sustains 20 requests a second for this request shape. The average load is 30M / (30 × 86,400 s), about 11.6 requests a second; with an assumed peak of three times average, 35 requests a second need two GPUs, plus one for redundancy. At an assumed $2.50 per GPU-hour, three GPUs cost 3 × 730 × $2.50 = $5,475 a month; with an assumed $10,000 a month of operating effort, the student costs about $15,500 a month. The student passes 91% of the held-out set.
+
+Two deployments are compared. Student-only saves $135,000 − $15,500 = $119,500 a month and adds 3 points of error, 900,000 more wrong outputs a month. A cascade sends the 15% of requests where a confidence check on the student's output fails to the teacher, at 0.15 × $135,000 = $20,250 extra, so it saves $119,500 − $20,250 = $99,250 and, assuming the check catches most student errors, reaches 93%, adding only 1 point, or 300,000 wrong outputs.
+
+Whether either saves money depends on what a wrong output costs. If each one triggers rework worth $0.10, student-only nets $119,500 − $90,000 = $29,500 and the cascade nets $99,250 − $30,000 = $69,250. The break-even error cost is $119,500 / 900,000, about $0.13, for student-only and $99,250 / 300,000, about $0.33, for the cascade.
+
+```mermaid
+xychart-beta
+    title "Illustrative net monthly saving vs cost per extra error"
+    x-axis "Cost per extra wrong output (USD)" [0, 0.1, 0.2, 0.3, 0.4]
+    y-axis "Net saving (thousand USD)" -250 --> 150
+    line [119.5, 29.5, -60.5, -150.5, -240.5]
+    line [99.25, 69.25, 39.25, 9.25, -20.75]
+```
+*Net saving of student-only (steeper line) and the cascade (flatter line) as the cost of one extra error grows. All inputs are illustrative.*
+
+Token savings are fixed; error cost scales with volume and with the quality gap. Student-only wins only when errors are nearly free, and its line falls three times faster because it carries three times the extra errors. The cascade buys a much wider margin for 15% of the teacher bill, which is why distillation and routing are usually deployed together. The per-slice quality gap and an honest error cost decide the outcome; prices only shift the lines.
+
+:::tip[Keep the teacher on the route after distillation]
+A distilled student is cheapest to operate with its teacher as the fallback: route low-confidence outputs and inputs outside the training distribution to the teacher, and log those cases as candidates for the next distillation set. The fallback share then doubles as a drift signal, because it rises when production moves away from what the student learned.
+:::
+
+## Serving Fine-Tuned and Distilled Models
+
+Where a fine-tune runs is decided by who trained it and what was changed. A hosted fine-tune runs on the provider that trained it, under that provider's pricing and lifecycle for custom models, and is reachable only through that provider's API. Pricing and capacity models for custom models differ between platforms and change often, including hourly hosting charges, provisioned capacity requirements, and inference premiums over the base rate; they are dated facts to check per platform at decision time, and the general comparison of deployment models is in [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/). A self-hosted full fine-tune is operationally a separate model: its own weights in GPU memory, its own replicas, its own capacity plan. A self-hosted LoRA adapter is the case with a distinct serving architecture.
+
+Multi-adapter serving keeps one copy of the base model in GPU memory and applies a different adapter per request. Requests for different adapters can share a batch: the base computation is shared, and only the small low-rank products differ per request. Sheng and colleagues showed with S-LoRA that this design can serve thousands of concurrent adapters from one GPU by keeping adapters in host memory and paging them into GPU memory on demand (MLSys 2024). vLLM implements the pattern, and as of its stable documentation in November 2026 the request selects an adapter through the ordinary `model` field of its OpenAI-compatible API:
+
+```shell
+# Base model loaded once; adapters selected per request by name
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --enable-lora \
+  --lora-modules triage=/models/adapters/triage-v7 claims=/models/adapters/claims-v3 \
+  --max-loras 4 \
+  --max-lora-rank 16 \
+  --max-cpu-loras 32
+```
+
+`--max-loras` bounds how many adapters can appear in a single batch (default 1 per the configuration reference), `--max-lora-rank` must be at least the largest rank among the loaded adapters (default 16), and `--max-cpu-loras` bounds the adapters cached in host memory and may not be smaller than `--max-loras`. The first parameter is the one that matters for latency: with a value of 1, requests for different adapters cannot share a batch, and a mixed workload is serialized by adapter. vLLM can also load and unload adapters at runtime through dedicated endpoints when the environment variable `VLLM_ALLOW_RUNTIME_LORA_UPDATING` is set, and its documentation warns that this carries security risk and belongs only in isolated, trusted environments.
+
+The memory arithmetic shows why the pattern is attractive. Take a model with Llama-3-8B dimensions: 32 layers, hidden size 4,096, MLP size 14,336, and key and value projections of width 1,024. A rank-16 adapter on all seven projection matrices of a layer adds `r × (d_in + d_out)` parameters per matrix: 131,072 each for the query and output projections, 81,920 each for key and value, and 294,912 each for the three MLP matrices, so 1,310,720 per layer and about 41.9 million in total. At 2 bytes per parameter that is about 84 MB, against about 16 GB for the base weights. A hundred such adapters fit in about 8.4 GB of host memory, and a handful active at once cost GPU memory that would otherwise go to the KV cache, the trade-off discussed in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/).
+
+:::danger[An adapter trained on one tenant's data is that tenant's data]
+A per-customer adapter can emit fragments of the records it was trained on. Serving it to another tenant, through a wrong name mapping, a cached routing decision, or a default fallback, is a cross-tenant data disclosure even though no database was queried. Bind adapter selection to the authenticated tenant in the gateway, never to a client-supplied model name, and include adapter identity in the audit log of every request.
+:::
+
+| Option | Serving footprint | Lifecycle owner | Main operational risk | When to prefer |
+|---|---|---|---|---|
+| Prompted base model | None beyond the base | Provider or base host | Prompt growth, per-request token cost | Default; any behavior prompting makes reliable |
+| Hosted fine-tune | Provider-managed custom model | Provider, tied to base retirement | Offer or base withdrawn; custom-model pricing | Hosted base already chosen; no GPU operations wanted |
+| Self-hosted full fine-tune | Full model copy per fine-tune | Team | GPU cost per variant; slow rollouts | Few variants with large behavior changes or a new domain |
+| Self-hosted LoRA adapters | One base plus small adapters | Team | Adapter routing errors; batch interference | Many variants per task or tenant on one base |
+| Distilled small student | Small model, often self-hosted | Team; teacher only for rebuilds | Silent failure outside the training distribution | High-volume, narrow, stable task with a measured error cost |
+
+The lifecycle column is the one teams underweight. A hosted fine-tune inherits the retirement date of its base and the continuity of the provider's fine-tuning offer: OpenAI's documentation, as of November 2026, states that fine-tuned models stay available only until their base models are deprecated and that its self-serve fine-tuning platform is being wound down. A self-hosted student on open weights has no external retirement date at all; the teacher's retirement only affects the next rebuild. That independence is one of the strongest arguments for distillation into open weights in regulated environments, and it comes with the obligation to patch, serve, and re-evaluate the model yourself.
+
+## Versioning, Evaluation Gates, and Retirement
+
+The identity of a fine-tune is a tuple, not a name: base snapshot, dataset version, method, training configuration, and, for a student, the teacher and its prompt. Two runs with identical inputs still produce slightly different weights, because training is not bit-for-bit reproducible across hardware and library versions, so the registry stores the produced artifact by digest and its inputs by version. The registry itself is described in [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/); the record below shows the fields a fine-tune adds.
+
+```yaml
+# Illustrative registry record; field names are not a standard
+artifact: triage-student
+version: 7
+weights_digest: sha256:4be1...        # the produced adapter or model
+base: {model: llama-3.1-8b-instruct, revision: pinned-commit}
+method: {type: sft-lora, rank: 16, epochs: 2}
+dataset: {id: triage-distill, version: 12, rows: 41250}
+teacher: {model: hosted-large-2026-09, prompt: triage-teacher-p5}
+eval:
+  heldout: {set: triage-heldout-v4, pass: 0.912, teacher_pass: 0.940}
+  worst_slice: {name: multilingual, pass: 0.861, budget: 0.85}
+  safety_suite: {version: s-9, regressions: 0}
+pii_filtered: true                     # recorded in data lineage
+rebuild_when: [base_retired, teacher_retired, fallback_share_above_0.25]
+```
+
+The eval block holds three separate checks, and each catches a different failure. The task check compares the candidate with the reference it replaces, the teacher or the prompted base, on a held-out set and on every declared slice, with a per-slice budget rather than one aggregate threshold. The regression check runs a general-capability slice that has nothing to do with the task, because fine-tuning on a narrow task can degrade behavior the component still relies on, such as following instructions in the system prompt or abstaining when unsure; this loss of previously present behavior is usually called catastrophic forgetting. The safety check runs the red-team and policy suite, because fine-tuning, even on benign data, can weaken refusal behavior the base was trained to have, as the decision framework page documents and [Red Teaming and Jailbreak Testing](/ai-systems-architecture/en/security/defenses/red-teaming/) covers.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Training
+    Training --> Candidate: job finished
+    Candidate --> Rejected: eval gate failed
+    Candidate --> Canary: task, regression, safety passed
+    Canary --> Serving: online metrics within budget
+    Canary --> Rejected: online regression
+    Serving --> Superseded: newer version promoted
+    Serving --> RebuildRequired: base or teacher retirement notice
+    RebuildRequired --> Training: dataset and eval available
+    RebuildRequired --> FallbackOnly: rebuild impossible in window
+    Superseded --> Retired: rollback window over
+    FallbackOnly --> Retired
+    Rejected --> [*]
+    Retired --> [*]
+```
+*Lifecycle of a fine-tuned model version. A retirement notice is a state transition with a deadline, not an incident.*
+
+Two transitions deserve attention. `Canary` sits between the offline gate and full traffic because offline held-out sets lag production; the candidate takes a small share of real traffic while online quality signals are compared against the incumbent, using the traffic-shifting mechanics of [Canary Release](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/canary-release/) and the statistics in [Online Experimentation: A/B Tests, Shadow Mode, Canary](/ai-systems-architecture/en/evaluation/evals-in-delivery/online-experimentation/). `RebuildRequired` is entered on the base model's retirement notice, and its only exit to `Training` requires that the dataset and eval set still exist. The lead-time arithmetic for that window, detection plus validation plus rollout within the notice period, is in [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/); for a fine-tune, the training run and its full gate are added to the validation term.
+
+A practice that keeps the transition cheap is the rebuild rehearsal: whenever a new base model becomes available, retrain the current dataset on it and run the gate, even if nothing is retired yet. The rehearsal measures the real rebuild duration, and it frequently reveals the other outcome, that the new base with a prompt now matches the fine-tune and the weights can be retired instead of rebuilt.
+
+## Failure Modes and Operations
+
+Fine-tunes and students fail quietly: well-formed outputs and stable latency while quality on part of the traffic declines. Every failure below needs a signal that compares outputs against a reference.
+
+```mermaid
+timeline
+    title Illustrative silent drift of a distilled student
+    Month 0 : Student distilled from three months of tickets
+            : Held-out pass 91 percent, teacher fallback 12 percent
+    Month 4 : New product line launches, new ticket vocabulary
+            : Confidence check calibrated on old traffic still passes
+    Month 5 : Fallback share flat, misrouted tickets rise in one queue
+    Month 6 : Sampled teacher comparison shows 74 percent agreement on new slice
+            : New slice added to distillation set, student v8 trained
+```
+*An illustrative drift incident. The fallback rule did not fire because the student was confident on inputs it had never seen.*
+
+The timeline isolates why the cascade's own signal failed. The confidence check measured how certain the student's output looked, and a student is often most certain on inputs outside its distribution, because nothing in training taught it to be uncertain there. The detector that worked was independent of the student: a small, continuous sample of production traffic sent to the teacher as well, with agreement tracked per slice, as described in [Quality Monitoring and Drift Detection](/ai-systems-architecture/en/llmops/observability/quality-drift/). Its cost is a few percent of the teacher bill, and it is the only signal that sees a confident student going wrong.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Train-serve skew | Prompt template, tool format, or message order differs from training | Lower quality than offline eval, no errors | Replay logged production requests in the eval gate | Build training data from production prompt assembly |
+| Distribution drift of a student | Production inputs change after distillation | Confident wrong outputs on a new slice | Sampled teacher agreement per slice; fallback share | Add slice to distillation set, retrain; widen fallback rule |
+| Inherited teacher errors | Unfiltered teacher outputs used for training | Student repeats teacher mistakes with high confidence | Human audit of a training sample; error overlap with teacher | Validate teacher outputs; human review on rare slices |
+| Capability regression | Narrow fine-tune degrades general behavior | Ignored system instructions, fewer abstentions | General-capability slice in the gate | Mix general data into training; lower epochs or rank |
+| Safety regression | Fine-tuning weakens refusals | Policy violations the base refused | Safety suite run on every candidate | Gate release on safety; add safety examples to training |
+| Adapter misrouting | Wrong adapter name mapping or fallback | Off-task outputs, possible cross-tenant disclosure | Adapter ID in every trace; per-adapter output checks | Gateway-bound adapter selection by tenant; audit log |
+| Batch interference | Too many distinct adapters for `max-loras` | Latency spikes for mixed traffic | p95 latency per adapter; queue time | Raise adapter slots; group traffic; merge hot adapters |
+| Unrebuildable artifact | Dataset or eval lost, base retired | No path to retrain in the notice window | Registry check that inputs exist for every serving version | Version datasets and evals as release artifacts; rebuild rehearsal |
+| Grader exploitation | Reinforcement fine-tuning against a flawed grader | High grader scores, poor real quality | Human review of high-scoring outputs; second grader | Harden grader; hold out a grader the training never sees |
+
+Two rows have no counterpart in prompted systems. Grader exploitation is the training-time version of a metric becoming a target: the model is optimized against exactly the score that is supposed to measure it, so a second, independent evaluation is required by construction. Adapter misrouting turns a configuration error into a data-protection incident, which is why adapter identity belongs in every request trace, alongside the model and prompt versions, as [LLM Observability Fundamentals: Traces, Tokens, and Cost](/ai-systems-architecture/en/llmops/observability/llm-observability/) describes.
+
+The security surface of the training pipeline is broader than the served model. Training data is an injection point: an attacker who can place examples into the dataset, through feedback channels or logged traffic, can implant behavior that appears only on a trigger, a supply-chain concern covered in [AI Supply Chain Security: Models, Datasets, MCP Servers](/ai-systems-architecture/en/security/defenses/supply-chain/). The weights themselves are a sensitive asset, since they may contain memorized fragments of training records, so they are stored and access-controlled like the data they were trained on. And erasure obligations apply: a record trained into weights can only be removed by retraining without it, which is why personal data is filtered before training and the filtering is recorded in the data lineage.
+
+## When to Fine-Tune, When to Distill, When to Do Neither
+
+Fine-tune when the gap analysis has shown a stable behavior gap that survives prompting, examples, and structured output, the volume makes the residual errors expensive, and the team can keep the dataset and eval set as versioned release inputs. Prefer a LoRA adapter on a self-hosted base when there are several variants of the same base, per task or per tenant, and the team runs GPU serving already; prefer a hosted fine-tune when the base is hosted, the team runs no GPUs, and the provider's custom-model offer and base retirement schedule have been checked against the component's planned life. Do not fine-tune to add changing facts, to fix what a schema can enforce, on records that may have to be erased, or on a platform whose fine-tuning offer is not confirmed to outlast the component.
+
+Distill when a task is narrow and stable, proven on a large model, high in volume, and its error cost is known well enough to compute a break-even like the one in the worked example. Prefer distillation into open weights when independence from a provider's retirement calendar or data residency is itself a requirement, as in regulated environments where the version must be pinned longer than any vendor supports. Deploy the student behind a cascade with the teacher as fallback and an independent sampled comparison for drift. Do not distill a task whose input distribution is open-ended, such as a general assistant; the student will imitate style and fail on substance outside its training data. Do not distill from a teacher whose terms forbid it, and do not distill before the teacher's own output quality is measured, because the student cannot exceed what it is shown.
+
+Do neither when the prompted baseline meets the bar, when the volume is too low for token savings to cover a training pipeline and its operation, or when a new base model is expected within the time it would take to build and validate the fine-tune. Re-check that last condition on every base release: a fine-tune that was justified on one model generation is often unnecessary on the next.
+
+Adjacent topics are covered elsewhere. Whether to change weights at all is [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/). Routing between a student and a teacher is [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/). Shrinking a model by lowering numeric precision rather than retraining is [Quantization and Model Compression](/ai-systems-architecture/en/inference/fundamentals/quantization/), and sizing the GPUs that serve the result is [GPU Capacity Planning](/ai-systems-architecture/en/inference/production-serving/gpu-capacity-planning/). How the training itself is computed is outside this handbook's scope; the papers below are the entry points.
+
+## Further Reading
+
+- Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen, *LoRA: Low-Rank Adaptation of Large Language Models*, ICLR, 2022.
+- Geoffrey Hinton, Oriol Vinyals, and Jeff Dean, *Distilling the Knowledge in a Neural Network*, NIPS Deep Learning Workshop, 2014 (arXiv 2015).
+- Ying Sheng et al., *S-LoRA: Serving Thousands of Concurrent LoRA Adapters*, MLSys, 2024.
+- Cheng-Yu Hsieh et al., *Distilling Step-by-Step! Outperforming Larger Language Models with Less Training Data and Smaller Model Sizes*, Findings of ACL, 2023.
+- Arnav Gudibande et al., *The False Promise of Imitating Proprietary LLMs*, arXiv, 2023.
+- Amazon Web Services, *Customize a model with distillation in Amazon Bedrock*, Amazon Bedrock User Guide, accessed November 2026.

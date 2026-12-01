@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Mon, 30 Nov 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 01 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Fine-Tuning and Distillation: An Integration Perspective</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/finetuning-distillation/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation/finetuning-distillation#2026-12-01</guid>
+      <pubDate>Tue, 01 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How a fine-tune or distilled student becomes a versioned build artifact, how to serve adapters, gate releases on evals, and rebuild when the base retires.</description>
+    </item>
     <item>
       <title>Prompting vs. RAG vs. Fine-Tuning: A Decision Framework</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/</link>
