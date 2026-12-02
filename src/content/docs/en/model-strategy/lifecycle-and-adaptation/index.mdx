@@ -1,3 +1,88 @@
 ---
 title: Model Lifecycle and Adaptation
+description: How to keep a selected model working as providers retire snapshots, as exits become necessary, and as quality gaps demand prompting, retrieval, or new weights.
+lastUpdated: 2026-12-02
 ---
+
+A model selected for a component does not stay selected. The provider moves an alias, announces a retirement date, changes its terms, or stops offering the feature the component relied on. The business changes the requirement, and the model that passed the evals last quarter now falls short on a new class of input. This chapter covers what happens to a model decision after it is made: how a model changes underneath a running component, how a team keeps the option of leaving a provider, and how a team changes what the model does when it is not yet good enough, by editing its context or, as a last resort, its weights.
+
+The tension running through the chapter is between change the team schedules and change that is imposed on it. Every page makes the same argument from a different side: a change that is planned, evaluated, and reversible is cheap, and the same change forced by someone else's calendar is expensive. Pinning a snapshot turns a silent behavior change into a scheduled migration. An abstraction layer and a tested secondary turn a forced exit into a configuration change plus a known amount of re-tuning. Putting a correction into the prompt or the retrieval index keeps it changeable in minutes or hours, while putting it into weights makes it reach every request and makes it the hardest thing in the system to change, explain, or delete. The recurring mistake is to buy reach or convenience now and pay for it later in reversibility: an alias that nobody pinned, a provider-hosted state store with no export, a fine-tune whose training data no longer exists when its base model retires.
+
+The chapter describes methods and invariants, not provider policies. Deprecation windows, auto-upgrade settings, compatibility endpoints, and fine-tuning offers appear in the topic pages as dated examples verified in November 2026; the methods hold for LLM-based systems as of December 2026.
+
+## How the Four Topics Build on One Another
+
+The four pages split into two pairs. The first pair handles change that arrives from outside the component; the second handles change the team makes to close a quality or cost gap. The pairs meet at one point: every change, whatever its origin, ships as a new model configuration that has to pass the same evaluation gate.
+
+```mermaid
+flowchart LR
+    SEL["Selection record and pinned route"] --> VER
+    VER["Versioning and migration"] -->|"migration as a gated release"| LOCK
+    LOCK["Vendor lock-in and abstraction"] -->|"route bundle and eval suite are portable"| VER
+    GAP["Prompting vs. RAG vs. fine-tuning"] -->|"stable behavior gap, high volume"| FT
+    FT["Fine-tuning and distillation"] -->|"fine-tune bound to one base snapshot"| VER
+    GAP -->|"knowledge gap"| RAG["RAG architecture"]
+    VER --> REG["Prompt and model registry"]
+    FT --> REG
+    VER --> CHG["Change management"]
+    LOCK --> FB["Fallback and degradation"]
+```
+*Dependencies between the chapter's four topics and the parts of the handbook they hand work to. Edge labels name what one page passes to another.*
+
+The arrows between versioning and lock-in run both ways. The versioning page defines the release procedure for a model change, and the lock-in page reuses it for a provider change, with larger deltas. In return, the lock-in page names what is actually portable across both kinds of change: not the prompt, but the route bundle and the eval suite that defines correct behavior for the component. The adaptation pair is sequential. The decision framework classifies the gap and assigns it to a lever; only a stable behavior gap at high volume reaches the fine-tuning page, which then feeds back into versioning, because a fine-tune is a derived artifact of one base snapshot and inherits that snapshot's retirement date.
+
+## The Topics
+
+[Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) answers what a model identifier actually pins, what happens when the provider retires it, and how to move a component to a new model without breaking what depends on it. It separates aliases from snapshots, sizes migration lead time against the provider's guaranteed notice with a single inequality, runs the migration as a gated release with paired evaluation, shadow traffic, and a rollback window, and lists the artifacts silently bound to the old model. It matters because the model is the one dependency whose behavior can change while its interface stays identical, and whose end of life is set by someone else.
+
+[Vendor Lock-in and the Abstraction Layer](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) answers where the cost of leaving a provider accumulates and how much of it an architecture can remove. It breaks switching cost into layers, separates the cost that can be designed away (wire format, error mapping, provider-side state) from the cost that can only be paid in advance (behavior, derived artifacts, evals, contracts), and describes a canonical contract with typed extensions and an inventory that turns the exit into a known number. It matters because an abstraction layer presented as an exit plan shortens the code change and leaves everything else where it was.
+
+[Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) answers which lever closes a given quality gap. It classifies failures as knowledge, behavior, or capability gaps, proves the classification with an oracle-context experiment, and escalates from the cheapest lever only when the evaluation shows the previous one is not enough. It matters because the choice decides where a correction lives, and that location fixes how fast it can be changed, audited, or deleted, and whether it survives the next migration.
+
+[Fine-Tuning and Distillation: An Integration Perspective](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/finetuning-distillation/) answers how a fine-tune or a distilled student is produced, evaluated, served, versioned, and rebuilt once the decision to change weights has been made. It treats the fine-tune as a build artifact with versioned inputs, works out when a smaller student behind a cascade pays for itself, and covers adapter serving, evaluation gates, and retirement. It matters because a fine-tune without a reproducible dataset and eval is an asset that expires with its base model and cannot be rebuilt.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| Model Versioning, Deprecation, and Migration | What does the model identifier guarantee, and how is a model change shipped safely before the old one retires? | A deprecation notice arrives; deciding whether to pin or follow an alias; behavior changed with no deploy; planning a migration timeline |
+| Vendor Lock-in and the Abstraction Layer | What would leaving this provider cost, and which part of that cost can architecture remove? | Designing the model-calling layer; a regulator or contract requires an exit plan; adopting provider-hosted state or features; pricing a switch |
+| Prompting vs. RAG vs. Fine-Tuning: A Decision Framework | Which lever closes this quality gap, and how is the choice proven rather than guessed? | A component misses its quality bar; someone proposes fine-tuning or a RAG pipeline; prompts keep growing to compensate for missing knowledge |
+| Fine-Tuning and Distillation: An Integration Perspective | How is a weight change built, gated, served, and rebuilt as a production artifact? | The framework assigned a gap to fine-tuning; a high-volume narrow task runs on an expensive model; a fine-tune's base model is being retired |
+
+## Every Change Ships Through the Same Gate
+
+Read together, the four pages describe four origins of change that end in the same place. A provider retirement, a provider exit, a quality gap, and a cost target each produce a candidate configuration: a new snapshot, a new provider with ported prompts, a new prompt or retrieval setup, or new weights. None of them is trusted because of where it came from. Each is compared against the current configuration on the component's own eval set, released progressively, and recorded so that it can be rebuilt or rolled back.
+
+```mermaid
+flowchart TD
+    RET["Provider retires or moves a snapshot"] --> CAND
+    EXIT["Provider exit: price, terms, policy, outage"] --> CAND
+    QGAP["Quality gap on the eval set"] --> LEV{"Gap class?"}
+    COST["Cost target on a proven task"] --> CAND
+    LEV -->|"knowledge or behavior"| CAND
+    LEV -->|"capability"| UP["Different model or no model"]
+    CAND["Candidate configuration"] --> EVAL{"Paired eval vs. current route"}
+    EVAL -->|"regression"| CAND
+    EVAL -->|"pass"| ROLL["Shadow, canary, rollback window"]
+    ROLL --> RECD["Registry record: route bundle, eval hash, inputs"]
+    RECD --> MON["Production monitoring"]
+    MON -->|"drift or new notice"| RET
+```
+*Four sources of change converge on one candidate-and-gate path. Capability gaps leave the path because no lever in this chapter closes them.*
+
+The first shared conclusion is that the eval suite, not the model, is the component's durable asset. The versioning page cannot run a migration without a paired comparison, the lock-in page measures behavioral portability as a ratio on the component's own eval set, the decision framework builds the eval before touching any lever, and the fine-tuning page treats the eval set as a release input alongside the training data. A team that owns a maintained golden set can absorb a retirement, a provider exit, or a new base model in days; a team that owns only prompts has to rediscover what the component was supposed to do.
+
+The second is that anything derived from a model inherits that model's lifecycle. Response caches, fine-tunes, embeddings, and LLM judges are each bound to the snapshot that produced them. The versioning page lists them as migration work, the lock-in page counts them as derived-artifact switching cost, and the fine-tuning page builds the rebuild obligation into the artifact's definition. The practical rule is the same on every page: record which snapshot each derived artifact depends on, and treat the base's retirement date as the artifact's retirement date unless it can be rebuilt.
+
+The third is that time is the scarce resource, and it is owned by different parties. The provider owns the notice period; the team owns detection delay, migration lead time, and the rollback window. A fine-tune adds days to weeks of build and validation time to every forced migration, and a cold provider exit adds procurement and data approvals that no engineering effort shortens. Every page therefore recommends paying some of that time in advance, through early migration, a warm secondary, or a rebuild rehearsal, for the components where a forced change would land on someone else's schedule.
+
+## Suggested Reading Order
+
+Read the pages in sidebar order. The versioning page comes first because it defines the release procedure that the other three reuse: paired evaluation, progressive cutover, the rollback window, and the list of artifacts bound to a snapshot. The lock-in page comes second because it applies that procedure to the largest model change a component can undergo. The decision framework comes third because it decides whether the fine-tuning page is needed at all; most gaps end at a prompt or a retrieval index. The fine-tuning page comes last because it assumes the framework's verdict and the versioning page's lifecycle model.
+
+Two shortcuts are reasonable. A reader holding a deprecation notice can go straight to the lead-time inequality and worked example on the versioning page, which shows in one calculation whether the notice period is long enough. A reader facing a proposal to fine-tune can start with the decision framework's oracle-context test, which often shows that the gap is a knowledge gap that retrieval closes without any change to weights.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes [Model Selection and Deployment Models](/ai-systems-architecture/en/model-strategy/selection-and-deployment/). [Model Selection Criteria: A Multi-Criteria Method](/ai-systems-architecture/en/model-strategy/selection-and-deployment/selection-criteria/) produces the selection record and pinned route that this chapter maintains, and its version-lifetime gate is the selection-time form of the versioning page's lead-time argument. [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/) owns the cascade that a distilled student runs behind. From Foundations, [When AI Is the Wrong Solution: A Decision Framework](/ai-systems-architecture/en/foundations/failure-and-fit/when-not-to-use-ai/) is where a capability gap goes when no lever closes it. From the companion handbook, [Canary Release: Progressive Traffic Shifting](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/canary-release/) describes the progressive rollout every model change uses, and [The Adapter Pattern: Standardized Interfaces](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/structural-patterns/adapter-pattern/) is the general pattern behind provider adapters.
+
+The mechanisms this chapter depends on are owned elsewhere. The eval suite that every page relies on is built as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and shadow and canary statistics are in [Online Experimentation: A/B Tests, Shadow Mode, Canary](/ai-systems-architecture/en/evaluation/evals-in-delivery/online-experimentation/). The records of routes, prompts, and fine-tunes live in the [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/), and the approval process for shipping them is [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/). Drift that no deploy explains is detected by [Quality Monitoring and Drift Detection](/ai-systems-architecture/en/llmops/observability/quality-drift/). Re-embedding a corpus after an embedding model changes is [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/), and the retrieval lever itself starts at [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/). Sending traffic to a secondary when the primary fails, as opposed to leaving the primary, is [Fallback Chains and Graceful Degradation](/ai-systems-architecture/en/reliability/provider-failures/fallback-degradation/). In a regulated institution, the migration records, exit plans, and fine-tune evaluations become validation evidence under [Model Risk Management for LLM Systems](/ai-systems-architecture/en/governance/risk-management/model-risk-management/).

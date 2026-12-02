@@ -1,3 +1,88 @@
 ---
 title: Model Yaşam Döngüsü ve Uyarlama
+description: Snapshot'lar emekliye ayrılırken, sağlayıcıdan çıkmak gerektiğinde ve kalite açıkları prompt, retrieval ya da yeni ağırlık istediğinde model nasıl korunur.
+lastUpdated: 2026-12-02
 ---
+
+Bir bileşen için seçilen model seçili kalmaz. Sağlayıcı bir alias'ı başka bir snapshot'a taşır, bir emeklilik tarihi duyurur, koşullarını değiştirir ya da bileşenin dayandığı özelliği sunmayı bırakır. İş tarafı gereksinimi değiştirir ve geçen çeyrek eval'leri geçen model artık yeni bir girdi sınıfında yetersiz kalır. Bu bölüm, bir model kararı verildikten sonra olanları ele alır: çalışan bir bileşenin altında model nasıl değişir, bir ekip bir sağlayıcıdan ayrılma seçeneğini nasıl elinde tutar ve model henüz yeterince iyi değilse ekip modelin yaptığını nasıl değiştirir; önce context'ini düzenleyerek, son çare olarak da ağırlıklarını.
+
+Bölüm boyunca süren gerilim, ekibin planladığı değişiklik ile ekibe dayatılan değişiklik arasındadır. Her sayfa aynı argümanı farklı bir yönden kurar: planlanmış, değerlendirilmiş ve geri alınabilir bir değişiklik ucuzdur; aynı değişiklik başkasının takvimiyle zorlandığında pahalıdır. Bir snapshot'ı pin'lemek, sessiz bir davranış değişikliğini planlı bir migration'a çevirir. Bir abstraction katmanı ve test edilmiş bir ikincil sağlayıcı, zorunlu bir çıkışı bir konfigürasyon değişikliğine ve miktarı bilinen bir yeniden ayar işine çevirir. Bir düzeltmeyi prompt'a ya da retrieval index'ine koymak onu dakikalar ya da saatler içinde değiştirilebilir tutar; ağırlıklara koymak ise düzeltmenin her isteğe ulaşmasını sağlar, ama onu sistemde değiştirilmesi, açıklanması ve silinmesi en zor şey hâline getirir. Tekrar eden hata, bugün erişim ya da kolaylık satın alıp bedelini sonra geri alınabilirlikle ödemektir: kimsenin pin'lemediği bir alias, dışa aktarma yolu olmayan sağlayıcı tarafında tutulan bir state deposu, base model'i emekliye ayrıldığında eğitim verisi artık var olmayan bir fine-tune.
+
+Bölüm sağlayıcı politikalarını değil, yöntemleri ve invariant'ları anlatır. Deprecation pencereleri, auto-upgrade ayarları, uyumluluk endpoint'leri ve fine-tuning teklifleri konu sayfalarında Kasım 2026'da doğrulanmış tarihli örnekler olarak geçer; yöntemler Aralık 2026 itibarıyla LLM tabanlı sistemler için geçerlidir.
+
+## Dört Konu Birbirinin Üzerine Nasıl Kurulur
+
+Dört sayfa iki çifte ayrılır. İlk çift bileşenin dışından gelen değişikliği ele alır; ikinci çift, ekibin bir kalite ya da maliyet açığını kapatmak için yaptığı değişikliği. Çiftler tek bir noktada buluşur: kaynağı ne olursa olsun her değişiklik, aynı değerlendirme kapısından geçmesi gereken yeni bir model yapılandırması olarak yayına çıkar.
+
+```mermaid
+flowchart LR
+    SEL["Selection record and pinned route"] --> VER
+    VER["Versioning and migration"] -->|"migration as a gated release"| LOCK
+    LOCK["Vendor lock-in and abstraction"] -->|"route bundle and eval suite are portable"| VER
+    GAP["Prompting vs. RAG vs. fine-tuning"] -->|"stable behavior gap, high volume"| FT
+    FT["Fine-tuning and distillation"] -->|"fine-tune bound to one base snapshot"| VER
+    GAP -->|"knowledge gap"| RAG["RAG architecture"]
+    VER --> REG["Prompt and model registry"]
+    FT --> REG
+    VER --> CHG["Change management"]
+    LOCK --> FB["Fallback and degradation"]
+```
+*Bölümün dört konusu arasındaki bağımlılıklar ve işi devrettikleri el kitabı bölümleri. Kenar etiketleri bir sayfanın diğerine ne aktardığını adlandırır.*
+
+Versiyonlama ile lock-in arasındaki oklar iki yönlüdür. Versiyonlama sayfası bir model değişikliğinin yayın prosedürünü tanımlar; lock-in sayfası aynı prosedürü daha büyük farklarla bir sağlayıcı değişikliği için yeniden kullanır. Karşılığında lock-in sayfası, her iki değişiklik türünde de gerçekten taşınabilir olanı adlandırır: prompt değil, route paketi ve bileşen için doğru davranışın ne olduğunu tanımlayan eval suite'i. Uyarlama çifti ise sıralıdır. Karar çerçevesi açığı sınıflandırır ve bir kaldıraca atar; fine-tuning sayfasına yalnızca yüksek hacimli, kararlı bir davranış açığı ulaşır. Bu sayfa da versiyonlamaya geri bağlanır, çünkü bir fine-tune tek bir base snapshot'tan türetilmiş bir artifact'tır ve o snapshot'ın emeklilik tarihini miras alır.
+
+## Konular
+
+[Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/), bir model tanımlayıcısının gerçekte neyi sabitlediğini, sağlayıcı onu emekliye ayırdığında ne olduğunu ve bir bileşenin, ona bağlı olanları bozmadan yeni bir modele nasıl taşınacağını yanıtlar. Alias'ları snapshot'lardan ayırır, migration hazırlık süresini tek bir eşitsizlikle sağlayıcının garanti ettiği bildirim süresine karşı boyutlandırır, migration'ı eşli değerlendirme, shadow trafik ve bir rollback penceresiyle kapılı bir yayın olarak yürütür ve eski modele sessizce bağlı kalan artifact'ları listeler. Önemlidir, çünkü model, arayüzü aynı kalırken davranışı değişebilen ve ömrünün sonunu başkasının belirlediği tek bağımlılıktır.
+
+[Vendor Lock-in ve Abstraction Katmanı](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/), bir sağlayıcıdan ayrılmanın maliyetinin nerede biriktiğini ve bunun ne kadarını bir mimarinin ortadan kaldırabileceğini yanıtlar. Geçiş maliyetini katmanlara ayırır; tasarımla ortadan kaldırılabilen maliyeti (wire format, hata eşlemesi, sağlayıcı tarafındaki state) yalnızca önceden ödenebilen maliyetten (davranış, türetilmiş artifact'lar, eval'ler, sözleşmeler) ayırır ve çıkışı bilinen bir sayıya çeviren, tipli uzantılara ve bir envantere sahip kanonik bir sözleşmeyi tarif eder. Önemlidir, çünkü çıkış planı olarak sunulan bir abstraction katmanı kod değişikliğini kısaltır ama geri kalan her şeyi olduğu yerde bırakır.
+
+[Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/), belirli bir kalite açığını hangi kaldıracın kapattığını yanıtlar. Hataları bilgi, davranış ya da yetenek açığı olarak sınıflandırır, bu sınıflandırmayı bir oracle-context deneyiyle kanıtlar ve en ucuz kaldıraçtan yukarı yalnızca değerlendirme bir öncekinin yetmediğini gösterdiğinde çıkar. Önemlidir, çünkü bu seçim bir düzeltmenin nerede yaşadığını belirler; o konum da düzeltmenin ne kadar hızlı değiştirilebileceğini, denetlenip silinip silinemeyeceğini ve bir sonraki migration'dan sağ çıkıp çıkmayacağını sabitler.
+
+[Fine-Tuning ve Distillation: Entegrasyon Perspektifi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/finetuning-distillation/), ağırlıkları değiştirme kararı verildikten sonra bir fine-tune'un ya da distill edilmiş bir student modelin nasıl üretildiğini, değerlendirildiğini, sunulduğunu, versiyonlandığını ve yeniden üretildiğini yanıtlar. Fine-tune'u versiyonlanmış girdilere sahip bir build artifact'ı olarak ele alır, bir cascade'in arkasındaki daha küçük bir student'ın ne zaman kendini amorti ettiğini hesaplar; adapter sunumunu, değerlendirme kapılarını ve emekliliği kapsar. Önemlidir, çünkü yeniden üretilebilir bir veri seti ve eval'i olmayan bir fine-tune, base model'iyle birlikte ömrü dolan ve yeniden üretilemeyen bir varlıktır.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Model Versiyonlama, Deprecation ve Migration | Model tanımlayıcısı neyi garanti eder ve eskisi emekliye ayrılmadan bir model değişikliği nasıl güvenle yayına alınır? | Bir deprecation bildirimi geldiğinde; pin'lemek ile bir alias'ı izlemek arasında karar verirken; hiçbir deploy olmadan davranış değiştiğinde; bir migration takvimi planlarken |
+| Vendor Lock-in ve Abstraction Katmanı | Bu sağlayıcıdan ayrılmak neye mal olur ve bu maliyetin hangi kısmını mimari ortadan kaldırabilir? | Model çağıran katmanı tasarlarken; bir düzenleyici ya da sözleşme çıkış planı istediğinde; sağlayıcı tarafında tutulan state'i ya da özellikleri benimserken; bir geçişi fiyatlarken |
+| Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi | Bu kalite açığını hangi kaldıraç kapatır ve seçim tahminle değil nasıl kanıtla yapılır? | Bir bileşen kalite çıtasının altında kaldığında; biri fine-tuning ya da bir RAG pipeline'ı önerdiğinde; eksik bilgiyi telafi etmek için prompt'lar sürekli büyüdüğünde |
+| Fine-Tuning ve Distillation: Entegrasyon Perspektifi | Bir ağırlık değişikliği production artifact'ı olarak nasıl üretilir, kapıdan geçirilir, sunulur ve yeniden üretilir? | Çerçeve bir açığı fine-tuning'e atadığında; yüksek hacimli, dar bir görev pahalı bir modelde çalıştığında; bir fine-tune'un base model'i emekliye ayrılırken |
+
+## Her Değişiklik Aynı Kapıdan Geçer
+
+Birlikte okunduğunda dört sayfa, aynı yerde biten dört değişiklik kaynağını anlatır. Bir sağlayıcı emekliliği, bir sağlayıcıdan çıkış, bir kalite açığı ve bir maliyet hedefi, her biri bir aday yapılandırma üretir: yeni bir snapshot, prompt'ları taşınmış yeni bir sağlayıcı, yeni bir prompt ya da retrieval kurulumu veya yeni ağırlıklar. Hiçbirine kaynağı nedeniyle güvenilmez. Her biri bileşenin kendi eval setinde mevcut yapılandırmayla karşılaştırılır, kademeli olarak yayına alınır ve yeniden üretilebilmesi ya da geri alınabilmesi için kayda geçirilir.
+
+```mermaid
+flowchart TD
+    RET["Provider retires or moves a snapshot"] --> CAND
+    EXIT["Provider exit: price, terms, policy, outage"] --> CAND
+    QGAP["Quality gap on the eval set"] --> LEV{"Gap class?"}
+    COST["Cost target on a proven task"] --> CAND
+    LEV -->|"knowledge or behavior"| CAND
+    LEV -->|"capability"| UP["Different model or no model"]
+    CAND["Candidate configuration"] --> EVAL{"Paired eval vs. current route"}
+    EVAL -->|"regression"| CAND
+    EVAL -->|"pass"| ROLL["Shadow, canary, rollback window"]
+    ROLL --> RECD["Registry record: route bundle, eval hash, inputs"]
+    RECD --> MON["Production monitoring"]
+    MON -->|"drift or new notice"| RET
+```
+*Dört değişiklik kaynağı tek bir aday ve kapı yolunda birleşir. Yetenek açıkları bu yoldan çıkar, çünkü bu bölümdeki hiçbir kaldıraç onları kapatmaz.*
+
+İlk ortak sonuç, bileşenin kalıcı varlığının model değil eval suite'i olduğudur. Versiyonlama sayfası eşli bir karşılaştırma olmadan migration yürütemez; lock-in sayfası davranışsal taşınabilirliği bileşenin kendi eval setinde bir oran olarak ölçer; karar çerçevesi herhangi bir kaldıraca dokunmadan önce eval'i kurar; fine-tuning sayfası da eval setini eğitim verisiyle birlikte bir yayın girdisi olarak ele alır. Bakımı yapılan bir golden set'e sahip bir ekip bir emekliliği, bir sağlayıcı çıkışını ya da yeni bir base model'i günler içinde sindirebilir; yalnızca prompt'lara sahip bir ekip ise bileşenin ne yapması gerektiğini yeniden keşfetmek zorunda kalır.
+
+İkincisi, bir modelden türetilen her şeyin o modelin yaşam döngüsünü miras almasıdır. Yanıt cache'leri, fine-tune'lar, embedding'ler ve LLM judge'ları, her biri kendilerini üreten snapshot'a bağlıdır. Versiyonlama sayfası bunları migration işi olarak listeler, lock-in sayfası türetilmiş artifact geçiş maliyeti olarak sayar, fine-tuning sayfası da yeniden üretim yükümlülüğünü artifact'ın tanımına yerleştirir. Pratik kural her sayfada aynıdır: türetilmiş her artifact'ın hangi snapshot'a dayandığını kaydedin ve yeniden üretilemiyorsa base'in emeklilik tarihini artifact'ın emeklilik tarihi sayın.
+
+Üçüncüsü, kıt kaynağın zaman olması ve bu zamanın farklı taraflara ait olmasıdır. Bildirim süresi sağlayıcıya aittir; tespit gecikmesi, migration hazırlık süresi ve rollback penceresi ekibe. Bir fine-tune, her zorunlu migration'a günlerden haftalara uzanan bir build ve doğrulama süresi ekler; hazırlıksız (cold) bir sağlayıcı çıkışı da hiçbir mühendislik çabasının kısaltamayacağı satın alma ve veri onayı süreçlerini ekler. Bu yüzden her sayfa, zorunlu bir değişikliğin başkasının takvimine denk geleceği bileşenlerde bu sürenin bir kısmını önceden ödemeyi önerir: erken migration, sıcak (warm) bir ikincil sağlayıcı ya da bir yeniden üretim provası.
+
+## Önerilen Okuma Sırası
+
+Sayfaları kenar çubuğundaki sırayla okuyun. Versiyonlama sayfası ilk sıradadır, çünkü diğer üçünün yeniden kullandığı yayın prosedürünü tanımlar: eşli değerlendirme, kademeli geçiş, rollback penceresi ve bir snapshot'a bağlı artifact'ların listesi. Lock-in sayfası ikinci sıradadır, çünkü bu prosedürü bir bileşenin geçirebileceği en büyük model değişikliğine uygular. Karar çerçevesi üçüncü sıradadır, çünkü fine-tuning sayfasına ihtiyaç olup olmadığına o karar verir; açıkların çoğu bir prompt'ta ya da bir retrieval index'inde biter. Fine-tuning sayfası en sondadır, çünkü çerçevenin hükmünü ve versiyonlama sayfasının yaşam döngüsü modelini varsayar.
+
+İki kısayol makuldür. Elinde bir deprecation bildirimi olan okur doğrudan versiyonlama sayfasındaki hazırlık süresi eşitsizliğine ve çözümlü örneğe gidebilir; bu örnek, bildirim süresinin yetip yetmediğini tek bir hesapla gösterir. Bir fine-tuning önerisiyle karşı karşıya olan okur karar çerçevesinin oracle-context testiyle başlayabilir; bu test çoğu zaman açığın, ağırlıklarda hiçbir değişiklik yapmadan retrieval'ın kapattığı bir bilgi açığı olduğunu gösterir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm [Model Seçimi ve Deployment Modelleri](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/) bölümünü varsayar. [Model Seçim Kriterleri: Çok Kriterli Bir Yöntem](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/selection-criteria/) bu bölümün bakımını yaptığı seçim kaydını ve pin'lenmiş route'u üretir; oradaki versiyon ömrü kapısı, versiyonlama sayfasındaki hazırlık süresi argümanının seçim zamanındaki biçimidir. [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/), distill edilmiş bir student'ın arkasında çalıştığı cascade'in sahibidir. Temeller bölümünden [AI Ne Zaman Yanlış Çözümdür: Bir Karar Çerçevesi](/ai-systems-architecture/tr/foundations/failure-and-fit/when-not-to-use-ai/), hiçbir kaldıracın kapatamadığı bir yetenek açığının gideceği yerdir. Yardımcı el kitabından [Canary Sürümü: Aşamalı Trafik Kaydırma](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/canary-release/) her model değişikliğinin kullandığı kademeli yayını anlatır; [Adapter Deseni: Standartlaştırılmış Arayüzler](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/structural-patterns/adapter-pattern/) ise sağlayıcı adapter'larının arkasındaki genel desendir.
+
+Bu bölümün dayandığı mekanizmaların sahipleri başka yerlerdedir. Her sayfanın dayandığı eval suite'i [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulur; shadow ve canary istatistikleri [Online Deneyler: A/B Test, Shadow Mode, Canary](/ai-systems-architecture/tr/evaluation/evals-in-delivery/online-experimentation/) sayfasındadır. Route'ların, prompt'ların ve fine-tune'ların kayıtları [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) içinde tutulur; bunları yayına alma onay süreci [Prompt, Model ve Konfigürasyon için Değişiklik Yönetimi](/ai-systems-architecture/tr/llmops/operations/change-management/) sayfasındadır. Hiçbir deploy'un açıklamadığı drift, [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) ile tespit edilir. Bir embedding modeli değiştikten sonra bir korpusu yeniden embed etmek [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) konusudur; retrieval kaldıracının kendisi ise [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) ile başlar. Birincil sağlayıcı arızalandığında trafiği bir ikincile göndermek, birincilden ayrılmaktan farklı olarak, [Fallback Zincirleri ve Graceful Degradation](/ai-systems-architecture/tr/reliability/provider-failures/fallback-degradation/) konusudur. Regüle bir kurumda migration kayıtları, çıkış planları ve fine-tune değerlendirmeleri [LLM Sistemleri için Model Risk Yönetimi](/ai-systems-architecture/tr/governance/risk-management/model-risk-management/) kapsamında doğrulama kanıtına dönüşür.

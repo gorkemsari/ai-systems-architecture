@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Tue, 01 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Wed, 02 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Model Yaşam Döngüsü ve Uyarlama</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation#2026-12-02</guid>
+      <pubDate>Wed, 02 Dec 2026 06:00:00 +0000</pubDate>
+      <description>Snapshot&#x27;lar emekliye ayrılırken, sağlayıcıdan çıkmak gerektiğinde ve kalite açıkları prompt, retrieval ya da yeni ağırlık istediğinde model nasıl korunur.</description>
+    </item>
     <item>
       <title>Fine-Tuning ve Distillation: Entegrasyon Perspektifi</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/finetuning-distillation/</link>

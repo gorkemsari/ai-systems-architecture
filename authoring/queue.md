@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 22 / 188 done.
+Progress: 23 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -31,7 +31,7 @@ Progress: 22 / 188 done.
 | 019 | done | topic | standard | `model-strategy/lifecycle-and-adaptation/vendor-lock-in` | Vendor Lock-in and the Abstraction Layer | 2026-11-29, 4461 words |
 | 020 | done | topic | standard | `model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning` | Prompting vs. RAG vs. Fine-Tuning: A Decision Framework | 2026-11-30, 4493 words |
 | 021 | done | topic | standard | `model-strategy/lifecycle-and-adaptation/finetuning-distillation` | Fine-Tuning and Distillation: An Integration Perspective | 2026-12-01, 4484 words |
-| 022 | todo | chapter-overview | - | `model-strategy/lifecycle-and-adaptation` | Model Lifecycle and Adaptation |  |
+| 022 | done | chapter-overview | - | `model-strategy/lifecycle-and-adaptation` | Model Lifecycle and Adaptation | 2026-12-02, 1790 words |
 | 023 | todo | part-overview | - | `model-strategy` | Model Strategy & Selection |  |
 | 024 | todo | topic | - | `context-engineering/context-design/context-window-economics` | Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle |  |
 | 025 | todo | topic | - | `context-engineering/context-design/prompt-architecture` | Prompt Architecture: Layering Instructions, Examples, and Data |  |

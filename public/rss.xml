@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Tue, 01 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Wed, 02 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Model Lifecycle and Adaptation</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/</link>
+      <guid isPermaLink="false">model-strategy/lifecycle-and-adaptation#2026-12-02</guid>
+      <pubDate>Wed, 02 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How to keep a selected model working as providers retire snapshots, as exits become necessary, and as quality gaps demand prompting, retrieval, or new weights.</description>
+    </item>
     <item>
       <title>Fine-Tuning and Distillation: An Integration Perspective</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/finetuning-distillation/</link>
