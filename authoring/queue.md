@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 23 / 188 done.
+Progress: 24 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -32,7 +32,7 @@ Progress: 23 / 188 done.
 | 020 | done | topic | standard | `model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning` | Prompting vs. RAG vs. Fine-Tuning: A Decision Framework | 2026-11-30, 4493 words |
 | 021 | done | topic | standard | `model-strategy/lifecycle-and-adaptation/finetuning-distillation` | Fine-Tuning and Distillation: An Integration Perspective | 2026-12-01, 4484 words |
 | 022 | done | chapter-overview | - | `model-strategy/lifecycle-and-adaptation` | Model Lifecycle and Adaptation | 2026-12-02, 1790 words |
-| 023 | todo | part-overview | - | `model-strategy` | Model Strategy & Selection |  |
+| 023 | done | part-overview | - | `model-strategy` | Model Strategy & Selection | 2026-12-03, 1957 words |
 | 024 | todo | topic | - | `context-engineering/context-design/context-window-economics` | Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle |  |
 | 025 | todo | topic | - | `context-engineering/context-design/prompt-architecture` | Prompt Architecture: Layering Instructions, Examples, and Data |  |
 | 026 | todo | topic | - | `context-engineering/context-design/few-shot-example-selection` | Few-Shot Prompting and Example Selection |  |

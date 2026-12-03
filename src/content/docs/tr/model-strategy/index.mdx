@@ -1,3 +1,89 @@
 ---
 title: Model Stratejisi & Seçimi
+description: Bir model ailesinin neyi vaat ettiği, bileşen başına modelin nasıl seçilip host edildiği, isteklerin nasıl yönlendirildiği ve bu seçimin nasıl geçerli kaldığı.
+lastUpdated: 2026-12-03
 ---
+
+Bu bölüm, production'daki her model çağrısının altında yatan kararı ele alır: bir bileşene hangi model konfigürasyonunun hizmet edeceği, nerede çalışacağı, birden fazla model arasından belirli bir isteği hangisinin cevaplayacağı ve modeller, sağlayıcılar ve gereksinimler etrafında değişirken bu kararın nasıl geçerli tutulacağı. Temeller bölümü, model destekli bir bileşenin belli bir oranla doğru olduğunu ve bir modelin bir göreve uygunluğunun varsayılmayıp kanıtlanması gerektiğini ortaya koymuştu. Bu bölüm, modelin yol üzerindeki yerini hak ettiği noktadan başlar ve ardından gelen soruları sorar: hangi tür model, nasıl ölçülerek, nerede host edilerek, neyle yönlendirilerek ve ne zaman değiştirilerek.
+
+Bölümün çözdüğü gerilim, model pazarının hareket hızı ile bir production bileşeninin ihtiyaç duyduğu istikrar arasındadır. Yeni modeller, effort seviyeleri, deployment kapsamları ve fiyatlandırmalar her ay ortaya çıkar ve her biri bir geçişe davet eder. Oysa bir bileşen, eval suite yazıya dökene kadar kimsenin yazmadığı bir davranışa, bir model ucuzladı diye değişmeyen veri işleme kurallarına ve belirli bir snapshot'a karşı üretilmiş cache, fine-tune ve judge gibi türetilmiş artefaktlara bağımlıdır. Bölümün cevabı ne pazarın peşinden koşmak ne de ona karşı donup kalmaktır. Modeli, yalnızca bilinçli ve değerlendirilmiş bir release ile değişen, pin'lenmiş ve kayıt altına alınmış bir konfigürasyon olarak ele almaktır; böylece daha iyi bir model günler içinde benimsenebilir ve zorunlu bir değişiklik bir incident'a dönüşmeden karşılanabilir.
+
+Bölüm handbook'ta ikinci sırada durur, çünkü sonraki her bölüm bir modelin zaten seçilip pin'lendiğini varsayar. Context engineering girdiyi belirli bir modele göre ayarlar, retrieval o modelin ne okuyacağına karar verir, evaluation o modelin teslim ettiği oranı ölçer, inference serving self-hosted olduğunda onu çalıştırır, gateway her isteğin nereye gidebileceğini zorlar ve yönetişim kararı bir bütün olarak onaylar. Ürünler, modeller, sağlayıcı politikaları ve fiyatlar konu sayfalarında yalnızca yazım anında, Kasım 2026'da doğrulanmış tarihli örnekler olarak geçer; burada tanımlanan yöntemler ve invariant'lar Aralık 2026 itibarıyla LLM tabanlı sistemler için geçerlidir.
+
+## Bölümün Handbook'taki Yeri
+
+Bölümün, tek bir model kararının yaşamını izleyen üç alt bölümü vardır: seçenekleri anlamak, seçimi yapmak ve onu sürdürmek. Son alt bölüm ikinciye geri döner, çünkü bir seçimi sürdürmek çoğu zaman onu yeniden yapmak demektir.
+
+```mermaid
+flowchart LR
+    F["I Foundations: rate contract, fit decision"] --> LAND
+    DS["DS Handbook: canary, adapter, SLOs"] -.-> SEL
+    LAND["2.1 Model landscape"] --> SEL["2.2 Selection and deployment"]
+    SEL --> LIFE["2.3 Lifecycle and adaptation"]
+    LIFE -->|"re-selection"| SEL
+    LAND --> INF["IX Inference serving"]
+    SEL --> GW["X Gateway and platform"]
+    SEL --> REL["VIII Reliability"]
+    SEL --> ECO["XII Cost economics"]
+    LIFE --> CTX["III Context and IV Retrieval"]
+    LIFE --> EV["VI Evaluation"]
+    LIFE --> OPS["XI LLMOps"]
+    SEL --> GOV["XIV Governance"]
+```
+*Bölümün üç alt bölümü, her birinin üzerine doğrudan inşa edilen bölümler ve Temeller ile yardımcı handbook'tan varsayılan bilgi. Geri dönen kenar, bir emeklilik, bir çıkış ya da bir açıktan sonraki yeniden seçimi gösterir.*
+
+Diyagramdaki kenarlar, her alt bölümün sonrakine ne devrettiğini izler. Model ekosistemi alt bölümü model aileleri hakkındaki olguları sağlar; bölüm dışındaki en güçlü tüketicisi inference serving'dir, çünkü self-hosted open-weight modellerin bellek, throughput ve engine davranışı orada ayrıntılı olarak işlenir. Seçim ve deployment alt bölümü, diğer bölümlerin zorladığı ya da fiyatladığı kararları üretir: gateway izin verilen hedef politikasını ve routing kuralını her isteğe uygular, güvenilirlik bölümü failover'ı deployment sınırlarının üzerine kurar, maliyet ekonomisi hosting seçimini toplam sahip olma maliyetine çevirir ve yönetişim seçim kaydını onay kanıtına dönüştürür. Yaşam döngüsü alt bölümü ise kaldıraçlarını onların sahibi olan bölümlere devreder: prompting'i context engineering'e, retrieval'ı retrieval bölümüne, eval kapısını evaluation'a, release ve drift sürecini LLMOps'a.
+
+## Alt Bölümler
+
+[Model Ekosistemi](/ai-systems-architecture/tr/model-strategy/model-landscape/), her model ailesinin nasıl bir bileşen olduğu sorusunu birbirinden bağımsız üç eksen üzerinden yanıtlar: ağırlıkları kimin kontrol ettiği ve modelin ne kadar büyük olduğu, cevap vermeden önce istek başına ne kadar hesaplama harcadığı ve token dizisine hangi modalitelerin girdiği. Her eksen, mimarın bütçelemesi, izlemesi ya da savunması gereken bir şeyi değiştirir: bir versiyonun sağlayıcının takviminin ötesinde pin'lenip pin'lenemeyeceği ve verinin ağdan çıkıp çıkmadığı, maliyet ve latency'nin görünen çıktıdan tahmin edilip edilemeyeceği ve yanlış okunan bir girdinin hata olarak mı yoksa akıcı bir metin olarak mı ortaya çıktığı. Alt bölüm pazarlama etiketinin yerine arkasındaki sözleşmeyi koyar; önemlidir, çünkü yeteneği için seçilen bir kategori, sonradan hiçbir prompt'un ya da eval'in geri alamayacağı kısıtları sabitler.
+
+[Model Seçimi ve Deployment Modelleri](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/), farklı zamanlarda karar verilen üç soruyu yanıtlar: bir bileşene hangi konfigürasyonun hizmet edeceği, ölçülmüş kanıtla bir kez karar verilir; prompt'larının nerede işleneceği, stack'i kimin işleteceği ve arkasında hangi kapasitenin duracağı, veri sınıfı ve yük profili başına karar verilir; birden fazla izinli model arasından belirli bir isteği hangisinin cevaplayacağı ise çalışma anında bir kural, bir router ya da bir cascade ile karar verilir. Ortak hamlesi, sert kısıtları önce, hiçbir skorun satın alamayacağı kapılar olarak kontrol etmek ve yalnızca bu kısıtların bıraktığı alan içinde, hataların bir bedeli olduğu her yerde başarılı görev başına maliyeti kullanarak optimize etmektir. Önemlidir, çünkü model seçiminin tipik hataları bu sıranın tersine çevrilmesinden doğar: bir kalite skorunun çiğnediği bir veri yerleşimi kuralı, veri sınıfını yok sayan bir overflow yolu, token'dan tasarruf edip hatalarda daha fazlasını kaybeden bir router.
+
+[Model Yaşam Döngüsü ve Uyarlama](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/), bir model kararının verildikten sonra nasıl doğru kaldığı sorusunu yanıtlar. Sağlayıcılar snapshot'ları kendi takvimlerine göre emekliye ayırır, ticari ya da düzenleyici nedenlerle çıkışlar zorunlu hâle gelir ve modelin context'ini ya da son çare olarak ağırlıklarını değiştirerek kapatılması gereken kalite açıkları ortaya çıkar. Alt bölüm bunların her birini aynı olay olarak ele alır: yayına çıkmadan önce bileşenin eval kapısından geçen bir aday konfigürasyon. Ayrıca bir mimarinin taşınabilir kılabileceği şeyleri yalnızca önceden ödenebilecek olanlardan ayırır. Önemlidir, çünkü en pahalı model incident'ları kimsenin planlamadığı olanlardır: kimsenin pin'lemediği ve yeri değişen bir alias, migration'dan kısa bir emeklilik bildirimi, base model'i ortadan kalktığında yeniden üretilemeyen bir fine-tune.
+
+| Alt bölüm | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Model Ekosistemi | Her kategori, reasoning modu ve modalite neyi garanti eder, neye mal olur ve neyi gizler? | Veri ağdan çıkamıyor; bir versiyon yıllarca pin'lenmeli; latency ya da maliyet görünen çıktıyı izlemiyor; girdiler görsel, doküman ya da ses |
+| Model Seçimi ve Deployment Modelleri | Bu bileşene hangi konfigürasyon hizmet eder, nerede çalışır ve her isteği hangi model cevaplar? | Bir model seçiliyor ya da değiştiriliyor; bir veri yerleşimi ya da kapasite sorusu var; overflow ya da failover tasarlanıyor; token faturasına kolay trafik hâkim |
+| Model Yaşam Döngüsü ve Uyarlama | Seçim emeklilikler, çıkışlar ve kalite açıkları boyunca nasıl geçerli tutulur? | Bir deprecation bildirimi geldi; bir çıkış planı isteniyor; bir bileşen kalite çıtasının altında kalıyor; biri fine-tuning öneriyor |
+
+## Bir Model Kararının Yaşamı
+
+Alt bölümleri birlikte okununca bölüm, yaşam döngüsü olan tek bir kararı anlatır. Karar verilmeden önce nitelendirilir, kapılara ve ölçümlere karşı verilir, yerleştirilir ve dispatch anında zorlanır, izleme ya da bir sağlayıcı soruyu yeniden gündeme getirdiğinde yeniden açılır. Her alt bölüm kendi aşamalarının tamamına sahiptir; diyagram yalnızca bu aşamaların nerede birleştiğini gösterir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Characterized: category, effort, modality known
+    Characterized --> Selected: gates pass, paired eval wins
+    Selected --> Placed: data class and capacity fixed
+    Placed --> Serving: route pinned at gateway
+    Serving --> Reopened: notice, drift, cost or quality gap
+    Reopened --> Selected: new snapshot or provider
+    Reopened --> Adapted: knowledge or behavior gap
+    Adapted --> Serving: same eval gate passed
+    Reopened --> [*]: capability gap, no model fits
+```
+*Tek bir model kararının üç alt bölüm boyunca geçtiği durumlar. Serving'e geri dönen her yol bir eval kapısından geçer; bir yetenek açığı bölümden çıkar ve Temeller'deki uygunluk kararına döner.*
+
+Bölümden üç fikir bu döngüde görünür ve modele dokunan sonraki sayfaların neredeyse hepsinde tekrar eder. Birincisi, seçilen, host edilen, yönlendirilen ve taşınan şeyin bir model adı değil, bir konfigürasyon olduğudur. Bir snapshot tanımlayıcısı, bir effort seviyesi, bir serving engine ve quantization, bir işleme bölgesi, bir görsel yeniden boyutlandırma ayarı ve bir prompt versiyonu çıktıları ayrı ayrı değiştirir; bu yüzden her biri pin'lenmiş tek bir route kaydına aittir ve herhangi bir alandaki değişiklik bir release'tir. Sonraki bölümlerin her cevabın raporladığı versiyonu ve token sayılarını loglamasının ve registry'nin model adlarını değil route paketlerini saklamasının nedeni budur.
+
+İkincisi, kısıtların bir tasarım dokümanında değil, isteklerin gönderildiği noktada zorlandığıdır. Kurumdan çıkamayan bir veri sınıfı, bir kullanımı yasaklayan bir lisans ve bir emeklilik takviminden uzun yaşaması gereken bir versiyon; ölçümden önce kontrol edilen kapılar ve overflow, fallback ve retry yolları dahil her istekte kontrol edilen invariant'lardır. Bir isteğin veri sınıfı bilinmiyorsa en kısıtlayıcı sınıf olarak ele alınır. Sonraki bölümler bu fail-closed kuralı devralır: gateway onu her çağrıya uygular ve güvenilirlik katmanı yalnızca politikanın zaten izin verdiği bir hedefe failover yapabilir.
+
+Üçüncüsü, eval suite'in değerlendirdiği her modelden daha uzun yaşadığıdır. Seçim adayları onunla ölçer, routing eşiklerini ondan türetir, migration eski ve yeni snapshot'ı onunla karşılaştırır, bir çıkış davranışın ne kadarının taşındığını onunla ölçer ve uyarlama bir kaldıracın işe yaradığını onunla kanıtlar. Ayrıca bölümün her ölçümü okuduğu şekilde, slice ve percentile bazında okunmalıdır, çünkü bu bölümün önemsediği hatalar kenarlarda yaşar: reasoning token uzunluklarının kuyruğu, bir vision güncellemesinden sonra tek bir girdi kaynağı, küçük bir modelin girdi dağılımının uzun kuyruğu. Golden set'ini sürdüren bir ekip zorunlu bir değişikliği günler içinde karşılayabilir; yalnızca prompt'larını sürdüren bir ekip ise bileşeninin ne yapması gerektiğini yeniden keşfetmek zorunda kalır.
+
+## Bölümü Okumak
+
+Alt bölümleri sırayla okuyun. Model ekosistemi alt bölümü, diğer ikisinin yeniden tanımlamadan kullandığı kelime dağarcığını sağlar: alias ile snapshot arasındaki fark, gizli reasoning token'ları ve bir kategorinin ön işleme ve versiyonlar üzerinde verdiği kontrol gibi. Seçim alt bölümü yaşam döngüsü alt bölümünden önce gelmelidir, çünkü yaşam döngüsü alt bölümü seçimin ürettiği seçim kaydını ve pin'lenmiş route'u sürdürür ve bir migration'ı, bir çıkışı ya da distill edilmiş bir student modeli fiyatlarken seçimin hata maliyeti akıl yürütmesini yeniden kullanır.
+
+Belirli bir sorunu olan okurlar için üç giriş noktası vardır. Düzenlemeye tabi bir iş yükünün hosted bir API kullanıp kullanamayacağına karar veren okur [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) ile başlamalı ve kategori kısıtları için [Frontier, Open-Weight ve Small Language Model'ler](/ai-systems-architecture/tr/model-strategy/model-landscape/model-categories/) sayfasına dönmelidir. Elinde bir deprecation bildirimi olan okur, lead time hesabı bildirimin yeterince uzun olup olmadığını gösteren [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) ile başlamalıdır. Bir fine-tuning önerisiyle karşı karşıya kalan okur, herhangi bir şey eğitilmeden önce [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) ile başlamalıdır.
+
+## Ön Koşullar ve Fikirlerin Uygulandığı Yerler
+
+Handbook içinde bölüm, [Temeller](/ai-systems-architecture/tr/foundations/) bölümünü varsayar. [AI Ne Zaman Yanlış Çözümdür: Bir Karar Çerçevesi](/ai-systems-architecture/tr/foundations/failure-and-fit/when-not-to-use-ai/), herhangi bir model seçilmeden önce çözülmesi gereken sorudur ve bu bölümdeki hiçbir kaldıraç bir yetenek açığını kapatamadığında açığın döndüğü yerdir. [Yetenek ve Güvenilirlik: Production Açığını Kapatmak](/ai-systems-architecture/tr/foundations/ai-component-model/capability-vs-reliability/), bir leaderboard skorunun bir bileşenin teslim edeceği oran hakkında neden az şey söylediğini açıklar; seçimin bileşenin kendi verisiyle ölçmesinin nedeni budur. Yardımcı handbook'tan üç sayfa, bölümün modellere uyguladığı genel primitive'leri taşır: her model değişikliği için [Canary Sürümü: Aşamalı Trafik Kaydırma](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/canary-release/), sağlayıcı adapter'ları için [Adapter Deseni: Standartlaştırılmış Arayüzler](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/structural-patterns/adapter-pattern/) ve seçimin kapı olarak ele aldığı latency ve erişilebilirlik eşikleri için [SLO (Servis Seviyesi Hedefi): Hedef Belirleme Sanatı](https://gorkemsari.github.io/distributed-systems/tr/observability/slo-sla-error-budgets/slo/).
+
+Burada verilen kararlar sonraki bölümlerde zorlanır, ölçülür ve fiyatlandırılır. [Context Engineering](/ai-systems-architecture/tr/context-engineering/) ve [Retrieval & Bilgi Mimarisi](/ai-systems-architecture/tr/retrieval/), uyarlama çerçevesinin önce başvurduğu en ucuz iki kaldıraca sahiptir; başlangıç noktaları [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) ve [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfalarıdır. [Evaluation & Kalite Mühendisliği](/ai-systems-architecture/tr/evaluation/), her kapının dayandığı suite'i [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında kurar; rollout istatistikleri ise [Online Deneyler: A/B Test, Shadow Mode, Canary](/ai-systems-architecture/tr/evaluation/evals-in-delivery/online-experimentation/) sayfasındadır. [Inference Serving & Altyapı](/ai-systems-architecture/tr/inference/), self-hosted modelleri çalıştırır; başlangıç noktaları [Serving Engine'leri: vLLM, TGI, TensorRT-LLM, SGLang, llama.cpp](/ai-systems-architecture/tr/inference/production-serving/serving-engines/) ve [GPU Kapasite Planlaması](/ai-systems-architecture/tr/inference/production-serving/gpu-capacity-planning/) sayfalarıdır.
+
+Zorlama ve işletim tarafı üç bölümde yer alır. [LLM Gateway Deseni](/ai-systems-architecture/tr/platform/ai-gateway/llm-gateway/), izin verilen hedef politikasının ve routing kuralının her istekte çalıştığı yerdir; [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) ise route paketlerini, eval hash'lerini ve fine-tune girdilerini saklar. [Fallback Zincirleri ve Graceful Degradation](/ai-systems-architecture/tr/reliability/provider-failures/fallback-degradation/), deployment'ın izin verdiği hedefler içinde failover'ı ele alır. [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) bir kararı yeniden açan sessiz kaymaları yakalar; [Prompt, Model ve Konfigürasyon için Değişiklik Yönetimi](/ai-systems-architecture/tr/llmops/operations/change-management/) ise yeni konfigürasyonu yayına çıkarmanın onay sürecidir.
+
+İki bölüm kararı paraya ve hesap verebilirliğe çevirir. [Maliyet & Performans Ekonomisi](/ai-systems-architecture/tr/economics/), hosting ve routing seçimlerini [Token Ekonomisi](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/), [Self-Hosted ve API: Toplam Sahip Olma Maliyeti](/ai-systems-architecture/tr/economics/understanding-cost/tco/) ve [Maliyet Optimizasyon Teknikleri](/ai-systems-architecture/tr/economics/optimization/cost-optimization/) sayfalarında fiyatlandırır. [Yönetişim, Risk & Uyum](/ai-systems-architecture/tr/governance/) bölümü seçim kaydını, migration kanıtını ve çıkış planını [LLM Sistemleri için Model Risk Yönetimi](/ai-systems-architecture/tr/governance/risk-management/model-risk-management/) kapsamında validation artefaktları olarak ele alır ve aynı kanıt standardını satın alınan AI ürünlerine [Üçüncü Parti AI Ürünlerini Değerlendirmek](/ai-systems-architecture/tr/governance/organization/vendor-evaluation/) sayfasında uygular.

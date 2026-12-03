@@ -1,3 +1,89 @@
 ---
 title: Model Strategy & Selection
+description: How to read what a model family promises, choose and host a model per component, route requests among models, and keep that choice valid as models change.
+lastUpdated: 2026-12-03
 ---
+
+This part covers the decision that sits underneath every model call in a production system: which model configuration serves a component, where it runs, which of several models answers a given request, and how that decision is kept valid while models, providers, and requirements change around it. Foundations established that a model-backed component is correct at a rate and that the fit of a model to a task must be proven rather than assumed. This part starts from the point where a model has earned its place on the path and asks the questions that follow: what kind of model, measured how, hosted where, routed by what, and replaced when.
+
+The tension the part resolves is between the speed at which the model market moves and the stability a production component needs. New models, effort levels, deployment scopes, and pricing appear monthly, and every one of them invites a switch. A component, however, depends on behavior that nobody wrote down until the eval suite did, on data-handling rules that do not change because a model got cheaper, and on derived artifacts such as caches, fine-tunes, and judges that were built against one specific snapshot. The part's answer is neither to chase the market nor to freeze against it. It is to treat the model as a pinned, recorded configuration that changes only through a deliberate, evaluated release, so that a better model can be adopted in days and a forced change can be absorbed without an incident.
+
+The part sits second in the handbook because every later part assumes a model has already been chosen and pinned. Context engineering tunes the input to a specific model, retrieval decides what that model reads, evaluation measures that model's delivered rate, inference serving runs it when it is self-hosted, the gateway enforces where each request may go, and governance approves the decision as a whole. Products, models, provider policies, and prices appear in the topic pages only as dated examples verified at writing time, in November 2026; the methods and invariants defined here hold for LLM-based systems as of December 2026.
+
+## Where the Part Sits in the Handbook
+
+The part has three chapters that follow the life of one model decision: understanding the options, making the choice, and maintaining it. The last chapter loops back to the second, because maintaining a choice regularly means making it again.
+
+```mermaid
+flowchart LR
+    F["I Foundations: rate contract, fit decision"] --> LAND
+    DS["DS Handbook: canary, adapter, SLOs"] -.-> SEL
+    LAND["2.1 Model landscape"] --> SEL["2.2 Selection and deployment"]
+    SEL --> LIFE["2.3 Lifecycle and adaptation"]
+    LIFE -->|"re-selection"| SEL
+    LAND --> INF["IX Inference serving"]
+    SEL --> GW["X Gateway and platform"]
+    SEL --> REL["VIII Reliability"]
+    SEL --> ECO["XII Cost economics"]
+    LIFE --> CTX["III Context and IV Retrieval"]
+    LIFE --> EV["VI Evaluation"]
+    LIFE --> OPS["XI LLMOps"]
+    SEL --> GOV["XIV Governance"]
+```
+*The part's three chapters, the parts that build directly on each, and the knowledge assumed from Foundations and the companion handbook. The back edge marks re-selection after a retirement, an exit, or a gap.*
+
+The edges in the diagram follow what each chapter hands on. The landscape chapter supplies facts about model families, and its strongest consumer outside the part is inference serving, because the memory, throughput, and engine behavior of self-hosted open weights are worked out there. The selection and deployment chapter produces the decisions that other parts enforce or price: the gateway applies the allowed-target policy and routing rule to each request, reliability builds failover on top of the deployment boundaries, cost economics turns the hosting choice into a total cost of ownership, and governance turns the selection record into approval evidence. The lifecycle chapter hands its levers to the parts that own them: prompting to context engineering, retrieval to the retrieval part, the eval gate to evaluation, and the release and drift process to LLMOps.
+
+## The Chapters
+
+[The Model Landscape](/ai-systems-architecture/en/model-strategy/model-landscape/) answers what kind of component each family of models is, along three independent axes: who controls the weights and how large the model is, how much computation it spends per request before answering, and which modalities enter its token sequence. Each axis changes something an architect has to budget, monitor, or defend: whether a version can be pinned past a vendor's schedule and whether data leaves the network, whether cost and latency can be predicted from visible output, and whether a misread input surfaces as an error or as fluent text. The chapter replaces the marketing label with the contract behind it, and it matters because a category chosen for its capability fixes constraints that no later prompt or eval can undo.
+
+[Model Selection and Deployment Models](/ai-systems-architecture/en/model-strategy/selection-and-deployment/) answers three questions decided at different times: which configuration serves a component, decided once on measured evidence; where its prompts are processed, who operates the stack, and what capacity stands behind it, decided per data class and load profile; and which of several permitted models answers a particular request, decided at run time by a rule, a router, or a cascade. Its common move is to check hard constraints first, as gates that no score can buy back, and to optimize only inside the space they leave, using cost per successful task wherever errors have a price. It matters because the characteristic failures of model choice come from reversing that order: a residency rule overridden by a quality score, an overflow path that ignores data class, a router that saves tokens and loses more in errors.
+
+[Model Lifecycle and Adaptation](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/) answers how a model decision stays correct after it is made. Providers retire snapshots on their own calendar, exits become necessary for commercial or regulatory reasons, and quality gaps appear that have to be closed by editing the model's context or, as a last resort, its weights. The chapter treats every one of these as the same event, a candidate configuration that passes the component's eval gate before it ships, and it separates what an architecture can make portable from what can only be paid for in advance. It matters because the costliest model incidents are the ones nobody scheduled: an unpinned alias that moved, a retirement notice shorter than the migration, a fine-tune that cannot be rebuilt when its base model goes away.
+
+| Chapter | Question it answers | Open it when |
+|---|---|---|
+| The Model Landscape | What does each category, reasoning mode, and modality guarantee, cost, and hide? | Data may not leave the network; a version must be pinned for years; latency or cost do not track visible output; inputs are images, documents, or audio |
+| Model Selection and Deployment Models | Which configuration serves this component, where does it run, and which model answers each request? | Choosing or replacing a model; a residency or capacity question; designing overflow or failover; the token bill is dominated by easy traffic |
+| Model Lifecycle and Adaptation | How is the choice kept valid through retirements, exits, and quality gaps? | A deprecation notice arrives; an exit plan is required; a component misses its quality bar; someone proposes fine-tuning |
+
+## The Life of One Model Decision
+
+Read across its chapters, the part describes one decision with a life cycle. It is characterized before it is made, made against gates and measurements, placed and enforced at dispatch, and reopened when monitoring or a provider forces the question again. Each chapter owns its stages in full; the diagram shows only where they connect.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Characterized: category, effort, modality known
+    Characterized --> Selected: gates pass, paired eval wins
+    Selected --> Placed: data class and capacity fixed
+    Placed --> Serving: route pinned at gateway
+    Serving --> Reopened: notice, drift, cost or quality gap
+    Reopened --> Selected: new snapshot or provider
+    Reopened --> Adapted: knowledge or behavior gap
+    Adapted --> Serving: same eval gate passed
+    Reopened --> [*]: capability gap, no model fits
+```
+*The states one model decision passes through across the three chapters. Every path back into serving runs through an evaluation gate; a capability gap leaves the part and returns to the fit decision in Foundations.*
+
+Three ideas from the part are visible in this cycle and recur in nearly every later page that touches a model. The first is that what gets selected, hosted, routed, and migrated is a configuration, not a model name. A snapshot identifier, an effort level, a serving engine and quantization, a processing region, an image-resizing setting, and a prompt version each change outputs, so each belongs in one pinned route record, and a change to any field is a release. This is why later parts log the version and token counts each response reports, and why the registry stores route bundles rather than model names.
+
+The second is that constraints are enforced where requests are dispatched, not in a design document. A data class that may not leave the institution, a license that forbids a use, and a version that must outlive a retirement schedule are gates checked before measurement and invariants checked on every request, including overflow, fallback, and retry paths. When a request's data class is unknown, it is treated as the most restrictive one. Later parts inherit this fail-closed rule: the gateway applies it to each call, and reliability may fail over only to a target the policy already allows.
+
+The third is that the eval suite outlives every model it evaluates. Selection measures candidates on it, routing derives thresholds from it, migration compares old and new snapshots on it, an exit measures how much behavior carried over on it, and adaptation proves a lever worked on it. It also has to be read the way the part reads every measurement, by slice and by percentile, because the failures this part cares about live at the edges: the tail of reasoning-token lengths, one input source after a vision update, the long tail of a small model's input distribution. A team that maintains its golden set can absorb a forced change in days; a team that maintains only prompts has to rediscover what its component was meant to do.
+
+## Reading the Part
+
+Read the chapters in order. The landscape chapter supplies the vocabulary the other two use without redefining it, such as the difference between an alias and a snapshot, hidden reasoning tokens, and the control a category gives over preprocessing and versions. The selection chapter must come before the lifecycle chapter, because the lifecycle chapter maintains the selection record and pinned route that selection produces, and it reuses selection's cost-of-error reasoning when it prices a migration, an exit, or a distilled student.
+
+Three entry points serve readers with a specific problem. A reader deciding whether a regulated workload may use a hosted API should start with [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) and go back to [Frontier, Open-Weight, and Small Language Models](/ai-systems-architecture/en/model-strategy/model-landscape/model-categories/) for the category constraints. A reader holding a deprecation notice should start with [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/), whose lead-time arithmetic shows whether the notice is long enough. A reader facing a proposal to fine-tune should start with [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) before anything is trained.
+
+## Prerequisites and Where the Ideas Are Applied
+
+Inside the handbook, the part assumes [Foundations](/ai-systems-architecture/en/foundations/). [When AI Is the Wrong Solution: A Decision Framework](/ai-systems-architecture/en/foundations/failure-and-fit/when-not-to-use-ai/) is the question to settle before any model is selected, and it is where a capability gap returns when no lever in this part closes it. [Capability vs. Reliability: Closing the Production Gap](/ai-systems-architecture/en/foundations/ai-component-model/capability-vs-reliability/) explains why a leaderboard score says little about the rate a component will deliver, which is why selection measures on the component's own data. From the companion handbook, three pages carry general primitives the part applies to models: [Canary Release: Progressive Traffic Shifting](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/canary-release/) for every model change, [The Adapter Pattern: Standardized Interfaces](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/structural-patterns/adapter-pattern/) for provider adapters, and [SLO (Service Level Objective): The Art of Setting Targets](https://gorkemsari.github.io/distributed-systems/en/observability/slo-sla-error-budgets/slo/) for the latency and availability thresholds that selection treats as gates.
+
+The decisions made here are enforced, measured, and priced in later parts. [Context Engineering](/ai-systems-architecture/en/context-engineering/) and [Retrieval & Knowledge Architecture](/ai-systems-architecture/en/retrieval/) own the two cheapest levers the adaptation framework reaches for, starting with [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/) and [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/). [Evaluation & Quality Engineering](/ai-systems-architecture/en/evaluation/) builds the suite every gate depends on, in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and the rollout statistics in [Online Experimentation: A/B Tests, Shadow Mode, Canary](/ai-systems-architecture/en/evaluation/evals-in-delivery/online-experimentation/). [Inference Serving & Infrastructure](/ai-systems-architecture/en/inference/) runs self-hosted models, beginning with [Serving Engines: vLLM, TGI, TensorRT-LLM, SGLang, llama.cpp](/ai-systems-architecture/en/inference/production-serving/serving-engines/) and [GPU Capacity Planning](/ai-systems-architecture/en/inference/production-serving/gpu-capacity-planning/).
+
+The enforcement and operating side sits in three parts. [The LLM Gateway Pattern](/ai-systems-architecture/en/platform/ai-gateway/llm-gateway/) is where the allowed-target policy and routing rule run on each request, and the [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/) stores the route bundles, eval hashes, and fine-tune inputs. [Fallback Chains and Graceful Degradation](/ai-systems-architecture/en/reliability/provider-failures/fallback-degradation/) handles failover within the targets that deployment allows. [Quality Monitoring and Drift Detection](/ai-systems-architecture/en/llmops/observability/quality-drift/) catches the silent shifts that reopen a decision, and [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/) is the approval process for shipping the new configuration.
+
+Two parts turn the decision into money and accountability. [Cost & Performance Economics](/ai-systems-architecture/en/economics/) prices the hosting and routing choices in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/), [Self-Hosted vs. API: Total Cost of Ownership](/ai-systems-architecture/en/economics/understanding-cost/tco/), and [Cost Optimization Techniques](/ai-systems-architecture/en/economics/optimization/cost-optimization/). [Governance, Risk & Compliance](/ai-systems-architecture/en/governance/) treats the selection record, migration evidence, and exit plan as validation artifacts under [Model Risk Management for LLM Systems](/ai-systems-architecture/en/governance/risk-management/model-risk-management/), and applies the same evidence standard to bought AI products in [Evaluating Third-Party AI Products](/ai-systems-architecture/en/governance/organization/vendor-evaluation/).
