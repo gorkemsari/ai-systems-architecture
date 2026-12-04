@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Thu, 03 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Fri, 04 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/</link>
+      <guid isPermaLink="false">context-engineering/context-design/context-window-economics#2026-12-04</guid>
+      <pubDate>Fri, 04 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How every token in the context window costs money, latency, and attention, how to budget and prioritize it, and why evidence placed mid-context gets missed.</description>
+    </item>
     <item>
       <title>Model Strategy &amp; Selection</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/model-strategy/</link>

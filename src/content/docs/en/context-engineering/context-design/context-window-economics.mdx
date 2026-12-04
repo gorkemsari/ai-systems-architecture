@@ -1,3 +1,219 @@
 ---
 title: "Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle"
+description: How every token in the context window costs money, latency, and attention, how to budget and prioritize it, and why evidence placed mid-context gets missed.
+lastUpdated: 2026-12-04
 ---
+
+The context window is the only channel through which a model receives information, and every token placed in it is paid for three times. It is paid for in money, because input is billed per token on every call. It is paid for in latency, because the model must process the whole input before emitting the first output token. And it is paid for in attention: the more tokens the window holds, the less reliably the model uses any one of them, and the reliability depends on where in the window that token sits. The first two prices are linear and visible on an invoice and a latency dashboard. The third is non-linear, invisible in logs, and the one that decides whether the answer is right.
+
+The size of the window, as covered in [Anatomy of an LLM as a System Component](/ai-systems-architecture/en/foundations/ai-component-model/llm-anatomy/), is a hard limit on what a call may contain, not a statement about how much of it the model will use well. A model with a one-million-token window can find a verbatim sentence anywhere in it and still miss a differently phrased fact once the input passes a few tens of thousands of tokens. Treating the advertised window as the budget is the most common context design error, and it produces no error: the answer is fluent, and the relevant paragraph was in the input all along.
+
+The core trade-off is between omission and dilution. Adding context raises the probability that the information the answer needs is present. It also lowers the probability that the model uses information that is present, and it raises cost and latency on every call. Context window economics is the discipline of finding the point where the product of those two probabilities is highest for a task, at an affordable cost, and enforcing it in code rather than leaving it to whatever retrieval and history happen to produce.
+
+## Three Prices Paid for Every Token
+
+The money price is the simplest. Input tokens are billed at a per-token rate on every call, including the system prompt, tool definitions, retrieved documents, and the full conversation history that the client resends each turn. The rate is usually flat over the window, but not always. As of December 2026, Anthropic's pricing documentation states that Claude 4.6 and later models, except Claude Haiku 5.5, bill a 900,000-token request at the same per-token rate as a 9,000-token request, while Claude Haiku 5.5 charges higher prices, five times the base rate, for any request whose prompt exceeds 100,000 tokens, counting cache reads and writes toward that threshold. Google's Gemini API pricing page lists Gemini 3.1 Pro Preview at twice the standard input price for prompts above 200,000 tokens, while its Flash models have a single price. A context budget that ignores such thresholds can double or quintuple the cost of a request by adding one more document. How per-token prices, caching discounts, and output prices combine into a bill is the subject of [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/).
+
+The latency price comes from prefill, the phase in which the serving engine processes every input token before generating the first output token. Time to first token grows with input length, and on self-hosted deployments the key-value (KV) cache for a long input occupies GPU memory that would otherwise serve other requests, which lowers throughput for everyone on the replica. Both effects are explained in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/). Prompt caching reduces the prefill cost and price of a repeated prefix, as described in [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/), but it does nothing for the third price: a cached token still competes for the model's attention exactly as an uncached one does.
+
+The attention price is what this page is mostly about. In a transformer, each generated token is computed from a weighted combination over all input tokens, so every irrelevant token is a candidate that the computation must, in effect, outweigh. Anthropic's engineering guidance on context engineering (September 2025) describes this as a finite attention budget that each new token depletes, and the published evidence below shows that the depletion is measurable, depends on position, and starts well inside advertised window sizes. The budget for a route is therefore not the window minus the output reserve; it is the largest input at which this model still performs this task acceptably, measured, minus the output reserve and a tokenizer margin.
+
+## Where Information Gets Lost: Position and Length Effects
+
+### The U-Shaped Curve
+
+Liu and colleagues measured position effects directly in *Lost in the Middle* (TACL, 2024). They gave models a question and k Wikipedia passages, exactly one of which contained the answer, and moved that passage through every position. Performance was highest when the answer passage was first or last and lowest when it sat in the middle, a U-shaped curve the authors attribute to primacy and recency effects. For GPT-3.5-Turbo with 20 passages, about 2,900 tokens of input, accuracy was 75.8% with the answer first, 63.2% with it last, and 53.8% with it at position 10. The closed-book accuracy of the same model, answering with no passages at all, was 56.1%. Evidence placed in the middle of a short input made the model slightly worse than giving it no evidence.
+
+```mermaid
+xychart-beta
+    title "GPT-3.5-Turbo, 20 passages: accuracy by answer position (Liu et al., 2024)"
+    x-axis "Position of the answer passage" ["1st", "10th", "15th", "20th"]
+    y-axis "Accuracy (%)" 40 --> 80
+    line [75.8, 53.8, 55.4, 63.2]
+    line [56.1, 56.1, 56.1, 56.1]
+```
+*Measured accuracy by position of the answer passage (upper line) against the closed-book baseline with no passages (flat line). Values from Liu et al., TACL 2024; model generation of 2023.*
+
+Three details matter more than the curve. The input was tiny by today's standards, so the effect appears as soon as several candidates compete, not only in very long contexts. The extended-context variants of the tested models performed almost identically to their base versions when the input fit both, early evidence that a larger window does not mean better use of the window. And repeating the query both before and after the documents fixed a synthetic key-value lookup task almost completely but had minimal effect on the multi-document question answering task, so instruction placement tricks help literal lookup more than they help reasoning over evidence.
+
+The models in that study are obsolete, and frontier models released since show much flatter curves on simple retrieval. What has not gone away is the mechanism. Hsieh and colleagues showed in *Found in the Middle* (Findings of ACL, 2024) that models exhibit a positional attention bias: tokens at the beginning and end of the input receive more attention regardless of their relevance, and calibrating that bias out of the attention scores improved retrieval-augmented generation by up to 15 percentage points in their experiments. The bias is a product of how models are trained and how positions are encoded, and newer training reduces it without any provider guaranteeing it is gone. The position to take in architecture is that position effects are a property to measure per model and per task, not a fixed curve to design around and not a solved problem to ignore.
+
+### Length Hurts Even When Retrieval Is Perfect
+
+Position is the smaller effect. Length itself degrades performance, starting far inside the advertised window.
+
+Hsieh and colleagues introduced RULER (COLM, 2024), a benchmark that extends needle-in-a-haystack retrieval with multi-hop tracing, aggregation, and question answering. Nearly all 17 tested models scored almost perfectly on the vanilla needle test while dropping sharply on the harder tasks as length grew, and the authors report that although every model claimed a window of 32,000 tokens or more, only about half held satisfactory performance at 32,000. The paper defines an effective context length: the longest input at which a model still beats a fixed quality threshold. That definition is the one to borrow for production.
+
+Modarressi and colleagues built NoLiMa (ICML, 2025) to remove the literal word overlap between question and answer that makes needle tests easy. With the answer reachable only through an association, for example the question "Which character has been to Dresden?" against a passage saying that a character lives next to the Semper Opera House, 11 of 13 models that claim at least 128,000 tokens fell below half of their short-context score at 32,000 tokens. GPT-4o dropped from 99.3% to 69.7%. Chroma's *Context Rot* report (July 2025) extended the picture to 18 models, including GPT-4.1, Claude 4, and Gemini 2.5: performance fell with input length even on trivial tasks, fell faster when the question and the answer were semantically distant, fell further with each topically related distractor, and on a conversational memory benchmark was significantly higher with a focused input of about 300 tokens than with the full input of about 113,000 tokens containing the same facts.
+
+The cleanest result is from Du and colleagues, *Context Length Alone Hurts LLM Performance Despite Perfect Retrieval* (Findings of EMNLP, 2025). They replaced the irrelevant tokens with whitespace, and in another condition masked them so the model could attend only to the relevant tokens, and still measured drops of 13.9% to 85% as input length grew within the models' claimed windows. Length is a cost in its own right, independent of distractors. Their mitigation is instructive for architects: prompting the model to first recite the relevant evidence and then answer converts a long-context problem into a short-context one, and improved GPT-4o by up to 4% on RULER.
+
+The evidence has limits. Benchmarks use synthetic needles and public corpora, providers improve long-context behavior every generation, and vendor claims run the other way: OpenAI's GPT-4.1 prompting guide reports very good needle-in-a-haystack performance up to that model's full one-million-token window, while noting in the same section that performance degrades when a task needs many retrieved items or reasoning over the state of the entire context. Both can be true: a model can find a sentence anywhere and still reason poorly over everything. The effective budget is therefore task-specific: lookup tasks tolerate far longer inputs than synthesis, comparison, and multi-hop tasks.
+
+:::caution[The advertised window is a limit, not a budget]
+A route that sizes its context to the model's maximum window will usually work in the demo, where inputs are short, and degrade in production, where retrieval returns more, histories grow, and tool outputs accumulate. Set each route's input budget from a measured effective length for that route's task, and treat any request above it as a policy decision, not as headroom.
+:::
+
+## Budgeting the Window: Allocation, Priority, and Placement
+
+A context budget is enforced by a context assembler: deterministic code that runs before every model call, takes the candidate content, and produces the serialized input plus a manifest of what it included and dropped. Without one, the input's size and composition are emergent; with one, they are a design decision that can be reviewed, versioned, and measured.
+
+```mermaid
+flowchart TD
+    C["Candidates: policy, tools, history, retrieved chunks, tool results, examples"] --> T["Count tokens with the target model tokenizer"]
+    T --> B["Effective budget = measured length - output reserve - margin"]
+    B --> P["Place pinned items: policy, required tools, current request"]
+    P --> Q{"Pinned items fit?"}
+    Q -->|"no"| R["Reject or route to a different model; never trim pinned"]
+    Q -->|"yes"| F["Fill priority classes by value per token, within class caps"]
+    F --> D["Degrade overflow: compress, summarize, or drop lowest class"]
+    D --> O["Order for position: long material first, instructions and question last"]
+    O --> M["Emit input plus manifest of included and dropped items"]
+```
+*The context assembler. Every decision about what enters the window is made here, before the call, and recorded in the manifest.*
+
+The first two steps fix the arithmetic. Counting must use the target model's tokenizer or the provider's counting endpoint, because heuristics fail badly for non-English text, code, and JSON. The output reserve must include tokens the caller never sees, because hidden reasoning tokens of [reasoning models](/ai-systems-architecture/en/model-strategy/model-landscape/reasoning-models/) are generated into the same window and billed as output. The margin absorbs tokenizer drift between the count and the provider's own accounting, typically a few percent.
+
+The pinned step encodes the invariant that makes the assembler correct: content without which the call must not be made. Policy instructions, required tool definitions, and the current request are pinned. If they do not fit, the assembler rejects the request or routes it to a model with a larger effective budget, as in [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/). This rule is what prevents the silent failure in which a framework evicts the oldest message, which happens to be the system prompt, and the model continues without its instructions.
+
+The fill step is a constrained knapsack solved greedily. Each remaining candidate belongs to a priority class, such as retrieved evidence, recent turns, older turns, long-term memory, few-shot examples, and each class has a minimum and a maximum share of the budget. Within a class, candidates are ordered by estimated value per token: a reranker score for retrieved chunks, as covered in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/), recency for conversation turns, a similarity score for examples. Class minimums guarantee that a flood in one class, such as a long conversation, cannot starve another, such as the evidence the current question needs. Class maximums cap the classes whose marginal value falls off fastest. The principle is the same one that governs [load shedding](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/load-shedding/) in a service: decide in advance what is dropped first under pressure, so the system degrades by policy rather than by arrival order.
+
+The degrade step handles overflow by dropping, compressing, or summarizing, compared in the strategy table below. The mechanics of summarization and truncation for conversations belong to [Managing Conversation Context](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/); the assembler only decides when the budget forces them.
+
+The order step exploits what is known about position. Provider guidance converges on one layout for long inputs. Anthropic's prompting documentation (as of December 2026) recommends placing long documents near the top, above the query, instructions, and examples, and states that queries at the end improved response quality by up to 30% in its tests with complex multi-document inputs; the figure is the vendor's, without published methodology. OpenAI's GPT-4.1 guide recommends instructions at both the beginning and the end of long context, and above the context if they appear only once. Within the evidence block, the strongest items go at the edges and the weakest in the middle, so that the position bias works for the ranking rather than against it. How instructions, examples, and data are layered and delimited inside that order is the subject of [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/).
+
+The manifest is the step most systems skip. For every call it records the budget, the tokens per class, the identifiers of included and dropped items with their scores, and the position of each evidence item. When an answer is wrong, the manifest answers the first diagnostic question immediately: was the needed information in the window, and where.
+
+```yaml
+# Illustrative assembler policy; field names are this platform's, not a provider's
+route: policy-assistant
+model: provider-model-2026-10          # pinned version; budgets are per model
+effective_input_budget: 32000          # from the route's position-length eval
+output_reserve: 4000                   # includes hidden reasoning tokens
+margin_pct: 3                          # tokenizer drift between count and bill
+pinned: [system_policy, tools_required, current_request]
+on_pinned_overflow: route_to_fallback  # never trim pinned content
+classes:
+  retrieved_evidence: { min: 8000, max: 18000, rank_by: rerank_score }
+  conversation:       { min: 1500, max: 6000,  rank_by: recency, overflow: summarize }
+  examples:           { min: 0,    max: 1500,  rank_by: similarity }
+placement: [system_policy, tools_required, retrieved_evidence, conversation, examples, instructions_repeat, current_request]
+evidence_order: edges_first            # best items first and last in the block
+```
+
+The `effective_input_budget` comes from an eval, not from the model card, and changes when the model changes. The `placement` list puts the stable prefix first, which is what prompt caching needs, and the variable evidence before the instructions and question, which is what position effects need. The two goals are compatible as long as nothing variable sits inside the stable prefix.
+
+:::tip[Order for the cache and for attention at once]
+Prompt caching rewards a stable prefix and position effects reward putting the question last. Both are satisfied by the same layout: fixed system policy and tool definitions first, variable evidence and history next, a short restatement of the task and the user's question last. Putting per-request data such as a timestamp or user name at the top breaks the cache for no attention benefit.
+:::
+
+### Worked Example: Finding the Budget That Maximizes Correct Answers
+
+Assume, for illustration, a policy assistant that answers employee questions from an internal document corpus on a hosted model with a 200,000-token window. Each answer needs one specific passage. Chunks are 1,500 tokens. The pinned content is a 1,800-token system policy, 3,200 tokens of tool definitions, and a 300-token question, 5,300 tokens in total.
+
+The probability of a correct answer factors into two parts that move in opposite directions with the number of chunks k: the probability that the needed passage is among the k chunks (retrieval recall at k), and the probability that the model uses it when present. Assume the retrieval eval measures recall at k of 0.78 for k = 4, 0.90 for 12, 0.93 for 20, and 0.96 for 40. Assume a position-and-length eval on this model and task measures the use rate at 0.98 for 4 chunks (11,300 input tokens), 0.97 for 12 chunks (23,300 tokens), 0.93 for 20 chunks (35,300 tokens), and 0.84 for 40 chunks (65,300 tokens). The expected accuracy is the product.
+
+| Chunks k | Input tokens | Recall at k | Use rate | Expected accuracy | Input cost per call at 3 USD per million |
+|---|---|---|---|---|---|
+| 4 | 11,300 | 0.78 | 0.98 | 0.764 | 0.034 USD |
+| 12 | 23,300 | 0.90 | 0.97 | 0.873 | 0.070 USD |
+| 20 | 35,300 | 0.93 | 0.93 | 0.865 | 0.106 USD |
+| 40 | 65,300 | 0.96 | 0.84 | 0.806 | 0.196 USD |
+
+```mermaid
+xychart-beta
+    title "Expected accuracy = recall at k x use rate (illustrative)"
+    x-axis "Retrieved chunks k" [4, 8, 12, 20, 30, 40]
+    y-axis "Probability" 0.7 --> 1.0
+    line [0.78, 0.86, 0.90, 0.93, 0.95, 0.96]
+    line [0.98, 0.975, 0.97, 0.93, 0.88, 0.84]
+    line [0.764, 0.839, 0.873, 0.865, 0.836, 0.806]
+```
+*Rising line: retrieval recall at k. Falling line: probability the model uses the passage when present. Middle line: their product, which peaks near k = 12. All values illustrative.*
+
+The optimum is interior. Going from 12 to 40 chunks raises recall by six points and lowers expected accuracy by almost seven, at 2.8 times the input cost per call. At 50,000 calls a day, the 40-chunk configuration costs about 9,800 USD a day in input tokens against about 3,500 USD for 12 chunks, roughly 6,300 USD a day spent to make answers worse. Latency moves in the same direction: assuming, for illustration, an effective prefill rate of 25,000 tokens per second for this deployment, time to first token rises from about 0.9 seconds to about 2.6 seconds.
+
+The calculation also shows where the better lever is. Raising recall at 12 from 0.90 to 0.94 with a reranker, which changes which 12 chunks are chosen but not how many, gives 0.94 times 0.97, about 0.912, better than any value of k without reranking and at the 12-chunk price. The budget fixes the size; ranking quality decides what fills it. The numbers are assumptions, but the structure holds whenever a task needs a small amount of specific evidence: recall saturates, the use rate falls, and their product has a maximum that a route can find by measuring both factors rather than by raising k "to be safe". When the task genuinely needs most of a large corpus at once, the comparison changes, and that trade-off is analyzed in [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/).
+
+## Strategies When Content Exceeds the Budget
+
+The assembler's degrade step is one of several strategies a system can use when the candidate content is larger than the effective budget. They differ in what they lose and what they cost, and most production systems combine two or three.
+
+| Strategy | What is lost | Added cost | Main risk | When to prefer |
+|---|---|---|---|---|
+| Send everything up to the window | Nothing is dropped; attention is diluted | Highest per-call price and prefill latency | Fluent answers that miss evidence present in the input | The task is lookup of a literal fact and the measured effective length covers the input |
+| Truncate by age or arrival order | Whatever came first, often the instructions | None | Pinned content evicted silently | Never as the only policy; only below a class cap |
+| Priority-budgeted assembly | Lowest-value items in each class | Token counting and ranking per call | Value estimates wrong, so the wrong item is dropped | Default for any route with retrieval, history, or tool results |
+| Compress items | Sentences or fields judged irrelevant | An extraction pass, sometimes a model call | Extractor drops the clause that mattered | Verbose sources such as tool JSON, long pages, logs |
+| Summarize older content | Detail and exact wording | An extra model call per summarization | Summary distorts or drops facts, compounding over turns | Long conversations and agent runs where gist suffices |
+| Split the task (map-reduce) | Cross-item interactions | One call per part plus a merge call | Answers that need two parts at once are missed | Exhaustive tasks over large inputs: review every clause, extract from every page |
+| Route to a model with a larger effective budget | Nothing, if the larger model performs | Higher price per token on that route | Larger advertised window with no larger effective length | Pinned content alone exceeds the budget, or the task needs global reasoning |
+
+Truncation by arrival order deserves its row only because most frameworks do it by default when a window fills. Routing to a larger model is the right answer only when that model's effective budget, measured on the task, is larger; a larger advertised window alone buys a higher bill, as the RULER and NoLiMa results show.
+
+Agent loops make the budget problem dynamic. Each iteration appends the model's tool call and the tool's result, and a single verbose result, such as a 40,000-token search response or a full database dump, can consume most of the budget in one step. The assembler belongs inside the loop, run before every model call, and tool results should be budgeted as their own class with a per-result cap enforced by compression at the tool boundary. Anthropic's context engineering guidance describes clearing raw tool results that the agent no longer needs as one of the lightest forms of compaction. Designing tools to return compact, task-shaped results in the first place is covered in [Tool Design](/ai-systems-architecture/en/agents/tools-and-protocols/tool-design/), and what an agent should carry across iterations in [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/).
+
+## Measuring the Effective Budget and Watching It in Production
+
+The effective budget of a route is found with a position-and-length sweep on the route's own task. Take a set of questions with known answers from the route's [golden dataset](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and for each one build inputs at several total lengths, for example 8,000, 16,000, 32,000, 64,000, and 128,000 tokens, with the gold evidence placed at several depths: start, quarter, middle, three quarters, end. Fill the rest with real distractors from the same corpus, the near-misses your retriever actually returns, not random text. Phrase questions so they do not share keywords with the answer passage, because literal overlap makes every model look good, which is the lesson of NoLiMa. Score each cell of the length-by-depth grid. The effective budget is the largest length at which accuracy at the worst depth stays within an agreed tolerance of the short-input baseline, for example within three points.
+
+The sweep has to be rerun whenever its inputs change: a new model version, a new tokenizer, a new language mix, or a new task type on the route. A model migration can move the effective length in either direction, and a tokenizer change moves every token count, which is why budgets belong in the migration checklist of [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/). A rerun also catches the opposite case: a newer model that holds quality to 128,000 tokens on lookup lets a route raise its budget and drop a retrieval stage it no longer needs.
+
+In production, the manifest makes context composition observable. The signals worth a dashboard are the distribution of input tokens per class and in total, as p50 and p99, against the budget; the share of calls that hit the budget and the class that absorbed the overflow; the count of dropped items by class; a presence check that the pinned prefix is in every outgoing request; the position of the cited evidence within the evidence block; and, where answers carry citations, the rate at which the answer cites anything at all. A regression looks like a slowly rising p99 input size together with a falling groundedness or citation rate and no rise in errors. Where these signals live in traces is described in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/), and attributing a wrong answer to retrieval or generation in [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/).
+
+## Failure Modes and Operations
+
+Context budget failures almost never produce an error; only quality changes. Every failure mode below needs a detection signal that does not rely on exceptions.
+
+```mermaid
+timeline
+    title Context growth in a long agent run, illustrative
+    Step 1 : Input 9K tokens, policy at position 0
+           : Answers follow the refund policy
+    Step 4 : Search tool returns 38K tokens of raw JSON
+           : Input 52K, no class cap on tool results
+    Step 7 : Input 118K, three uncompressed tool results
+           : Model starts citing the wrong order number
+    Step 9 : Input 160K, policy now about 1 percent of the input
+           : Refund approved above the policy limit, no error logged
+```
+*An illustrative incident timeline. No step exceeded the window and no call failed; the rules at the top of the input were diluted until they stopped governing the output.*
+
+Nothing in the run was evicted, so a pinned-prefix presence check passes at every step; what changed is the ratio between the instructions and everything else. The detection signal is input size per step within a run, alerted on growth past the route's effective budget rather than past the window. The mitigation is the per-result cap and tool-result class described above, plus a restatement of the critical rules immediately before the model's next action, in the high-attention region at the end of the input.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Pinned content evicted | Truncation by arrival order when the window fills | Model ignores policy late in long sessions | Pinned-prefix presence check on outgoing requests | Pin policy in the assembler; reject or route instead of trimming |
+| Dilution past the effective length | Budget set to the advertised window | Accuracy falls with input size, no errors | Quality by input-size bucket from evals and online sampling | Budget from the position-length sweep; cap classes |
+| Evidence buried in the middle | Evidence block ordered by arrival or by document order | Correct chunk retrieved, answer ignores it | Cited-evidence position distribution; manifest shows chunk present | Edge-first ordering of ranked evidence; fewer, better chunks |
+| Distractor flooding | k raised "to be safe" | Answers cite near-miss passages | Citation precision; share of answers citing low-score chunks | Lower k, add reranking, minimum score threshold |
+| Output starvation | Input fills the window, reserve too small for reasoning | Truncated answers, `length` finish reasons | Finish-reason share by input-size bucket | Reserve sized for reasoning tokens; budget enforced before the call |
+| Price-tier crossing | One more document pushes the prompt over a provider's length threshold | Cost per call jumps for a subset of requests | Cost per call histogram; requests above tier thresholds | Budget below the threshold, or a deliberate per-route decision to cross it |
+| Budget drift after migration | New model or tokenizer changes counts and effective length | Rejections for length, or quality drop after an upgrade | Token count per request before and after migration; rerun sweep | Re-measure budgets as part of the migration gate |
+
+The security implications follow from the same mechanics. The window has no privilege separation, and the end of the input, the region with the strongest recency effect, is where retrieved documents, tool results, and user content tend to land. Untrusted content placed directly before the model's next action is in the most influential position for an injected instruction; restating the trusted task after it reduces that advantage without removing it, which is why the defenses in [Prompt Injection](/ai-systems-architecture/en/security/threats/prompt-injection/) must sit outside the model. Budgeting is also a data-minimization control. A retrieval layer that sends forty chunks when twelve suffice sends the provider and the logs more personal data than the task needs, which matters under the proportionality principles of KVKK and GDPR; see [PII and Sensitive Data: Masking, Tokenization, Redaction](/ai-systems-architecture/en/security/defenses/pii-handling/). The manifest is, in turn, the audit record of what the model was shown and what was withheld, and it falls under the retention rules in [Prompt and Response Logging Under Privacy Constraints](/ai-systems-architecture/en/llmops/observability/logging-privacy/).
+
+:::danger[An evicted policy fails silently]
+When a framework trims the oldest messages to fit the window and the system prompt is among them, the model keeps answering, fluently and without the constraints it was given: refund limits, disclosure rules, tool restrictions. No error is raised and no field in the response reveals it. Enforce the pinned set in your own assembler and verify its presence on every outgoing request, rather than trusting a framework's default trimming.
+:::
+
+## Choosing a Budget Policy
+
+Build an explicit context assembler with pinned content, priority classes, and a manifest for any route whose input is assembled from more than one source that varies per request: retrieval, conversation history, memory, or tool results. That covers nearly every assistant, RAG system, and agent. Set its budget from a position-and-length sweep on the route's task, keep the budget in the versioned route configuration together with the model and prompt, and rerun the sweep at every model or tokenizer change.
+
+Prefer fewer, better-ranked items over more items whenever the task needs specific evidence. Spend engineering effort on recall at a small k, through reranking, chunking that keeps answers intact as described in [Chunking Strategies](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/), and query transformation, before spending it on a larger window. Order evidence so the strongest items sit at the edges, place the task and question last, and keep the stable prefix stable for caching.
+
+Use the model's full window only when the sweep shows it holds quality at that length for that task, and price the decision with any prompt-length tiers the provider applies. A task that must consider all of a large document at once should be compared against splitting the task, not only against retrieval.
+
+Do not build an assembler for a route with a small, fixed prompt: a classifier with a 2,000-token prompt and a single input field has no allocation problem, only a length check on the input field. Do not use summarization as the default degrade step for content where exact wording matters, such as contract terms, regulatory text, or numerical records; drop by priority or split the task instead. Do not apply middle-avoidance reordering or query repetition as fixed rules without measuring them on the current model, because their effect differs between models and between lookup and reasoning tasks. And do not treat a provider's needle-in-a-haystack result as an effective budget: it measures literal lookup, the easiest task a long context supports.
+
+Adjacent concepts are often confused with budgeting. Prompt caching changes the price of a stable prefix, not its attention cost. Long-term memory is a retrieval feature that competes for the same budget, not an extension of the window. How examples are chosen for the examples class is in [Few-Shot Prompting and Example Selection](/ai-systems-architecture/en/context-engineering/context-design/few-shot-example-selection/), and whether a corpus belongs in the window at all is in [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/).
+
+## Further Reading
+
+- Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua, Fabio Petroni, and Percy Liang, *Lost in the Middle: How Language Models Use Long Contexts*, Transactions of the Association for Computational Linguistics, 2024.
+- Cheng-Ping Hsieh et al., *RULER: What's the Real Context Size of Your Long-Context Language Models?*, Conference on Language Modeling (COLM), 2024.
+- Cheng-Yu Hsieh et al., *Found in the Middle: Calibrating Positional Attention Bias Improves Long Context Utilization*, Findings of ACL, 2024.
+- Ali Modarressi et al., *NoLiMa: Long-Context Evaluation Beyond Literal Matching*, ICML, 2025.
+- Yufeng Du, Minyang Tian, et al., *Context Length Alone Hurts LLM Performance Despite Perfect Retrieval*, Findings of EMNLP, 2025.
+- Kelly Hong, Anton Troynikov, and Jeff Huber, *Context Rot: How Increasing Input Tokens Impacts LLM Performance*, Chroma Research, 2025.

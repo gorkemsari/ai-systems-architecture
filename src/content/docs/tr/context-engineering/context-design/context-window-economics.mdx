@@ -1,3 +1,219 @@
 ---
 title: "Context Window Ekonomisi: Bütçe, Önceliklendirme ve Lost-in-the-Middle"
+description: Context window'daki her token'ın para, latency ve dikkat maliyeti; bütçenin nasıl kurulup önceliklendirildiği ve ortadaki kanıtın neden kaçırıldığı.
+lastUpdated: 2026-12-04
 ---
+
+Context window, bir modelin bilgi aldığı tek kanaldır ve oraya konan her token'ın bedeli üç kez ödenir. Para olarak ödenir, çünkü input her çağrıda token başına faturalanır. Latency olarak ödenir, çünkü model ilk output token'ını üretmeden önce tüm input'u işlemek zorundadır. Bir de dikkat olarak ödenir: window ne kadar çok token taşırsa model bunlardan herhangi birini o kadar az güvenilir biçimde kullanır ve bu güvenilirlik, token'ın window'un neresinde durduğuna bağlıdır. İlk iki bedel doğrusaldır; faturada ve latency dashboard'unda görünür. Üçüncüsü doğrusal değildir, loglarda görünmez ve cevabın doğru olup olmayacağını belirleyen de odur.
+
+Window'un boyutu, [Bir Sistem Bileşeni Olarak LLM'in Anatomisi](/ai-systems-architecture/tr/foundations/ai-component-model/llm-anatomy/) sayfasında anlatıldığı gibi, bir çağrının ne içerebileceğine dair katı bir sınırdır; modelin bunun ne kadarını iyi kullanacağına dair bir beyan değildir. Bir milyon token'lık window'a sahip bir model, birebir geçen bir cümleyi window'un herhangi bir yerinde bulabilir ve yine de input birkaç on bin token'ı geçtiğinde farklı ifade edilmiş bir bilgiyi kaçırabilir. İlan edilen window'u bütçe olarak görmek en yaygın context tasarım hatasıdır ve hiçbir hata üretmez: cevap akıcıdır ve ilgili paragraf baştan beri input'un içindedir.
+
+Temel trade-off, eksiklik ile seyreltme arasındadır. Context eklemek, cevabın ihtiyaç duyduğu bilginin mevcut olma olasılığını artırır. Aynı zamanda modelin mevcut bilgiyi kullanma olasılığını düşürür ve her çağrıda maliyeti ve latency'yi artırır. Context window ekonomisi, bir görev için bu iki olasılığın çarpımının en yüksek olduğu noktayı karşılanabilir bir maliyetle bulma ve bu noktayı retrieval'ın ve konuşma geçmişinin tesadüfen ürettiğine bırakmak yerine kodla uygulatma disiplinidir.
+
+## Her Token İçin Ödenen Üç Bedel
+
+Para bedeli en basitidir. Input token'ları her çağrıda token başına bir fiyatla faturalanır; system prompt, tool tanımları, retrieve edilen dokümanlar ve istemcinin her turda yeniden gönderdiği konuşma geçmişinin tamamı buna dahildir. Fiyat genellikle window boyunca sabittir, ama her zaman değil. Aralık 2026 itibarıyla Anthropic'in fiyatlandırma dokümantasyonu, Claude Haiku 5.5 hariç Claude 4.6 ve sonraki modellerin 900.000 token'lık bir isteği 9.000 token'lık bir istekle aynı token başı fiyattan faturaladığını, Claude Haiku 5.5'in ise prompt'u 100.000 token'ı aşan her istek için temel fiyatın beş katı olan daha yüksek fiyatlar uyguladığını ve cache okuma ve yazmalarını bu eşiğe dahil ettiğini belirtir. Google'ın Gemini API fiyatlandırma sayfası, Gemini 3.1 Pro Preview için 200.000 token'ı aşan prompt'larda standart input fiyatının iki katını listeler; Flash modellerinin ise tek bir fiyatı vardır. Bu tür eşikleri hesaba katmayan bir context bütçesi, tek bir doküman daha ekleyerek bir isteğin maliyetini ikiye ya da beşe katlayabilir. Token başı fiyatların, caching indirimlerinin ve output fiyatlarının bir faturada nasıl birleştiği [Token Ekonomisi: Fiyatlandırma, Reasoning Token'ları ve Gizli Maliyetler](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/) sayfasının konusudur.
+
+Latency bedeli prefill'den gelir; prefill, serving engine'in ilk output token'ını üretmeden önce her input token'ını işlediği aşamadır. İlk token'a kadar geçen süre input uzunluğuyla artar ve self-hosted kurulumlarda uzun bir input'un key-value (KV) cache'i, başka istekleri karşılayabilecek GPU belleğini işgal eder; bu da replica üzerindeki herkes için throughput'u düşürür. Her iki etki de [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasında açıklanır. Prompt caching, [Prompt Caching: Yapı, Kazanım ve Geçersizleşme](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasında anlatıldığı gibi tekrarlanan bir prefix'in prefill maliyetini ve fiyatını düşürür; ancak üçüncü bedel için hiçbir şey yapmaz: cache'lenmiş bir token da modelin dikkati için cache'lenmemiş bir token kadar rekabet eder.
+
+Bu sayfanın asıl konusu dikkat bedelidir. Bir transformer'da üretilen her token, tüm input token'ları üzerinde ağırlıklı bir birleşimden hesaplanır; dolayısıyla her ilgisiz token, hesaplamanın fiilen bastırması gereken bir adaydır. Anthropic'in context engineering üzerine mühendislik rehberi (Eylül 2025) bunu her yeni token'ın tükettiği sınırlı bir dikkat bütçesi olarak tarif eder ve aşağıdaki yayımlanmış kanıtlar bu tükenmenin ölçülebilir olduğunu, konuma bağlı olduğunu ve ilan edilen window boyutlarının çok içinde başladığını gösterir. Bu yüzden bir route'un bütçesi, window eksi output rezervi değildir; bu modelin bu görevi hâlâ kabul edilebilir biçimde yaptığı, ölçülmüş en büyük input'tur, eksi output rezervi ve bir tokenizer payı.
+
+## Bilgi Nerede Kaybolur: Konum ve Uzunluk Etkileri
+
+### U Biçimli Eğri
+
+Liu ve arkadaşları konum etkilerini *Lost in the Middle* (TACL, 2024) çalışmasında doğrudan ölçtüler. Modellere bir soru ve yalnızca biri cevabı içeren k adet Wikipedia pasajı verdiler ve bu pasajı her konuma taşıdılar. Performans, cevap pasajı ilk ya da son sırada olduğunda en yüksek, ortada olduğunda en düşüktü; yazarlar bu U biçimli eğriyi primacy ve recency etkilerine bağlar. 20 pasajlı, yaklaşık 2.900 token'lık input'ta GPT-3.5-Turbo'nun doğruluğu cevap başta olduğunda %75,8, sonda olduğunda %63,2, 10. konumda olduğunda ise %53,8'di. Aynı modelin hiç pasaj verilmeden, closed-book doğruluğu %56,1'di. Kısa bir input'un ortasına konan kanıt, modeli hiç kanıt verilmemesinden biraz daha kötü hale getirdi.
+
+```mermaid
+xychart-beta
+    title "GPT-3.5-Turbo, 20 passages: accuracy by answer position (Liu et al., 2024)"
+    x-axis "Position of the answer passage" ["1st", "10th", "15th", "20th"]
+    y-axis "Accuracy (%)" 40 --> 80
+    line [75.8, 53.8, 55.4, 63.2]
+    line [56.1, 56.1, 56.1, 56.1]
+```
+*Cevap pasajının konumuna göre ölçülen doğruluk (üstteki çizgi) ile hiç pasaj verilmeyen closed-book referans değeri (düz çizgi). Değerler Liu ve arkadaşları, TACL 2024; 2023 nesli modeller.*
+
+Eğrinin kendisinden daha önemli üç ayrıntı vardır. Input bugünün ölçülerine göre çok küçüktü; dolayısıyla etki yalnızca çok uzun context'lerde değil, birkaç aday rekabet etmeye başladığı anda ortaya çıkar. Test edilen modellerin genişletilmiş context'li varyantları, input her ikisine de sığdığında temel sürümleriyle neredeyse aynı performansı gösterdi; bu, daha büyük bir window'un window'un daha iyi kullanılması anlamına gelmediğine dair erken bir kanıttır. Sorguyu dokümanların hem önüne hem arkasına koymak sentetik bir key-value arama görevini neredeyse tamamen düzeltti, ama çok dokümanlı soru cevaplama görevinde çok az etki yaptı; yani talimat yerleştirme hileleri, kanıt üzerinde akıl yürütmeden çok birebir aramaya yardım eder.
+
+Bu çalışmadaki modeller artık eskidir ve sonradan yayımlanan frontier modeller basit retrieval'da çok daha düz eğriler gösterir. Ortadan kalkmayan şey mekanizmadır. Hsieh ve arkadaşları *Found in the Middle* (Findings of ACL, 2024) çalışmasında modellerin konumsal bir dikkat yanlılığı taşıdığını gösterdi: input'un başındaki ve sonundaki token'lar, ilgililiklerinden bağımsız olarak daha fazla dikkat alır ve bu yanlılığı dikkat skorlarından kalibrasyonla çıkarmak, deneylerinde retrieval-augmented generation'ı 15 puana kadar iyileştirdi. Yanlılık, modellerin nasıl eğitildiğinin ve konumların nasıl kodlandığının bir ürünüdür; yeni eğitimler onu azaltır, ama hiçbir provider ortadan kalktığını garanti etmez. Mimaride alınacak tutum şudur: konum etkileri, etrafında tasarım yapılacak sabit bir eğri ya da görmezden gelinecek çözülmüş bir problem değil, model ve görev başına ölçülecek bir özelliktir.
+
+### Retrieval Kusursuz Olsa Bile Uzunluk Zarar Verir
+
+Konum, iki etkiden küçük olanıdır. Uzunluğun kendisi performansı düşürür ve bu düşüş ilan edilen window'un çok içinde başlar.
+
+Hsieh ve arkadaşları RULER'ı (COLM, 2024) tanıttı; bu benchmark, needle-in-a-haystack retrieval'ını multi-hop izleme, aggregation ve soru cevaplama ile genişletir. Test edilen 17 modelin neredeyse tamamı düz needle testinde neredeyse kusursuz skor alırken uzunluk arttıkça zor görevlerde keskin biçimde düştü; yazarlar, her model 32.000 ya da daha fazla token'lık bir window iddia etse de yalnızca yaklaşık yarısının 32.000'de tatmin edici performansı koruduğunu raporlar. Makale bir efektif context uzunluğu tanımlar: bir modelin hâlâ sabit bir kalite eşiğini aştığı en uzun input. Production için ödünç alınacak tanım budur.
+
+Modarressi ve arkadaşları NoLiMa'yı (ICML, 2025), needle testlerini kolaylaştıran soru ile cevap arasındaki birebir kelime örtüşmesini ortadan kaldırmak için kurdu. Cevaba yalnızca bir çağrışımla ulaşılabildiğinde, örneğin "Which character has been to Dresden?" sorusu bir karakterin Semper Operası'nın yanında yaşadığını söyleyen bir pasaja karşı sorulduğunda, en az 128.000 token iddia eden 13 modelin 11'i 32.000 token'da kısa context skorlarının yarısının altına düştü. GPT-4o %99,3'ten %69,7'ye geriledi. Chroma'nın *Context Rot* raporu (Temmuz 2025) tabloyu GPT-4.1, Claude 4 ve Gemini 2.5 dahil 18 modele genişletti: performans önemsiz görevlerde bile input uzunluğuyla düştü, soru ile cevap anlamsal olarak uzak olduğunda daha hızlı düştü, konuyla ilgili her distractor ile biraz daha düştü ve bir konuşma belleği benchmark'ında yaklaşık 300 token'lık odaklı bir input ile, aynı bilgileri içeren yaklaşık 113.000 token'lık tam input'a göre anlamlı ölçüde daha yüksekti.
+
+En temiz sonuç Du ve arkadaşlarının *Context Length Alone Hurts LLM Performance Despite Perfect Retrieval* (Findings of EMNLP, 2025) çalışmasından gelir. İlgisiz token'ları boşluk karakterleriyle değiştirdiler, başka bir koşulda ise modelin yalnızca ilgili token'lara dikkat edebileceği şekilde maskelediler; yine de input uzunluğu modellerin iddia ettiği window'ların içinde büyüdükçe %13,9 ile %85 arasında düşüşler ölçtüler. Uzunluk, distractor'lardan bağımsız olarak kendi başına bir maliyettir. Önerdikleri azaltma yöntemi mimarlar için öğreticidir: modelden önce ilgili kanıtı aynen aktarmasını, sonra cevaplamasını istemek, uzun context problemini kısa context problemine dönüştürür ve RULER'da GPT-4o'yu %4'e kadar iyileştirdi.
+
+Kanıtların sınırları vardır. Benchmark'lar sentetik needle'lar ve kamuya açık corpus'lar kullanır, provider'lar long-context davranışını her nesilde iyileştirir ve vendor iddiaları ters yönde ilerler: OpenAI'nin GPT-4.1 prompting rehberi, o modelin bir milyon token'lık window'unun tamamına kadar çok iyi needle-in-a-haystack performansı raporlarken aynı bölümde, görev çok sayıda retrieve edilmiş öğe ya da tüm context'in durumu üzerinde akıl yürütme gerektirdiğinde performansın düştüğünü de not eder. İkisi birden doğru olabilir: bir model bir cümleyi her yerde bulup yine de her şey üzerinde zayıf akıl yürütebilir. Bu yüzden efektif bütçe göreve özgüdür: arama görevleri sentez, karşılaştırma ve multi-hop görevlerinden çok daha uzun input'ları tolere eder.
+
+:::caution[İlan edilen window bir sınırdır, bütçe değil]
+Context'ini modelin azami window'una göre boyutlandıran bir route, input'ların kısa olduğu demoda genellikle çalışır; retrieval'ın daha fazla döndürdüğü, geçmişin büyüdüğü ve tool çıktılarının biriktiği production'da ise bozulur. Her route'un input bütçesini o route'un görevi için ölçülmüş bir efektif uzunluktan belirleyin ve bunun üzerindeki her isteği yedek kapasite olarak değil, bir politika kararı olarak ele alın.
+:::
+
+## Window'u Bütçelemek: Paylaştırma, Öncelik ve Yerleştirme
+
+Bir context bütçesi, bir context assembler ile uygulatılır: her model çağrısından önce çalışan, aday içeriği alan ve serialize edilmiş input'u, neyi dahil edip neyi düşürdüğünü gösteren bir manifest ile birlikte üreten deterministik bir koddur. Assembler yoksa input'un boyutu ve bileşimi kendiliğinden oluşur; varsa ikisi de gözden geçirilebilen, sürümlenebilen ve ölçülebilen bir tasarım kararıdır.
+
+```mermaid
+flowchart TD
+    C["Candidates: policy, tools, history, retrieved chunks, tool results, examples"] --> T["Count tokens with the target model tokenizer"]
+    T --> B["Effective budget = measured length - output reserve - margin"]
+    B --> P["Place pinned items: policy, required tools, current request"]
+    P --> Q{"Pinned items fit?"}
+    Q -->|"no"| R["Reject or route to a different model; never trim pinned"]
+    Q -->|"yes"| F["Fill priority classes by value per token, within class caps"]
+    F --> D["Degrade overflow: compress, summarize, or drop lowest class"]
+    D --> O["Order for position: long material first, instructions and question last"]
+    O --> M["Emit input plus manifest of included and dropped items"]
+```
+*Context assembler. Window'a neyin gireceğine dair her karar burada, çağrıdan önce verilir ve manifest'e kaydedilir.*
+
+İlk iki adım aritmetiği sabitler. Sayım, hedef modelin tokenizer'ıyla ya da provider'ın sayım endpoint'iyle yapılmalıdır, çünkü sezgisel kurallar İngilizce dışı metin, kod ve JSON için ciddi biçimde yanılır. Output rezervi, çağıranın hiç görmediği token'ları da kapsamalıdır; çünkü [reasoning model'lerin](/ai-systems-architecture/tr/model-strategy/model-landscape/reasoning-models/) gizli reasoning token'ları aynı window'a üretilir ve output olarak faturalanır. Pay, sayım ile provider'ın kendi muhasebesi arasındaki tokenizer sapmasını karşılar; genellikle yüzde birkaç düzeyindedir.
+
+Sabitleme adımı, assembler'ı doğru kılan invariant'ı kodlar: o olmadan çağrının hiç yapılmaması gereken içerik. Politika talimatları, gerekli tool tanımları ve mevcut istek sabitlenir. Bunlar sığmazsa assembler isteği reddeder ya da [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) sayfasındaki gibi daha büyük efektif bütçeli bir modele yönlendirir. Bir framework'ün en eski mesajı, yani system prompt'u çıkarıp modelin talimatsız devam ettiği sessiz hatayı önleyen bu kuraldır.
+
+Doldurma adımı, açgözlü biçimde çözülen kısıtlı bir knapsack problemidir. Kalan her aday bir öncelik sınıfına aittir: retrieve edilmiş kanıt, son turlar, eski turlar, uzun süreli memory, few-shot örnekler gibi. Her sınıfın bütçeden alabileceği bir asgari ve bir azami pay vardır. Bir sınıfın içinde adaylar token başına tahmini değere göre sıralanır: retrieve edilmiş chunk'lar için [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasında anlatılan reranker skoru, konuşma turları için yenilik, örnekler için benzerlik skoru. Sınıf asgarileri, bir sınıftaki taşmanın, örneğin uzun bir konuşmanın, başka bir sınıfı, örneğin mevcut sorunun ihtiyaç duyduğu kanıtı, aç bırakamamasını garanti eder. Sınıf azamileri ise marjinal değeri en hızlı düşen sınıfları sınırlar. İlke, bir servisteki [yük atma](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/load-shedding/) mekanizmasını yöneten ilkeyle aynıdır: baskı altında önce neyin düşürüleceğine önceden karar verin ki sistem varış sırasına göre değil, politikaya göre bozulsun.
+
+Bozma adımı taşmayı düşürerek, sıkıştırarak ya da özetleyerek ele alır; bu seçenekler aşağıdaki strateji tablosunda karşılaştırılır. Konuşmalar için summarization ve truncation mekanikleri [Konuşma Context'ini Yönetmek: Summarization, Truncation, Sliding Window](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/) sayfasına aittir; assembler yalnızca bütçenin bunları ne zaman zorunlu kıldığına karar verir.
+
+Sıralama adımı konum hakkında bilinenlerden yararlanır. Provider rehberleri uzun input'lar için tek bir düzende birleşir. Anthropic'in prompting dokümantasyonu (Aralık 2026 itibarıyla) uzun dokümanların sorgu, talimatlar ve örneklerin üstüne, başa yakın yerleştirilmesini önerir ve sondaki sorguların karmaşık çok dokümanlı input'larla yaptığı testlerde yanıt kalitesini %30'a kadar iyileştirdiğini belirtir; rakam vendor'a aittir ve metodolojisi yayımlanmamıştır. OpenAI'nin GPT-4.1 rehberi talimatların uzun context'in hem başına hem sonuna konmasını, yalnızca bir kez yer alacaklarsa context'in üstüne konmasını önerir. Kanıt bloğunun içinde en güçlü öğeler kenarlara, en zayıflar ortaya gider; böylece konum yanlılığı sıralamaya karşı değil, onun lehine çalışır. Talimatların, örneklerin ve verinin bu sıra içinde nasıl katmanlandığı ve ayrıştırıldığı [Prompt Mimarisi: Talimat, Örnek ve Verinin Katmanlanması](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasının konusudur.
+
+Manifest, çoğu sistemin atladığı adımdır. Her çağrı için bütçeyi, sınıf başına token'ları, dahil edilen ve düşürülen öğelerin kimliklerini skorlarıyla birlikte ve her kanıt öğesinin konumunu kaydeder. Bir cevap yanlış olduğunda manifest ilk teşhis sorusunu hemen yanıtlar: gereken bilgi window'da mıydı ve neredeydi?
+
+```yaml
+# Illustrative assembler policy; field names are this platform's, not a provider's
+route: policy-assistant
+model: provider-model-2026-10          # pinned version; budgets are per model
+effective_input_budget: 32000          # from the route's position-length eval
+output_reserve: 4000                   # includes hidden reasoning tokens
+margin_pct: 3                          # tokenizer drift between count and bill
+pinned: [system_policy, tools_required, current_request]
+on_pinned_overflow: route_to_fallback  # never trim pinned content
+classes:
+  retrieved_evidence: { min: 8000, max: 18000, rank_by: rerank_score }
+  conversation:       { min: 1500, max: 6000,  rank_by: recency, overflow: summarize }
+  examples:           { min: 0,    max: 1500,  rank_by: similarity }
+placement: [system_policy, tools_required, retrieved_evidence, conversation, examples, instructions_repeat, current_request]
+evidence_order: edges_first            # best items first and last in the block
+```
+
+`effective_input_budget` model kartından değil bir eval'den gelir ve model değiştiğinde değişir. `placement` listesi, prompt caching'in ihtiyaç duyduğu gibi sabit prefix'i başa, konum etkilerinin ihtiyaç duyduğu gibi değişken kanıtı talimatların ve sorunun önüne koyar. Sabit prefix'in içinde değişken hiçbir şey bulunmadığı sürece bu iki hedef birbiriyle uyumludur.
+
+:::tip[Cache ve dikkat için aynı anda sıralayın]
+Prompt caching sabit bir prefix'i, konum etkileri ise sorunun sona konmasını ödüllendirir. İkisi aynı düzenle karşılanır: önce sabit system politikası ve tool tanımları, sonra değişken kanıt ve geçmiş, en sonda görevin kısa bir tekrarı ve kullanıcının sorusu. Zaman damgası ya da kullanıcı adı gibi istek başına değişen verileri en üste koymak, hiçbir dikkat kazanımı sağlamadan cache'i bozar.
+:::
+
+### Hesaplı Örnek: Doğru Cevapları Azamileştiren Bütçeyi Bulmak
+
+Örnek olarak, çalışan sorularını kurum içi bir doküman corpus'undan, 200.000 token'lık window'a sahip hosted bir modelle yanıtlayan bir politika asistanı varsayalım. Her cevap belirli bir pasaja ihtiyaç duyar. Chunk'lar 1.500 token'dır. Sabitlenmiş içerik 1.800 token'lık bir system politikası, 3.200 token'lık tool tanımları ve 300 token'lık bir sorudan oluşur; toplam 5.300 token.
+
+Doğru cevap olasılığı, chunk sayısı k ile ters yönlerde hareket eden iki parçaya ayrılır: gereken pasajın k chunk arasında bulunma olasılığı (k'da retrieval recall'u) ve mevcut olduğunda modelin onu kullanma olasılığı. Retrieval eval'inin k'da recall'u k = 4 için 0,78, 12 için 0,90, 20 için 0,93 ve 40 için 0,96 olarak ölçtüğünü varsayalım. Bu model ve görev üzerindeki bir konum ve uzunluk eval'inin kullanım oranını 4 chunk (11.300 input token) için 0,98, 12 chunk (23.300 token) için 0,97, 20 chunk (35.300 token) için 0,93 ve 40 chunk (65.300 token) için 0,84 olarak ölçtüğünü varsayalım. Beklenen doğruluk ikisinin çarpımıdır.
+
+| Chunk sayısı k | Input token | k'da recall | Kullanım oranı | Beklenen doğruluk | Milyon başına 3 USD ile çağrı başı input maliyeti |
+|---|---|---|---|---|---|
+| 4 | 11.300 | 0,78 | 0,98 | 0,764 | 0,034 USD |
+| 12 | 23.300 | 0,90 | 0,97 | 0,873 | 0,070 USD |
+| 20 | 35.300 | 0,93 | 0,93 | 0,865 | 0,106 USD |
+| 40 | 65.300 | 0,96 | 0,84 | 0,806 | 0,196 USD |
+
+```mermaid
+xychart-beta
+    title "Expected accuracy = recall at k x use rate (illustrative)"
+    x-axis "Retrieved chunks k" [4, 8, 12, 20, 30, 40]
+    y-axis "Probability" 0.7 --> 1.0
+    line [0.78, 0.86, 0.90, 0.93, 0.95, 0.96]
+    line [0.98, 0.975, 0.97, 0.93, 0.88, 0.84]
+    line [0.764, 0.839, 0.873, 0.865, 0.836, 0.806]
+```
+*Yükselen çizgi: k'da retrieval recall'u. Düşen çizgi: pasaj mevcut olduğunda modelin onu kullanma olasılığı. Ortadaki çizgi: k = 12 civarında tepe yapan çarpımları. Tüm değerler örnek amaçlıdır.*
+
+Optimum aralığın içindedir. 12'den 40 chunk'a çıkmak recall'u altı puan artırır, beklenen doğruluğu yaklaşık yedi puan düşürür ve çağrı başı input maliyetini 2,8 katına çıkarır. Günde 50.000 çağrıda 40 chunk'lı yapılandırma input token'larına günde yaklaşık 9.800 USD harcarken 12 chunk'lı yapılandırma yaklaşık 3.500 USD harcar; yani cevapları kötüleştirmek için günde kabaca 6.300 USD ödenir. Latency de aynı yönde hareket eder: örnek amaçlı olarak bu kurulum için saniyede 25.000 token'lık efektif bir prefill hızı varsayılırsa ilk token'a kadar geçen süre yaklaşık 0,9 saniyeden yaklaşık 2,6 saniyeye çıkar.
+
+Hesap daha iyi kaldıracın nerede olduğunu da gösterir. Bir reranker ile, chunk sayısını değil hangi 12 chunk'ın seçildiğini değiştirerek 12'deki recall'u 0,90'dan 0,94'e çıkarmak 0,94 çarpı 0,97, yani yaklaşık 0,912 verir; bu, reranking'siz herhangi bir k değerinden daha iyidir ve 12 chunk'ın fiyatındadır. Bütçe boyutu belirler; onu neyin dolduracağına sıralama kalitesi karar verir. Rakamlar varsayımdır, ama yapı, bir görev az miktarda belirli kanıta ihtiyaç duyduğu her durumda geçerlidir: recall doyar, kullanım oranı düşer ve çarpımlarının bir route'un k'yı "garanti olsun diye" artırarak değil, iki çarpanı da ölçerek bulabileceği bir maksimumu vardır. Görev gerçekten büyük bir corpus'un çoğuna aynı anda ihtiyaç duyduğunda karşılaştırma değişir; bu trade-off [Long Context ve Retrieval: Kalite, Maliyet ve Latency](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasında incelenir.
+
+## İçerik Bütçeyi Aştığında Stratejiler
+
+Assembler'ın bozma adımı, aday içerik efektif bütçeden büyük olduğunda bir sistemin kullanabileceği birkaç stratejiden biridir. Stratejiler neyi kaybettikleri ve neye mal oldukları bakımından farklıdır ve çoğu production sistemi iki ya da üçünü birlikte kullanır.
+
+| Strateji | Ne kaybedilir | Ek maliyet | Ana risk | Ne zaman tercih edilir |
+|---|---|---|---|---|
+| Window'a kadar her şeyi gönder | Hiçbir şey düşmez; dikkat seyrelir | En yüksek çağrı başı fiyat ve prefill latency'si | Input'ta bulunan kanıtı kaçıran akıcı cevaplar | Görev birebir bir bilginin aranmasıysa ve ölçülen efektif uzunluk input'u kapsıyorsa |
+| Yaşa ya da varış sırasına göre kırp | Önce gelen ne varsa, çoğu zaman talimatlar | Yok | Sabitlenmiş içeriğin sessizce düşmesi | Asla tek politika olarak değil; yalnızca bir sınıf tavanının altında |
+| Öncelik bazlı bütçeli birleştirme | Her sınıfta en düşük değerli öğeler | Çağrı başına token sayımı ve sıralama | Değer tahminleri yanlışsa yanlış öğe düşer | Retrieval, geçmiş ya da tool sonucu içeren her route için varsayılan |
+| Öğeleri sıkıştır | İlgisiz sayılan cümleler ya da alanlar | Bir extraction geçişi, bazen bir model çağrısı | Extractor'ın önemli olan maddeyi atması | Tool JSON'u, uzun sayfalar, loglar gibi ayrıntılı kaynaklar |
+| Eski içeriği özetle | Ayrıntı ve birebir ifade | Özetleme başına ek bir model çağrısı | Özetin bilgileri çarpıtması ya da düşürmesi, turlar boyunca birikerek | Özün yettiği uzun konuşmalar ve agent çalıştırmaları |
+| Görevi böl (map-reduce) | Öğeler arası etkileşimler | Parça başına bir çağrı artı bir birleştirme çağrısı | Aynı anda iki parçaya ihtiyaç duyan cevapların kaçması | Büyük input'lar üzerinde eksiksizlik gerektiren görevler: her maddeyi incele, her sayfadan çıkar |
+| Daha büyük efektif bütçeli bir modele yönlendir | Daha büyük model iyi çalışıyorsa hiçbir şey | O route'ta token başına daha yüksek fiyat | Efektif uzunluğu büyümemiş, yalnızca ilan edilen window'u büyük model | Sabitlenmiş içerik tek başına bütçeyi aşıyorsa ya da görev global akıl yürütme gerektiriyorsa |
+
+Varış sırasına göre kırpma, tablodaki satırını yalnızca çoğu framework window dolduğunda varsayılan olarak bunu yaptığı için hak eder. Daha büyük bir modele yönlendirmek, ancak o modelin görev üzerinde ölçülen efektif bütçesi daha büyükse doğru cevaptır; RULER ve NoLiMa sonuçlarının gösterdiği gibi, yalnızca daha büyük ilan edilmiş bir window daha yüksek bir faturadan başka bir şey kazandırmaz.
+
+Agent döngüleri bütçe problemini dinamik hale getirir. Her iterasyon modelin tool call'unu ve tool'un sonucunu ekler; 40.000 token'lık bir arama yanıtı ya da tam bir veritabanı dökümü gibi tek bir ayrıntılı sonuç, bütçenin çoğunu tek adımda tüketebilir. Assembler döngünün içinde, her model çağrısından önce çalışmalıdır ve tool sonuçları, tool sınırında sıkıştırmayla uygulanan sonuç başı bir tavanla, kendi sınıfları olarak bütçelenmelidir. Anthropic'in context engineering rehberi, agent'ın artık görmesi gerekmeyen ham tool sonuçlarını temizlemeyi en hafif compaction biçimlerinden biri olarak tarif eder. Tool'ların baştan kompakt ve göreve uygun sonuçlar döndürecek şekilde tasarlanması [Tool Tasarımı: Granularity, Açıklamalar ve Hata Semantiği](/ai-systems-architecture/tr/agents/tools-and-protocols/tool-design/) sayfasında, bir agent'ın iterasyonlar arasında neyi taşıması gerektiği ise [Agent State ve Memory Yönetimi](/ai-systems-architecture/tr/agents/agent-patterns/state-and-memory/) sayfasında ele alınır.
+
+## Efektif Bütçeyi Ölçmek ve Production'da İzlemek
+
+Bir route'un efektif bütçesi, route'un kendi görevi üzerinde bir konum ve uzunluk taramasıyla bulunur. Route'un [golden dataset'inden](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) cevabı bilinen bir soru kümesi alın ve her biri için birkaç toplam uzunlukta, örneğin 8.000, 16.000, 32.000, 64.000 ve 128.000 token'da, altın kanıtı birkaç derinliğe yerleştirerek input'lar kurun: baş, çeyrek, orta, üç çeyrek, son. Geri kalanı rastgele metinle değil, aynı corpus'tan gerçek distractor'larla, retriever'ınızın fiilen döndürdüğü kıl payı kaçan pasajlarla doldurun. Soruları cevap pasajıyla anahtar kelime paylaşmayacak şekilde ifade edin; çünkü birebir örtüşme her modeli iyi gösterir, NoLiMa'nın dersi budur. Uzunluk ve derinlik ızgarasının her hücresini puanlayın. Efektif bütçe, en kötü derinlikteki doğruluğun kısa input referansının üzerinde anlaşılmış bir tolerans içinde, örneğin üç puan içinde kaldığı en büyük uzunluktur.
+
+Tarama, girdileri her değiştiğinde yeniden çalıştırılmalıdır: yeni bir model sürümü, yeni bir tokenizer, yeni bir dil karışımı ya da route'ta yeni bir görev türü. Bir model migration'ı efektif uzunluğu iki yönde de oynatabilir ve bir tokenizer değişikliği her token sayısını kaydırır; bütçelerin [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındaki migration kontrol listesine ait olmasının sebebi budur. Yeniden çalıştırma tersi durumu da yakalar: arama görevinde kaliteyi 128.000 token'a kadar koruyan daha yeni bir model, bir route'un bütçesini yükseltmesine ve artık ihtiyaç duymadığı bir retrieval aşamasını kaldırmasına izin verir.
+
+Production'da manifest context bileşimini gözlemlenebilir kılar. Dashboard'a değer sinyaller şunlardır: sınıf başına ve toplamda input token dağılımı, p50 ve p99 olarak, bütçeye karşı; bütçeye dayanan çağrıların payı ve taşmayı emen sınıf; sınıf başına düşürülen öğe sayısı; sabitlenmiş prefix'in her giden istekte bulunduğunu doğrulayan bir varlık kontrolü; atıf yapılan kanıtın kanıt bloğu içindeki konumu; ve cevaplar atıf taşıyorsa cevabın herhangi bir şeye atıf yapma oranı. Bir regresyon, yavaşça yükselen bir p99 input boyutunun, düşen bir groundedness ya da atıf oranıyla ve hatalarda hiçbir artış olmadan birlikte görülmesi gibi görünür. Bu sinyallerin trace'lerde nerede yaşadığı [LLM Observability Temelleri: Trace, Token ve Maliyet](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında, yanlış bir cevabın retrieval'a mı generation'a mı ait olduğunun belirlenmesi ise [RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasında anlatılır.
+
+## Hata Türleri ve Operasyon
+
+Context bütçesi hataları neredeyse hiç hata fırlatmaz; yalnızca kalite değişir. Aşağıdaki her hata türü, exception'lara dayanmayan bir tespit sinyaline ihtiyaç duyar.
+
+```mermaid
+timeline
+    title Context growth in a long agent run, illustrative
+    Step 1 : Input 9K tokens, policy at position 0
+           : Answers follow the refund policy
+    Step 4 : Search tool returns 38K tokens of raw JSON
+           : Input 52K, no class cap on tool results
+    Step 7 : Input 118K, three uncompressed tool results
+           : Model starts citing the wrong order number
+    Step 9 : Input 160K, policy now about 1 percent of the input
+           : Refund approved above the policy limit, no error logged
+```
+*Örnek amaçlı bir incident zaman çizelgesi. Hiçbir adım window'u aşmadı ve hiçbir çağrı başarısız olmadı; input'un başındaki kurallar, çıktıyı yönetmeyi bırakana kadar seyreltildi.*
+
+Çalıştırmada hiçbir şey çıkarılmadı, dolayısıyla sabitlenmiş prefix'in varlık kontrolü her adımda geçer; değişen şey talimatlarla geri kalan her şey arasındaki orandır. Tespit sinyali, bir çalıştırma içinde adım başına input boyutudur ve alarm window'un değil, route'un efektif bütçesinin aşılmasına göre kurulur. Çözüm, yukarıda anlatılan sonuç başı tavan ve tool sonucu sınıfı ile birlikte kritik kuralların modelin bir sonraki aksiyonundan hemen önce, input'un sonundaki yüksek dikkatli bölgede yeniden ifade edilmesidir.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Sabitlenmiş içeriğin düşmesi | Window dolduğunda varış sırasına göre kırpma | Model uzun oturumların sonlarında politikayı yok sayar | Giden isteklerde sabitlenmiş prefix varlık kontrolü | Politikayı assembler'da sabitleyin; kırpmak yerine reddedin ya da yönlendirin |
+| Efektif uzunluğun ötesinde seyrelme | Bütçenin ilan edilen window'a ayarlanması | Doğruluk input boyutuyla düşer, hata yok | Eval'lerden ve online örneklemeden input boyutu kovasına göre kalite | Bütçeyi konum-uzunluk taramasından belirleyin; sınıflara tavan koyun |
+| Ortaya gömülmüş kanıt | Kanıt bloğunun varış ya da doküman sırasına göre dizilmesi | Doğru chunk retrieve edilir, cevap onu yok sayar | Atıf yapılan kanıtın konum dağılımı; manifest chunk'ın mevcut olduğunu gösterir | Sıralanmış kanıtı kenarlardan başlayarak dizin; daha az ama daha iyi chunk |
+| Distractor seli | k'nın "garanti olsun diye" artırılması | Cevaplar kıl payı kaçan pasajlara atıf yapar | Atıf precision'ı; düşük skorlu chunk'lara atıf yapan cevapların payı | k'yı düşürün, reranking ekleyin, asgari skor eşiği koyun |
+| Output açlığı | Input window'u doldurur, rezerv reasoning için küçük kalır | Kesik cevaplar, `length` finish reason'ları | Input boyutu kovasına göre finish reason payı | Rezervi reasoning token'larına göre boyutlandırın; bütçeyi çağrıdan önce uygulatın |
+| Fiyat kademesinin aşılması | Bir doküman daha prompt'u provider'ın uzunluk eşiğinin üstüne iter | İsteklerin bir alt kümesinde çağrı başı maliyet sıçrar | Çağrı başı maliyet histogramı; kademe eşiklerinin üstündeki istekler | Bütçeyi eşiğin altında tutun ya da eşiği aşmayı route bazında bilinçli bir karar yapın |
+| Migration sonrası bütçe kayması | Yeni model ya da tokenizer sayıları ve efektif uzunluğu değiştirir | Uzunluk nedeniyle retler ya da yükseltme sonrası kalite düşüşü | Migration öncesi ve sonrası istek başı token sayısı; taramayı yeniden çalıştırma | Bütçeleri migration kapısının parçası olarak yeniden ölçün |
+
+Güvenlik sonuçları aynı mekaniklerden çıkar. Window'da yetki ayrımı yoktur ve input'un sonu, yani recency etkisinin en güçlü olduğu bölge, retrieve edilmiş dokümanların, tool sonuçlarının ve kullanıcı içeriğinin genellikle düştüğü yerdir. Modelin bir sonraki aksiyonundan hemen önce yer alan güvenilmez içerik, enjekte edilmiş bir talimat için en etkili konumdadır; güvenilir görevi bu içeriğin ardından yeniden ifade etmek bu avantajı azaltır ama ortadan kaldırmaz; [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasındaki savunmaların modelin dışında durması gerekmesinin sebebi budur. Bütçeleme aynı zamanda bir veri minimizasyonu kontrolüdür. On iki chunk yeterken kırk chunk gönderen bir retrieval katmanı, provider'a ve loglara görevin gerektirdiğinden fazla kişisel veri gönderir; bu, KVKK ve GDPR'ın ölçülülük ilkeleri açısından önemlidir; bkz. [PII ve Hassas Veri: Masking, Tokenization, Redaction](/ai-systems-architecture/tr/security/defenses/pii-handling/). Manifest de modele neyin gösterildiğinin ve neyin gösterilmediğinin audit kaydıdır ve [Gizlilik Kısıtları Altında Prompt ve Yanıt Loglama](/ai-systems-architecture/tr/llmops/observability/logging-privacy/) sayfasındaki saklama kurallarına tabidir.
+
+:::danger[Düşürülen bir politika sessizce başarısız olur]
+Bir framework window'a sığmak için en eski mesajları kırptığında ve system prompt bunların arasındaysa, model akıcı biçimde ve kendisine verilen kısıtlar olmadan cevap vermeye devam eder: iade limitleri, ifşa kuralları, tool kısıtlamaları. Hiçbir hata fırlatılmaz ve yanıttaki hiçbir alan bunu ortaya koymaz. Sabitlenmiş kümeyi bir framework'ün varsayılan kırpmasına güvenmek yerine kendi assembler'ınızda uygulatın ve her giden istekte varlığını doğrulayın.
+:::
+
+## Bir Bütçe Politikası Seçmek
+
+Input'u istek başına değişen birden fazla kaynaktan, yani retrieval'dan, konuşma geçmişinden, memory'den ya da tool sonuçlarından birleştirilen her route için sabitlenmiş içerik, öncelik sınıfları ve manifest içeren açık bir context assembler kurun. Bu, neredeyse her asistanı, RAG sistemini ve agent'ı kapsar. Bütçesini route'un görevi üzerinde yapılan bir konum ve uzunluk taramasından belirleyin, bütçeyi model ve prompt ile birlikte sürümlenmiş route yapılandırmasında tutun ve taramayı her model ya da tokenizer değişikliğinde yeniden çalıştırın.
+
+Görev belirli bir kanıta ihtiyaç duyuyorsa daha fazla öğe yerine daha az ama daha iyi sıralanmış öğeyi tercih edin. Mühendislik eforunu daha büyük bir window'a harcamadan önce küçük bir k'daki recall'a harcayın: reranking, [Chunking Stratejileri: Sabit, Recursive, Semantik ve Yapıya Duyarlı](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sayfasında anlatıldığı gibi cevapları bütün tutan chunking ve query transformation. Kanıtı en güçlü öğeler kenarlarda olacak şekilde dizin, görevi ve soruyu sona koyun ve caching için sabit prefix'i sabit tutun.
+
+Modelin tam window'unu yalnızca tarama, o görev için o uzunlukta kaliteyi koruduğunu gösterdiğinde kullanın ve kararı provider'ın uyguladığı prompt uzunluğu kademeleriyle fiyatlandırın. Büyük bir dokümanın tamamını aynı anda değerlendirmesi gereken bir görev, yalnızca retrieval ile değil, görevin bölünmesiyle de karşılaştırılmalıdır.
+
+Küçük ve sabit prompt'lu bir route için assembler kurmayın: 2.000 token'lık prompt'u ve tek bir input alanı olan bir sınıflandırıcının paylaştırma problemi yoktur, yalnızca input alanında bir uzunluk kontrolüne ihtiyacı vardır. Sözleşme maddeleri, düzenleyici metinler ya da sayısal kayıtlar gibi birebir ifadenin önemli olduğu içerikte summarization'ı varsayılan bozma adımı olarak kullanmayın; bunun yerine önceliğe göre düşürün ya da görevi bölün. Kanıtı ortadan uzak tutan yeniden sıralamayı ya da sorgu tekrarını mevcut model üzerinde ölçmeden sabit kurallar olarak uygulamayın, çünkü etkileri modeller arasında ve arama ile akıl yürütme görevleri arasında farklılaşır. Ve bir provider'ın needle-in-a-haystack sonucunu efektif bütçe olarak görmeyin: o, uzun bir context'in desteklediği en kolay görev olan birebir aramayı ölçer.
+
+Bitişik kavramlar sık sık bütçelemeyle karıştırılır. Prompt caching sabit bir prefix'in fiyatını değiştirir, dikkat maliyetini değil. Uzun süreli memory, window'un bir uzantısı değil, aynı bütçe için rekabet eden bir retrieval özelliğidir. Örnek sınıfı için örneklerin nasıl seçildiği [Few-Shot Prompting ve Örnek Seçimi](/ai-systems-architecture/tr/context-engineering/context-design/few-shot-example-selection/) sayfasında, bir corpus'un window'a hiç ait olup olmadığı ise [Long Context ve Retrieval: Kalite, Maliyet ve Latency](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasındadır.
+
+## İleri Okuma
+
+- Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua, Fabio Petroni, and Percy Liang, *Lost in the Middle: How Language Models Use Long Contexts*, Transactions of the Association for Computational Linguistics, 2024.
+- Cheng-Ping Hsieh et al., *RULER: What's the Real Context Size of Your Long-Context Language Models?*, Conference on Language Modeling (COLM), 2024.
+- Cheng-Yu Hsieh et al., *Found in the Middle: Calibrating Positional Attention Bias Improves Long Context Utilization*, Findings of ACL, 2024.
+- Ali Modarressi et al., *NoLiMa: Long-Context Evaluation Beyond Literal Matching*, ICML, 2025.
+- Yufeng Du, Minyang Tian, et al., *Context Length Alone Hurts LLM Performance Despite Perfect Retrieval*, Findings of EMNLP, 2025.
+- Kelly Hong, Anton Troynikov, and Jeff Huber, *Context Rot: How Increasing Input Tokens Impacts LLM Performance*, Chroma Research, 2025.
