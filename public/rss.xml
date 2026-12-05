@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Fri, 04 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sat, 05 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Prompt Architecture: Layering Instructions, Examples, and Data</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/</link>
+      <guid isPermaLink="false">context-engineering/context-design/prompt-architecture#2026-12-05</guid>
+      <pubDate>Sat, 05 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How to split a model input into layers with owners, authority, and trust levels, map them to role channels and delimiters, and resolve conflicts in code.</description>
+    </item>
     <item>
       <title>Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/</link>
