@@ -1,3 +1,248 @@
 ---
 title: Few-Shot Prompting ve Örnek Seçimi
+description: In-context örneklerin çıktıyı nasıl yönlendirdiği, statik ve istek bazlı örnek setlerinin cache'i alakaya karşı nasıl takas ettiği ve örnek havuzunun işletimi.
+lastUpdated: 2026-12-06
 ---
+
+Few-shot prompting, model input'una az sayıda çözülmüş input-output çifti koyar; böylece modelin gerçek input için ürettiği çıktı aynı eşlemeyi izler. Hiçbir ağırlık değişmez; örnekler yalnızca bu tek çağrının attention hesaplaması üzerinden etki eder. Production'da örnekler, talimatların kötü yaptığı üç işi üstlenir: bir çıktı formatını, formatın tarifinden daha güvenilir biçimde sabitler; birbirine benzeyen iki etiket arasındaki sınırın nerede olduğunu gösterir; kural olarak ifade etmesi zor uç durumların nasıl ele alınacağını gösterir. Örnek seçimi, sistemin her çağrıya hangi çiftlerin, kaç tane ve hangi sırayla gireceğine karar veren parçasıdır.
+
+Çözdüğü problem, zero-shot bir prompt ortalamada doğru, ama tutarlı bir biçimde yanlış olduğunda ortaya çıkar: yarısı "fraud" kuyruğuna ait olduğu halde her fatura itirazını "billing"e gönderen bir sınıflandırıcı, tarihleri üç farklı formatta yazan bir extractor, downstream parser bir liste beklerken düz yazıyla cevap veren bir agent. Daha fazla talimat yazmak çoğu zaman iki örnek göstermekten daha az işe yarar. Örnekleri tehlikeli yapan da aynı mekanizmadır. Model kendisine gösterileni taklit eder, kazara olan özellikler dahil: örnek cevapların uzunluğu, her etiketin sıklığı, bir örnekte geçen müşteri adı, bir örneğin çıktısındaki hata.
+
+Temel trade-off, statik bir örnek seti ile her istek için seçilen bir set arasındadır. Statik set bir kez yazılır, kod gibi gözden geçirilir, prompt'la birlikte versiyonlanır ve provider'ların cache'leyebildiği sabit prefix'te durur. İstek bazlı set ise bir havuzdan, o anki input'a benzerliğine göre retrieval ile getirilir; bu, heterojen trafikte doğruluğu genellikle artırır. Karşılığında cache'lenebilir prefix'i bozar, latency yoluna bir retrieval adımı ekler, prompt'u her çağrıda farklı ve dolayısıyla değerlendirmesi daha zor hale getirir ve örnek havuzunu drift edebilen, sızıntı yapabilen ya da zehirlenebilen bir veri kaynağına dönüştürür. İkinci bir trade-off her ikisini de keser: her örneğin input token'ı ve attention cinsinden bir maliyeti vardır ve göreve özgü bir noktadan sonra ek örnekler maliyetini çıkarmaz.
+
+```mermaid
+flowchart LR
+    POOL["Example pool, versioned"] --> IDX["Embedding index of example inputs"]
+    Q["Current input"] --> EMB["Embed input"]
+    EMB --> RET["Retrieve top candidates"]
+    IDX --> RET
+    RET --> FIL["Filter: tenant, status, schema version"]
+    FIL --> DIV["Diversify and balance labels"]
+    DIV --> ORD["Order and cap by token budget"]
+    ORD --> REN["Render as delimited example block"]
+    ST["Static examples in prompt release"] --> PRE["Cached prefix"]
+    PRE --> OUT["Model input"]
+    REN --> OUT
+```
+*Örnek seçim pipeline'ı. Statik örnekler prompt sürümüyle birlikte cache'lenen prefix'e gider; dinamik örnekler her istekte retrieval, filtreleme, çeşitlendirme ve sıralamadan geçer.*
+
+İki yol yalnızca render aşamasında birleşir. Statik yolun çalışma zamanında hiçbir mantığı yoktur: prompt sürümünün parçasıdır ve onunla birlikte değerlendirilir. Dinamik yolun beş adımı vardır ve her biri kaliteyi bağımsız olarak değiştirir. Retrieval alakayı, filtreleme isteğin neyi görmeye yetkili olduğunu, çeşitlendirme setin bir sınırı mı öğrettiğini yoksa tek bir durumu mu tekrarladığını, sıralama ise modelin en çok hangi örnekten etkileneceğini belirler. Dinamik örneklerle ilgili production problemlerinin çoğu embedding modeline değil, eksik bir filtreye ya da eksik bir çeşitlendirme adımına dayanır.
+
+## Örnekler Tek Bir Çağrının İçinde Ne Yapar
+
+In-context learning, Brown ve arkadaşlarının GPT-3 makalesiyle (*Language Models are Few-Shot Learners*, 2020) bir production tekniği olarak yerleşti; makale, birkaç gösterim verilen büyük bir modelin bazı görevlerde fine-tune edilmiş baseline'lara yaklaşabildiğini gösterdi. Modelin gösterimlerden çıkardığı şeyin "görevi öğrenmek"ten daha dar olduğu sonradan anlaşıldı. Min ve arkadaşları, *Rethinking the Role of Demonstrations* (EMNLP 2022) çalışmasında sınıflandırma ve çoktan seçmeli görevlerde, GPT-3 dahil 12 model için gösterimlerdeki doğru etiketleri rastgele etiketlerle değiştirdi ve performansın neredeyse hiç düşmediğini buldu. Analizleri gösterimlerin etkisini esas olarak üç şeye bağlar: etiket uzayı (hangi çıktıların mümkün olduğu), input metninin dağılımı (input'ların neye benzediği) ve dizinin formatı. Yoo ve arkadaşlarının devam çalışması (*Ground-Truth Labels Matter*, 2022), etiketlere karşı bu duyarsızlığın göreve ve ölçüme bağlı olduğunu gösterdi; dolayısıyla sonuç, özensiz etiketler için bir izin değildir. Mimari açıdan okuma nettir: örnekler format ve çıktı sözlüğü için güçlü, input'tan etikete eşlemenin kendisi için daha zayıf ve daha az güvenilir bir sinyaldir.
+
+Her biri üç alanlı bir JSON nesnesi döndüren beş örnek verilen bir model, yüksek olasılıkla aynı yapıyı döndürür, çünkü gösterimlerin en güçlü taşıdığı şey tam olarak formattır. "billing" ile "fraud" arasındaki itiraz sınırını belirli bir yere koyan beş örnek verilen bir model ise o sınıra doğru kayar, ama daha az ve örnek seçimine göre daha yüksek varyansla.
+
+### Örneklerin Kendisinin Getirdiği Bias
+
+Zhao ve arkadaşları, *Calibrate Before Use* (ICML 2021) çalışmasında GPT-3'ün few-shot doğruluğunun prompt formatına, seçilen örneklere ve onların sırasına bağlı olarak şans düzeyinden state of the art'a yakın düzeye kadar oynayabildiğini gösterdi. Bu varyansı çıktı dağılımındaki sistematik bias'lara bağladılar: örnekler arasında sık görünen etiketlere doğru bir çoğunluk etiketi bias'ı (majority label bias), en sona konan örneklerin etiketlerine doğru bir yakınlık bias'ı (recency bias) ve pretraining verisinde sık geçen cevaplara doğru bir yaygın token bias'ı. Lu ve arkadaşları, *Fantastically Ordered Prompts and Where to Find Them* (ACL 2022) çalışmasında yalnızca sırayı izole etti: aynı örneklerle bazı permütasyonlar en iyi sonuçlara yakın, bazıları ise rastgele tahminin ancak biraz üzerinde performans gösterdi; etki farklı model boyutlarında ortaya çıktı ve bir model için iyi olan sıra diğerine taşınmadı.
+
+Bu sonuçlar 2020-2022 dönemi modellerinden gelir ve sonraki nesillerin instruction-tuned modelleri belirgin biçimde daha az duyarlıdır. Ancak bias'ların yönü ortadan kalkmadı ve güncel sistemler için iki sonuç geçerliliğini korur. Birincisi, örnek setinin etiket dağılımı modelin prior'una bir input'tur: altı "billing" ve bir "fraud" örneği içeren bir set, örneklerin ne gösterdiğinden bağımsız olarak tahminleri "billing"e doğru iter. İkincisi, her örnek seti bir örneklemdir ve ölçülen bir kalite skoru o örneklemin o sıradaki skorudur; aynı havuzdan yapılan farklı bir çekiliş, farklı bir prompt'tur.
+
+### Etkinin Değiştiği Yerler: Instruction-Tuned, Reasoning ve Many-Shot Ortamları
+
+Örneklerin değeri model sınıfına göre değişir ve kanıtlar farklı yönleri gösterir. [Reasoning Model'ler ve Test-Time Compute](/ai-systems-architecture/tr/model-strategy/model-landscape/reasoning-models/) sayfasında anlatıldığı gibi cevaptan önce ara akıl yürütme üreten reasoning model'ler için provider'lar temkinli olmayı önerir. OpenAI'ın reasoning best practices rehberi (Aralık 2026 itibarıyla) önce zero-shot denemeyi önerir, reasoning model'lerin çoğu zaman few-shot örneklere ihtiyaç duymadığını belirtir ve verilecek örneklerin talimatlarla yakından uyumlu olmasını ister. DeepSeek-R1 makalesi (DeepSeek-AI, 2025) sınırlamalar bölümünde few-shot prompting'in modelin performansını tutarlı biçimde düşürdüğünü belirtir ve problemi ve çıktı formatını tarif eden zero-shot bir prompt önerir. Anthropic'in prompting dokümantasyonu (Aralık 2026 itibarıyla) kendi modelleri için tersi bir vurgu yapar: örnekleri format, ton ve yapıyı yönlendirmenin en güvenilir yollarından biri olarak tanımlar, `example` tag'lerine sarılmış, alakalı ve çeşitli üç ila beş örnek önerir ve çözülmüş örneklerin modelin thinking blokları içinde problemlere nasıl yaklaştığını da şekillendirdiğini not eder. Amaca göre ayrıldığında bu pozisyonlar çelişkili değildir: bir çıktı sözleşmesini sabitleyen örnekler faydalı kalır; bir akıl yürütme prosedürünü gösteren örnekler ise kendi yolunu bulacak şekilde eğitilmiş bir modeli kısıtlayabilir.
+
+Diğer uçta, uzun context window'lar yüzlerce ya da binlerce örnekli bir rejimi pratik hale getirdi. Agarwal ve arkadaşları, *Many-Shot In-Context Learning* (NeurIPS 2024) çalışmasında üretken ve ayırt edici görevlerde few-shot'tan many-shot'a geçişin belirgin kazanımlar sağladığını raporladı; many-shot prompt'ların pretraining bias'larını aşabildiğini buldu ve bazı görevlerde fine-tuning'e yakın performans bildirdi. Ayrıca insan tarafından yazılmış örnekler yerine model tarafından üretilmiş gerekçeler ya da etiketsiz sorular kullanan varyantlar önerdiler. Makale maliyeti açıkça belirtir: inference maliyeti örnek sayısıyla doğrusal olarak artar. Etiketli veri mevcut olduğunda ve fine-tuning uygun olmadığında many-shot gerçek bir seçenektir ve [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasında anlatılan tüm attention maliyetlerini devralır.
+
+## Örnekleri İstek Bazında Seçmek
+
+Dinamik seçim, örnek havuzunu dokümanları input-output çiftleri, sorgusu da o anki input olan küçük bir retrieval corpus'u olarak ele alır. Liu ve arkadaşları, *What Makes Good In-Context Examples for GPT-3?* (DeeLIO 2022) çalışmasında her test input'una embedding uzayında en yakın örnekleri getirdi ve bunun rastgele seçimi tutarlı biçimde geçtiğini buldu; en büyük kazanımlar tablodan metne üretim ve açık alan soru-cevap görevlerindeydi, sentence encoder göreve ilişkin veriyle fine-tune edildiğinde ise kazanım daha da arttı. Rubin ve arkadaşları, *Learning To Retrieve Prompts for In-Context Learning* (NAACL 2022) çalışmasında bir adım daha attı: aday örnekleri modelin doğru çıktıya verdiği olasılığı ne kadar artırdıklarına göre etiketlediler ve bu etiketlerle bir dense retriever eğittiler; yöntem üç semantic parsing görevinde önceki seçim yöntemlerini geçti. Her ikisinin arkasındaki sezgi şudur: yakındaki bir örnek, eşlemeyi input uzayında o anki input'un bulunduğu bölgede gösterir; sabit bir setin en ince olduğu yer de tam orasıdır.
+
+Tek başına benzerlik öngörülebilir bir biçimde başarısız olur. Bir input'un en yakın komşuları çoğu zaman birbirinin neredeyse kopyasıdır; dolayısıyla ilk beş örneğin hepsi aynı durumu aynı etiketle gösterebilir. Set bu durumda tek bir gösterimi beş kez ve güçlü bir çoğunluk etiketi sinyaliyle taşır. Bu yüzden seçimin ikinci bir aşamaya ihtiyacı vardır. Maximal marginal relevance (MMR), adayları sorguya benzerlikten zaten seçilmiş örneklere benzerliği çıkararak yeniden sıralar; alakanın bir kısmını kapsamaya takas eder. Etiket dengeleme, etiket başına örnek sayısını sınırlar ya da en iyi adayların karar sınırına yakın konumlandırdığı her etiketten en az bir örnek garanti eder. Etiketi olmayan extraction ve üretim görevlerinde bunun karşılığı çıktı biçimlerinin kapsanmasıdır: bir alanın bulunmadığı bir örnek, belirsiz olduğu bir örnek, uzun bir input.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as Application
+    participant Sel as Example selector
+    participant Emb as Embedding model
+    participant Idx as Example index
+    participant Ren as Prompt renderer
+    participant LLM as Model API
+    App->>Sel: select(route, tenant, input)
+    Sel->>Emb: embed input
+    Emb-->>Sel: vector
+    Sel->>Idx: top 30 where route, tenant scope, status active
+    Idx-->>Sel: candidates with labels and token counts
+    Sel->>Sel: MMR re-rank, cap per label, fit token budget
+    alt fewer than minimum candidates or index timeout
+        Sel->>Sel: fall back to static set for route
+    end
+    Sel-->>Ren: example ids, pool version, order
+    Ren->>LLM: cached prefix, then example block, then input
+    LLM-->>Ren: output
+    Ren-->>App: output plus manifest with example ids
+```
+*Dinamik seçimli tek bir istek. Filtreleme 4. adımda index sorgusunun içinde yapılır, sonrasında değil; 8. adımdaki statik fallback, index yavaş ya da boş olduğunda route'un çalışmaya devam etmesini sağlar.*
+
+Güvenlik özelliğini 4. adım taşır: tenant kapsamı ve status filtresi sorgunun parçasıdır; dolayısıyla başka bir tenant'a ait ya da emekliye ayrılmış bir örnek hiçbir zaman aday olmaz. Retrieval'dan sonra filtrelemek doğruluk açısından da işe yarardı, ama kalite açısından sessizce başarısız olur: başka tenant'ların örneklerinin baskın olduğu bir ilk 30, filtreden sonra az sayıda örnek bırakır ya da hiç bırakmaz. Kalitenin büyük kısmına 7. adımda karar verilir; ham ilk beşi döndüren bir selector bu adımı atlar. 8. adım bir optimizasyon değil, operasyonel bir gerekliliktir: örnek index'i artık istek yolundadır ve erişilemez olması route'u başarısız kılmamalı, statik sete düşürmelidir. 9. adım, seçilen örneklerin kimliklerini ve havuz versiyonunu [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasında anlatılan çağrı manifest'ine kaydeder; bu olmadan kötü bir çıktı, onu şekillendiren örneklere kadar izlenemez.
+
+### Sıralama, Yerleşim ve Render
+
+Sıra, Zhao ve arkadaşlarının ölçtüğü recency etkisi yüzünden önemlidir: input'a en yakın duran örnekler en fazla etkiye sahiptir. Yaygın uygulama, en benzer örneği en sona, input'un hemen önüne koymaktır; bu, bias'ı alakanın lehine kullanır. Bunun belirli bir model ve görev için en iyi sıra olup olmadığı ampirik bir sorudur ve gelenekle değil, aşağıda anlatılan sıra permütasyonu eval'iyle cevaplanır.
+
+Yerleşim, [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasındaki katman kurallarını izler. Çıktı sözleşmesini tanımlayan statik örnekler görev talimatlarıyla birlikte sabit prefix'e aittir. Dinamik örnekler statik prefix'ten sonra gelir, çünkü input'un daha önceki bir yerindeki istek bazlı her içerik cache'lenebilir prefix'i o noktada bitirir. Production trafiğinden ya da kullanıcı tarafından üretilmiş içerikten alınan örnekler, köken (provenance) açısından veridir: bir gösterim fiilen bir talimat olduğu için retrieval ile gelen dokümanlar gibi sarılır, escape edilir ve kaynağıyla etiketlenir.
+
+Render için iki seçenek vardır. Örnekler sahte konuşma turları olarak, yani her örnek için bir user mesajı ve ardından bir assistant mesajı şeklinde ya da tek bir mesajın içinde ayraçlarla sınırlanmış bir blok olarak yazılabilir. Sahte turlar, chat modellerinin konuşmaları sürdürmek üzere eğitildiği biçime uyar ve çoğu zaman en temiz format uyumunu üretir. Ama kullanıcının ya da havuzun kontrol ettiği içeriği, modelin kendi önceki çıktısı olarak ele aldığı assistant rolüne koyarlar ve konuşmayı kırpan ya da özetleyen herhangi bir bileşen tarafından gerçek geçmişle kolayca karıştırılırlar. Açık `example`, `input` ve `output` tag'leri olan sınırlanmış bir blok ise örnekleri geçmişten ve talimatlardan görünür biçimde ayrı tutar. Dış tarafların etkileyebildiği bir havuzdan gelen dinamik örnekler için güvenli varsayılan sınırlanmış bloktur.
+
+:::caution[Örnekler yalnızca eşlemelerini değil, yüzeylerini de öğretir]
+Model, örneklerinin ortak taşıdığı özellikleri yeniden üretir: cevap uzunluğu, cümle başlangıçları, bir uyarı notunun varlığı, liste maddesi sayısı, hatta isimler ve tutarlar. Her örnek cevap yaklaşık 40 kelimeyse, talimatlar ne derse desin çıktılar 40 kelime civarında kümelenir. Örnek eklemeden önce kazara paylaştıkları özellikleri listeleyin ve bunları bilinçli olarak çeşitlendirin; yoksa talimatlar ve örnekler çelişir ve çoğu zaman kazanan örnekler olur.
+:::
+
+### Çözümlü Örnek: Bir Router İçin Statik, Dinamik ya da Çok Sayıda Örnek
+
+Örnek olarak, her destek talebini 40 kuyruktan birine atayan ve günde 500.000 istek işleyen bir ticket router varsayalım. Talimatlar ve kuyruk açıklamaları 1.200 token'lık bir prefix oluşturur; ticket ortalama 300 token, her örnek ortalama 180 token'dır. Input fiyatını milyon token başına 3,00 USD, cache'lenmiş input fiyatını milyon token başına 0,30 USD varsayalım; istekler arasında aynı olan her prefix için cache'in sıcak olduğunu, output maliyetinin seçenekler arasında eşit olduğunu ve bu yüzden hesaba katılmadığını varsayalım. Tablodaki doğruluk değerlerinin route'un golden dataset'i üzerinde ölçüldüğünü varsayalım; bunlar örnek için uydurulmuş değerlerdir ve gerçek değerler bir sonraki bölümde anlatılan ölçümden gelmelidir.
+
+| Seçenek | Cache'lenen token | Cache'lenmeyen token | Günlük input maliyeti | Doğruluk (örnek değer) | Günlük yanlış yönlendirme |
+|---|---|---|---|---|---|
+| Zero-shot | 1.200 | 300 | 630 USD | %81 | 95.000 |
+| 8 statik örnek | 2.640 | 300 | 846 USD | %86 | 70.000 |
+| 40 statik örnek, kuyruk başına bir | 8.400 | 300 | 1.710 USD | %89 | 55.000 |
+| 8 dinamik örnek | 1.200 | 1.740 | 2.790 USD | %91 | 45.000 |
+
+Maliyet sütunu token dağılımından çıkar. Sekiz statik örnek cache'lenen prefix'e 1.440 token ekler: (2.640 x 0,30 + 300 x 3,00) / 1.000.000 = istek başına 0,001692 USD, yani günde 846 USD. Sekiz dinamik örnek aynı 1.440 token'ı prefix'ten sonra ekler ve orada tam fiyattan faturalanır: (1.200 x 0,30 + 1.740 x 3,00) / 1.000.000 = istek başına 0,00558 USD, yani günde 2.790 USD. Dinamik set, aynı boyuttaki statik setin 3,3 katına mal olur ve bunun tek sebebi nerede durduğudur. Kırk statik örnek, sekiz dinamik örneğin beş katı token'dır ve yine de günde 1.080 USD daha ucuzdur.
+
+Dinamik seçeneğin bu 1.080 USD'ye değip değmediği, bir yanlış yönlendirmenin neye mal olduğuna bağlıdır. 40 statik ile 8 dinamik örnek arasındaki örnek doğruluk farkı iki puandır, yani günde 10.000 yanlış yönlendirme. Yanlış yönlendirme başına başa baş maliyet 1.080 / 10.000 = 0,108 USD'dir. Yanlış yönlendirilen bir ticket yeniden kuyruğa alınmaya ve birkaç dakikalık agent zamanına mal oluyorsa, ki bu genellikle 0,11 USD'den fazladır, dinamik seçim kendini amorti eder; yanlış yönlendirmeler ucuz ve kendiliğinden düzeliyorsa 40 örneklik statik set daha iyi sistemdir ve değerlendirmesi de daha basittir. Seçim için yapılan embedding çağrısı bu örnekte ihmal edilebilir düzeydedir (milyon başına sentler düzeyindeki bir embedding fiyatıyla 300 token, bin istek başına 0,01 USD'nin çok altındadır); index sorgusu ise latency ekler ve bu, etkileşimli route'lar için önemlidir ve ölçülmelidir. Karma bir tasarım çoğu zaman en iyi noktadır: cache'lenen prefix'te çıktı formatını sabitleyen küçük bir statik set ve sınır için iki ila dört dinamik örnek.
+
+```mermaid
+xychart-beta
+    title "Accuracy vs number of examples (illustrative)"
+    x-axis "examples" [0, 1, 2, 4, 8, 16, 32, 64]
+    y-axis "accuracy %" 78 --> 94
+    line [81, 86, 88, 90, 91, 91.5, 91.5, 91]
+    line [81, 83, 84, 85, 86, 87.5, 88.5, 89]
+```
+*Örnek değerlerle eğriler: dinamik en yakın komşu örnekleri (üstteki çizgi) ve rastgele bir statik set (alttaki çizgi). Dinamik eğri erken doyuma ulaşır; statik eğri kapsama arttıkça yavaşça yükselir.*
+
+Dinamik seçim kazancının büyük kısmını ilk birkaç örnekten elde eder, çünkü ilgili sınırı en yakın komşular taşır; daha fazlasını eklemek çoğunlukla neredeyse kopya örnekler ve token ekler, uzak örnekler sinyali seyreltince eğri aşağı da kıvrılabilir. Statik bir set yavaş kazanır, çünkü eklenen her örnek input uzayının bir bölgesini daha kapsar. İki eğri farklı bütçe politikaları öngörür: dinamik seçim için küçük bir k; statik setler için ise ya formatı sabitleyen en küçük set ya da etiket sayısı fazla ve cache fiyatları düşükse etiket başına bir örnek.
+
+## Örnek Stratejilerinin Karşılaştırılması
+
+| Strateji | Mekanizma | Güçlü yanları | Maliyet ve riskler | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Zero-shot | Yalnızca talimatlar | En ucuz, örnek drift'i yok, örneklerden gelen bias yok | Talimatların düzeltemediği format ve sınır hataları | Reasoning model'ler; eval'in zaten hedefte olduğunu gösterdiği görevler |
+| Statik, küratörlü set | Prompt sürümünde sabit örnekler | Cache'lenebilir, gözden geçirilmiş, kararlı, değerlendirmesi kolay | Heterojen input'ları ince kapsar | Format sözleşmeleri; düşük kardinaliteli görevler; sıkı denetim ihtiyacı |
+| Dinamik en yakın komşular | Embedding benzerliğine göre ilk k | Her input için alakalı gösterimler | Neredeyse kopyalar, etiket çarpıklığı, cache'lenmeyen token'lar, istek yolunda index | Çok sayıda sınıf ya da input türü; hata maliyeti cache'lenmeyen token'ları haklı çıkarıyorsa |
+| Çeşitlilik ve dengeli dinamik | MMR ve etiket sınırlarıyla yeniden sıralanan benzerlik | Alaka artı sınırın kapsanması | Ek seçim mantığı ve ayar | Dinamik seçimin varsayılan biçimi |
+| Öğrenilmiş ya da optimize edilmiş seçim | Downstream başarıyla eğitilmiş retriever ya da örnek setleri arayan bir optimizer | Örnekleri benzerliğe değil, ölçülen etkiye göre seçer | Etiketli veri ve bir metrik gerekir; model değişince yeniden eğitilir | Güvenilir otomatik metriği olan yüksek hacimli route'lar |
+| Many-shot | Context'te yüzlerce ila binlerce örnek | Eğitim olmadan fine-tuning'e yaklaşabilir | Doğrusal maliyet ve latency, attention seyrelmesi | Etiketli veri var, hacim düşük, fine-tuning mümkün değil |
+| Fine-tuning | Eşleme ağırlıklara taşınır | Çağrı başına örnek token'ı yok | Eğitim pipeline'ı, versiyonlama, migration yükü | Kararlı görev, yüksek hacim, örnekler context bütçesini aşıyor |
+
+Satırlarda aşağı indikçe eşleme talimatlardan örneklere ve sonunda ağırlıklara taşınır; maliyet de çağrı başına token'lardan bir eğitim pipeline'ına kayar. Son satırlar ile diğerleri arasındaki karar, [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasındaki çerçeveyle verilir. Programatik optimizer'lar öğrenilmiş seçim satırında yer alır: örneğin DSPy'ın `BootstrapFewShot`'ı bir programı eğitim input'ları üzerinde çalıştırır, verilen bir metriği geçen izleri gösterim olarak tutar ve varsayılan olarak en fazla 4 bootstrap edilmiş ve 16 etiketli gösterim ekler (Aralık 2026 itibarıyla dokümantasyonuna göre). Çıktısı ölçümle seçilmiş statik bir settir; bu da statik setin cache ve gözden geçirme avantajlarını korur. LangChain'in core paketi daha basit selector'ları yeniden kullanılabilir bileşenler olarak sunar; aralarında semantic similarity, maximal marginal relevance ve uzunluk tabanlı selector'lar vardır (Aralık 2026 itibarıyla).
+
+## Örnek Havuzunu İşletmek
+
+Dinamik bir havuz, her çağrıda production çıktılarını şekillendiren bir veri setidir ve bir veri setinin kontrollerine ihtiyaç duyar. Her örnek bir kimlik, input, output, etiketi ya da çıktı sınıfı, yazıldığı route ve çıktı şeması versiyonu, bir tenant kapsamı, bir kaynak (uzman tarafından yazılmış, production'dan terfi ettirilmiş, üretilmiş), gözden geçiren kişi ve bir status taşır. Havuz bir bütün olarak versiyonlanır; böylece bir manifest herhangi bir çıktının arkasındaki havuz snapshot'ını tam olarak adlandırabilir. Embedding index'i bir snapshot'tan yeniden inşa edilir, asla yerinde düzenlenmez.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Candidate
+    Candidate --> InReview: source recorded, PII scan passed
+    Candidate --> Rejected: PII scan or dedup failed
+    InReview --> Active: reviewer approves, eval delta not negative
+    InReview --> Rejected: reviewer rejects
+    Active --> Quarantined: complaint, failed eval, or poisoning signal
+    Quarantined --> Active: investigation clears it
+    Quarantined --> Retired: confirmed bad
+    Active --> Retired: schema or policy change
+    Rejected --> [*]
+    Retired --> [*]
+```
+*Yönetilen bir havuzdaki tek bir örneğin yaşam döngüsü. Yalnızca Active örnekler retrieval ile getirilebilir ve Active'e giden yol bir taramadan, bir gözden geçirmeden ve bir eval'den geçer.*
+
+Diyagram üç kuralı kodlar. Hiçbir şey havuza doğrudan production'dan girmez: bir production etkileşimi Candidate olur ve onu bir insan ya da sahibi kayıtlı otomatik bir kontrol ilerletir; çünkü bir thumbs-up'a dayanarak otomatik terfi ettirilen bir çıktı yanlış olabilir ve havuz bu hatayı her benzer input'a öğretir. Quarantine ayrı bir durum olarak vardır, çünkü bir örneği kaldırmak hızlı olmalıdır, kötü olup olmadığına karar vermek ise zaman alabilir; index sorgusu karantinadaki örnekleri hemen dışarıda bırakır. Şema ya da politika değişikliğinde emekliye ayırma zorunludur: bir çıktı şemasının 3. versiyonu için yazılmış bir örnek, 4. versiyon için yanlış sözleşmeyi gösterir ve örnekler prompt'taki en güçlü format sinyalidir.
+
+```yaml
+# Illustrative selector configuration; keys are this platform's, not a library's
+route: ticket-router
+pool_version: pool-2026-12-01
+static_examples: [ex-0012, ex-0044, ex-0107]   # format contract, in cached prefix
+dynamic:
+  candidates: 30            # retrieved before re-ranking
+  k: 4                      # rendered after re-ranking
+  mmr_lambda: 0.7           # 1.0 = pure similarity, lower = more diversity
+  max_per_label: 2
+  max_tokens: 900
+  filters: { status: active, schema_version: 4, tenant_scope: [global, request_tenant] }
+  order: most_similar_last
+  fallback: static_only     # on index timeout or fewer than k candidates
+  timeout_ms: 40
+```
+
+En büyük etkiye sahip parametreler `k`, çeşitlilik ağırlığı ve etiket başına sınırdır; geri kalanlar koruyucudur. Tenant kapsamı bir listedir, çünkü ürün ekibinin tüm tenant'lar için yazdığı global örnekler ile tenant'a özgü örnekler bir arada bulunur; kapsam input metninden değil, kimliği doğrulanmış istekten çözülür. Embedding modeli değiştiğinde index de yeniden inşa edilmelidir, çünkü [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında anlatıldığı gibi iki embedding modelinin vektörleri karşılaştırılabilir değildir; karışık bir index hiçbir hata vermeden komşuları rastgele döndürür.
+
+:::tip[Havuzu eval setine karşı arındırın]
+Bir örnek havuzu ve bir golden dataset çoğu zaman aynı production örneklerinden oluşturulur. Bir eval öğesi ya da neredeyse kopyası havuzdaysa, dinamik seçim onu getirir ve modele cevap gösterilmiş olur; bu durumda eval skoru genellemeyi değil, aramayı ölçer. Havuzu her eval setine karşı yalnızca birebir eşleşmeyle değil, embedding benzerliğiyle de tekilleştirin ve her eval koşusunda kullanılan havuz versiyonunu kaydedin.
+:::
+
+## Örnek Kalitesini Ölçmek
+
+Her örnek stratejisi, route'un [golden dataset](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/)'i üzerinde ablation ile test edilen bir hipotezdir. Temel karşılaştırma zero-shot, statik ve dinamik arasındadır ve yalnızca genel olarak değil, dilim (slice) bazında puanlanır; çünkü örnekler çoğu zaman yaygın sınıflara yardım edip nadir olanlara zarar verir ya da tersi. Genelde kazanıp fraud diliminde iki puan kaybeden bir strateji, bir banka için yanlış strateji olabilir.
+
+Sıra ve örneklem duyarlılığı doğrudan ölçülür. Statik bir set için eval'i aynı örneklerin birkaç rastgele permütasyonu altında ve havuzdan aynı boyutta birkaç rastgele çekiliş altında puanlayın; koşular arasındaki yayılım, mevcut skorun gizlediği varyanstır. Geniş bir yayılım, route'un kalitesinin keyfi bir seçime bağlı olduğu ve bir sonraki model migration'ında öngörülemez biçimde oynayacağı anlamına gelir; aynı taramanın [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındaki migration kapısına ait olmasının sebebi budur.
+
+Bias, dağılımlar karşılaştırılarak ölçülür. Tahminlerin etiket dağılımı, gösterilen örneklerin değil, eval setinin etiket dağılımını izlemelidir; bir etiketin çağrı başına örnekler içindeki payı ile o etiketin tahmin edilme olasılığı arasındaki korelasyon, çoğunluk etiketi bias'ının ölçülebilir halidir. Kopyalama, çıktıların input'ta olmayan ama örneklerde bulunan birebir parçalar, varlıklar ya da tutarlar içerme oranı olarak ölçülür. Tek bir örneğin değeri leave-one-out ile ölçülür: onu statik setten çıkarın ya da havuzdan dışlayın ve yeniden koşturun; çıkarılması hiçbir şeyi değiştirmeyen bir örnek ölü yüktür, çıkarılması skoru iyileştiren ise zararlıdır.
+
+Production'da sinyalleri manifest sağlar: seçilen örnek kimliklerinin dağılımı, bir avuç örneğin baskın olup olmadığını gösterir; statik sete fallback oranı; seçim latency'si; seçilen örneklerin input'a ortalama benzerliği, ki bu değerin düşmesi trafiğin havuzun kapsadığı alandan uzaklaştığı anlamına gelir; ve [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) sayfasında anlatılan online değerlendirmeden gelen dilim bazında kalite.
+
+## Hata Modları ve Operasyon
+
+Örnek hataları iyi biçimlenmiş, makul görünen çıktılar üretir. İmzası bir hata değil, bir dağılımdaki kaymadır.
+
+```mermaid
+timeline
+    title Self-reinforcing pool drift after automatic promotion
+    Week 1 : Outputs with positive user feedback auto-promoted to pool
+    Week 3 : A wrong label on a new refund-dispute pattern is promoted
+           : Users of that flow rarely leave feedback, no signal
+    Week 4 : Similar tickets retrieve the wrong example as nearest neighbor
+           : More wrong outputs, some promoted in turn
+    Week 6 : Refund-dispute slice accuracy falls from 90 to 74 percent
+           : Overall accuracy moves less than one point
+    Week 7 : Per-slice eval alert, examples quarantined by source
+           : Promotion changed to candidate plus review
+```
+*Örnek değerlerle bir olay. Bir geri bildirim döngüsü tek bir yanlış örneği bir yanlış örnek kümesine dönüştürdü ve genel bir metrik hasarı gizledi.*
+
+Otomatik terfi, en tehlikeli havuz tasarımıdır. En yakın komşu retrieval'ı, yanlış bir örneğin tam olarak hatasını tekrarlama olasılığı en yüksek input'lara gösterilmesini garanti eder; ortaya çıkan çıktıların terfi ettirilmesi de hatayı çoğaltır. Dilim küçük olduğu için genel metrik neredeyse hiç kıpırdamaz. Tespit dilim bazında değerlendirme gerektirir; kurtarma ise her örneğin kaynağını ve terfi tarihini taşımasını gerektirir ki hatalı yoldan terfi eden her şey bir seferde karantinaya alınabilsin. Geri bildirim döngülerinin genel mekaniği [Kullanıcı Geri Bildirim Döngüleri](/ai-systems-architecture/tr/llmops/operations/feedback-loops/) sayfasında ele alınır.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Çoğunluk etiketi bias'ı | Bir etikete kaymış örnek seti | O etiketin aşırı tahmin edilmesi | Tahmin ve eval etiket dağılımı; örnek etiket payıyla korelasyon | Etiket başına sınır; dengeli statik setler; kalibrasyon kontrolü |
+| Yüzey kopyalama | Örnekler uzunluk, ifade ya da varlık paylaşıyor | Çıktılar örnek isimlerini, tutarlarını ya da yapısını tekrarlıyor | Çıktılarda birebir parça ve yabancı varlık oranı | Kazara özellikleri çeşitlendirmek; varlıklar için sentetik yer tutucular |
+| Bayat örnek sözleşmesi | Çıktı şeması ya da politika değişti, örnekler değişmedi | Çıktılarda eski format ya da emekli politika | Örnek kimliğine göre şema doğrulama hataları; havuz şema versiyonu ile route karşılaştırması | Şema değişikliğinde örnekleri emekliye ayırmak; şema versiyonunu katı filtre yapmak |
+| Havuz zehirlenmesi | Saldırganın etkilediği içerik havuza giriyor | Zehirli örneğe yakın input'lar için hedefli yanlış çıktılar | Örnek bazında sonuç takibi; kaynak denetimi | Aktivasyondan önce gözden geçirme; kaynağa göre karantina; doğrudan terfi yok |
+| Tenant'lar arası sızıntı | Index sorgusunda tenant kapsamı yok | Bir tenant'ın verisi başkasının çıktılarında görünüyor | Tenant başına canary kayıtlar; seçim log'larının kapsam denetimi | Kimliği doğrulanmış istekten gelen kapsamı sorgu filtresi yapmak |
+| Eval kontaminasyonu | Eval öğeleri havuzda bulunuyor | Online'da tutmayan yüksek offline skorlar | Havuzun eval setlerine karşı neredeyse kopya taraması | Tekilleştirme; eval koşularında havuzu versiyonlamak |
+| Karışık embedding index'i | Embedding modeli tam yeniden indexleme olmadan değişti | Alakasız örnekler seçiliyor, kalite yavaşça düşüyor | Seçilen ortalama benzerlik düşüyor; eski index'le seçim örtüşmesi | Her embedding versiyonu için index'i yeniden inşa etmek; atomik geçiş |
+| İstek yolunda index kesintisi | Örnek index'i yavaş ya da kapalı | Latency sıçramaları ya da başarısız istekler | Seçim latency'si ve timeout oranı | Statik fallback'li timeout; fallback oranı alarmı |
+| Reasoning model bozulması | Serbestçe akıl yürütmek üzere eğitilmiş bir modele örnek verilmesi | Zero-shot'tan düşük doğruluk | Migration kapısında zero-shot ablation | Prosedürel örnekleri kaldırmak; yalnızca format örneklerini tutmak |
+
+Bir örnek, prompt'taki en yüksek kaldıraçlı veri parçasıdır: modelden okuması istenen retrieval dokümanının aksine, örnek cevap vermenin doğru yolu olarak gösterilir. Bir havuza tek bir input-output çifti sokabilen bir saldırgan, ona yakın gelecekteki her input'u hedefleyebilir; retrieval depolarına ve memory'ye uygulanan bu saldırı sınıfı [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında anlatılır. Kontroller yaşam döngüsü diyagramındakilerdir: her örnek için kayıtlı bir kaynak, aktivasyondan önce gözden geçirme ve kaynağa göre karantina.
+
+:::danger[Production'dan gelen örnekler production verisi taşır]
+Gerçek bir etkileşimden terfi ettirilen bir örnek, gerçek bir müşterinin metnini, çoğu zaman isimleri, hesap bilgilerini ve tutarları içerir. Başka bir kullanıcının isteğine gösterildiğinde bu bir ifşadır; başka bir tenant'ın isteğine gösterildiğinde ise hiçbir output filtresinin yakalamak üzere tasarlanmadığı, tenant'lar arası bir ihlaldir, çünkü sızan metin doğru bir gösterim gibi görünerek gelir. Bir örnek havuza girmeden önce kişisel veriyi temizleyin ya da değiştirin, tenant kapsamını index sorgusunda zorunlu kılın ve havuzu saklama ve silme açısından [PII ve Hassas Veri: Masking, Tokenization, Redaction](/ai-systems-architecture/tr/security/defenses/pii-handling/) sayfasında anlatıldığı gibi kişisel veri olarak ele alın.
+:::
+
+GDPR ve KVKK gibi veri koruma rejimleri altında, bir müşterinin etkileşiminden alınan örnek yeni bir amaçla işlenen kişisel veridir ve bir silme talebi havuza ve ondan inşa edilen index'e ulaşmalıdır; yeniden kullanım kuralları [Production Verisini Yeniden Kullanmak: Rıza, Anonimleştirme ve Kalite](/ai-systems-architecture/tr/data-governance/data-lifecycle/reusing-production-data/) sayfasında ele alınır. Denetlenebilirlik açısından, manifest'teki örnek kimlikleri ve havuz versiyonu, bir denetçinin tartışmalı bir otomatik karar hakkında soracağı soruyu cevaplar: model bu çıktıyı ürettiğinde kendisine ne gösterilmişti.
+
+## Örnekler Ne Zaman Kullanılmalı ve Nasıl Seçilmeli
+
+Zero-shot ile başlayın ve yalnızca eval'in gösterdiği bir hata için örnek ekleyin: talimatların düzeltmediği bir format, modelin yanlış yere koyduğu bir etiket sınırı, yanlış ele aldığı bir uç durum. Problem format ya da bilinen birkaç sınırsa, etiket uzayı küçükse ya da route'un denetim için tekrarlanabilir olması gerekiyorsa küçük bir statik set kullanın; onu cache'lenen prefix'te tutun ve [Prompt Yazımı: Yazılım Artefaktı Olarak Prompt'lar](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-authoring/) sayfasındaki gibi prompt'la birlikte versiyonlayın. Gereksinim makine tarafından okunabilir bir formatsa, örnekler yerine [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfasındaki şema kısıtlı çıktıyı tercih edin ve yalnızca şemanın içindeki içerik kalitesini artırıyorsa tek bir örnek tutun.
+
+Input'lar heterojense, etiket uzayı büyükse, bir ablation en iyi statik sete göre kazanım gösteriyorsa ve hata maliyeti, yukarıdaki başa baş hesabında olduğu gibi cache'lenmeyen token maliyetini aşıyorsa dinamik seçim kullanın. Bunu çeşitlilik ve etiket sınırlarıyla, sorgunun içinde tenant ve status filtreleriyle, statik bir fallback'le ve her manifest'te örnek kimlikleriyle kullanın. Öğrenilmiş seçimi ya da bir optimizer'ı yalnızca güvenilir otomatik metriği olan yüksek hacimli route'lar için düşünün. Etiketli veri varsa, hacim düşükse ve fine-tuning mümkün değilse many-shot'ı düşünün; gereken örnekler production hacminde context bütçesini aşıyorsa, eşlemenin yeri ağırlıklardır.
+
+Bir ablation faydalı olduklarını göstermeden bir reasoning model'e prosedürel örnekler vermeyin. Production çıktılarını gözden geçirme olmadan havuza terfi ettirmeyin. Tenant'lar arasında paylaşılan bir havuzun, kapsam filtresi olmadan istekleri cevaplamasına izin vermeyin. Talimatları ve örnekleri ayrı ayrı ayarlamayın: ikisi tek bir prompt'tur ve bir talimatla çelişen örnek genellikle kazanan taraftır.
+
+Birkaç komşu konu bu konuyla kolayca karıştırılır. Modelin okuması için doküman getirmek retrieval-augmented generation'dır ve [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasında ele alınır; örnek seçimi ise nasıl cevap verileceğinin gösterimlerini getirir ve iki pipeline aynı index'i paylaşmamalıdır. Benzer bir sorgu için saklanmış bir cevabı döndürmek modeli atlayan [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/)'dir; örnek seçimi ise modeli besler. Örnek sınıfının kanıt ve geçmişe karşı ne kadar bütçe alacağı [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) ile belirlenir; sabit bir prefix'in fiyat mekaniği ise [Prompt Caching](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasındadır.
+
+## İleri Okuma
+
+- Tom B. Brown et al., *Language Models are Few-Shot Learners*, NeurIPS, 2020.
+- Sewon Min, Xinxi Lyu, Ari Holtzman, Mikel Artetxe, Mike Lewis, Hannaneh Hajishirzi, and Luke Zettlemoyer, *Rethinking the Role of Demonstrations: What Makes In-Context Learning Work?*, EMNLP, 2022.
+- Tony Z. Zhao, Eric Wallace, Shi Feng, Dan Klein, and Sameer Singh, *Calibrate Before Use: Improving Few-Shot Performance of Language Models*, ICML, 2021.
+- Yao Lu, Max Bartolo, Alastair Moore, Sebastian Riedel, and Pontus Stenetorp, *Fantastically Ordered Prompts and Where to Find Them: Overcoming Few-Shot Prompt Order Sensitivity*, ACL, 2022.
+- Ohad Rubin, Jonathan Herzig, and Jonathan Berant, *Learning To Retrieve Prompts for In-Context Learning*, NAACL, 2022.
+- Rishabh Agarwal et al., *Many-Shot In-Context Learning*, NeurIPS, 2024.

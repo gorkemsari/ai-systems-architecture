@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 26 / 188 done.
+Progress: 27 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -35,7 +35,7 @@ Progress: 26 / 188 done.
 | 023 | done | part-overview | - | `model-strategy` | Model Strategy & Selection | 2026-12-03, 1957 words |
 | 024 | done | topic | standard | `context-engineering/context-design/context-window-economics` | Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle | 2026-12-04, 4482 words |
 | 025 | done | topic | standard | `context-engineering/context-design/prompt-architecture` | Prompt Architecture: Layering Instructions, Examples, and Data | 2026-12-05, 4391 words |
-| 026 | todo | topic | - | `context-engineering/context-design/few-shot-example-selection` | Few-Shot Prompting and Example Selection |  |
+| 026 | done | topic | standard | `context-engineering/context-design/few-shot-example-selection` | Few-Shot Prompting and Example Selection | 2026-12-06, 4495 words |
 | 027 | todo | topic | - | `context-engineering/context-design/long-context-vs-retrieval` | Long Context vs. Retrieval: Quality, Cost, and Latency |  |
 | 028 | todo | chapter-overview | - | `context-engineering/context-design` | Context Design |  |
 | 029 | todo | topic | - | `context-engineering/production-prompting/prompt-authoring` | Prompt Authoring: Prompts as Software Artifacts |  |

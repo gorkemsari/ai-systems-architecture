@@ -1,3 +1,248 @@
 ---
 title: Few-Shot Prompting and Example Selection
+description: How in-context examples steer output, why static and per-request example sets trade cache and stability for relevance, and how to run the example pool.
+lastUpdated: 2026-12-06
 ---
+
+Few-shot prompting places a small number of worked input-output pairs in the model input so that the model's output for the real input follows the same mapping. No weights change; the examples act only through the attention computation of this one call. In production the examples do three jobs that instructions do poorly: they fix an output format more reliably than a description of the format, they show where the boundary between two similar labels lies, and they demonstrate how to handle edge cases that are awkward to state as rules. Example selection is the part of the system that decides which pairs go into each call, how many, and in what order.
+
+The problem it solves appears when a zero-shot prompt is accurate on average and wrong in a consistent way: a classifier that sends every invoice dispute to "billing" when half belong to "fraud", an extractor that writes dates in three formats, an agent that answers in prose when the downstream parser needs a list. Writing more instructions often helps less than showing two cases. The same mechanism makes examples dangerous. A model imitates what it is shown, including accidental features: the length of the example answers, the frequency of each label, a customer name that appears in one example, a mistake in an example's output.
+
+The core trade-off is between a static example set and a set selected per request. A static set is written once, reviewed like code, versioned with the prompt, and sits in the stable prefix where providers can cache it. A per-request set is retrieved from a pool by similarity to the current input, which usually raises accuracy on heterogeneous traffic, and in exchange it breaks the cacheable prefix, adds a retrieval step to the latency path, makes the prompt different on every call and therefore harder to evaluate, and turns the example pool into a data source that can drift, leak, or be poisoned. A second trade-off runs across both: every example costs input tokens and attention, and beyond a task-specific point additional examples stop paying for themselves.
+
+```mermaid
+flowchart LR
+    POOL["Example pool, versioned"] --> IDX["Embedding index of example inputs"]
+    Q["Current input"] --> EMB["Embed input"]
+    EMB --> RET["Retrieve top candidates"]
+    IDX --> RET
+    RET --> FIL["Filter: tenant, status, schema version"]
+    FIL --> DIV["Diversify and balance labels"]
+    DIV --> ORD["Order and cap by token budget"]
+    ORD --> REN["Render as delimited example block"]
+    ST["Static examples in prompt release"] --> PRE["Cached prefix"]
+    PRE --> OUT["Model input"]
+    REN --> OUT
+```
+*Example selection pipeline. Static examples travel with the prompt release into the cached prefix; dynamic examples pass through retrieval, filtering, diversification, and ordering on every request.*
+
+The two paths join only at rendering. The static path has no runtime logic: it is part of the prompt release and is evaluated with it. The dynamic path has five steps, and each of them changes quality independently. Retrieval decides relevance, filtering decides what the request is allowed to see, diversification decides whether the set teaches a boundary or repeats one case, and ordering decides which example the model is most influenced by. Most production problems with dynamic examples trace to a missing filter or a missing diversification step, not to the embedding model.
+
+## What Examples Do Inside a Single Call
+
+In-context learning was established as a production technique by Brown et al. in the GPT-3 paper (*Language Models are Few-Shot Learners*, 2020), which showed that a large model given a handful of demonstrations could approach fine-tuned baselines on some tasks. What the model extracts from the demonstrations turned out to be narrower than "learning the task". Min et al., *Rethinking the Role of Demonstrations* (EMNLP 2022), replaced the gold labels in demonstrations with random labels across classification and multiple-choice tasks for 12 models including GPT-3, and found that performance barely dropped. Their analysis attributes the effect of demonstrations mainly to three things: the label space (which outputs are possible), the distribution of input text (what inputs look like), and the format of the sequence. A follow-up by Yoo et al. (*Ground-Truth Labels Matter*, 2022) showed that the insensitivity to labels depends on the task and the measurement, so the result is not a license for careless labels. The architectural reading is precise: examples are a strong signal for format and output vocabulary, a weaker and less reliable signal for the input-to-label mapping itself.
+
+A model given five examples that each return a JSON object with three fields returns the same structure with high probability, because format is exactly what the demonstrations carry most strongly. A model given five examples that place the dispute boundary between "billing" and "fraud" in a particular place moves toward that boundary, but by less, and with more variance across example choices.
+
+### Bias Introduced by the Examples Themselves
+
+Zhao et al., *Calibrate Before Use* (ICML 2021), showed that GPT-3's few-shot accuracy could swing from near chance to near state of the art depending on the prompt format, the chosen examples, and their order. They traced the variance to systematic biases in the output distribution: a majority label bias toward labels that appear frequently among the examples, a recency bias toward labels of the examples placed last, and a common token bias toward answers that are frequent in pretraining data. Lu et al., *Fantastically Ordered Prompts and Where to Find Them* (ACL 2022), isolated order alone: with the same examples, some permutations performed close to the best results and others barely above random guessing, the effect appeared across model sizes, and a good order for one model did not transfer to another.
+
+These results come from models of 2020-2022, and instruction-tuned models from later generations are considerably less sensitive. The direction of the biases has not disappeared, though, and two consequences hold for current systems. First, the label distribution of the example set is an input to the model's prior: an example set with six "billing" cases and one "fraud" case pushes predictions toward "billing" independently of what the examples demonstrate. Second, any example set is a sample, and a measured quality score is the score of that sample in that order; a different draw from the same pool is a different prompt.
+
+### Where the Effect Changes: Instruction-Tuned, Reasoning, and Many-Shot Settings
+
+The value of examples varies by model class, and the evidence points in different directions. For reasoning models, which generate intermediate reasoning before the answer as covered in [Reasoning Models and Test-Time Compute](/ai-systems-architecture/en/model-strategy/model-landscape/reasoning-models/), providers advise caution. OpenAI's reasoning best-practices guide (as of December 2026) recommends trying zero-shot first, states that reasoning models often do not need few-shot examples, and asks that any examples align closely with the instructions. The DeepSeek-R1 paper (DeepSeek-AI, 2025) states in its limitations that few-shot prompting consistently degraded the model's performance and recommends a zero-shot prompt that describes the problem and the output format. Anthropic's prompting documentation (as of December 2026) takes the opposite emphasis for its models: it calls examples one of the most reliable ways to steer format, tone, and structure, recommends three to five relevant and diverse examples wrapped in `example` tags, and notes that worked examples also shape how the model approaches problems in its thinking blocks. The positions are not contradictory once separated by purpose: examples that fix an output contract remain useful; examples that demonstrate a reasoning procedure can constrain a model trained to find its own.
+
+At the other end, long context windows made a regime with hundreds or thousands of examples practical. Agarwal et al., *Many-Shot In-Context Learning* (NeurIPS 2024), reported significant gains from going from few-shot to many-shot across generative and discriminative tasks, found that many-shot prompts could override pretraining biases, and reported performance comparable to fine-tuning on some tasks; they also introduced variants that use model-generated rationales or unlabeled questions in place of human-written examples. Their paper notes the cost directly: inference cost grows linearly with the number of examples. Many-shot is a real option when labeled data exists and fine-tuning does not fit, and it inherits every attention cost described in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/).
+
+## Selecting Examples Per Request
+
+Dynamic selection treats the example pool as a small retrieval corpus whose documents are input-output pairs and whose query is the current input. Liu et al., *What Makes Good In-Context Examples for GPT-3?* (DeeLIO 2022), retrieved the examples nearest to each test input in embedding space and found that this consistently beat random selection, with the largest gains on table-to-text generation and open-domain question answering, and further gains when the sentence encoder was fine-tuned on task-related data. Rubin et al., *Learning To Retrieve Prompts for In-Context Learning* (NAACL 2022), went one step further: they labeled candidate examples by how much they raised the model's probability of the correct output and trained a dense retriever on those labels, which outperformed prior selection methods on three semantic parsing tasks. The intuition behind both is that a nearby example demonstrates the mapping in the region of input space where the current input sits, which is where a fixed set is thinnest.
+
+Similarity alone fails in a predictable way. The nearest neighbors of an input are often near-duplicates of one another, so the top five examples may all show the same case with the same label. The set then carries one demonstration five times and a strong majority-label signal. Selection therefore needs a second stage. Maximal marginal relevance (MMR) re-ranks candidates by similarity to the query minus similarity to the examples already chosen, trading some relevance for coverage. Label balancing caps the number of examples per label, or guarantees at least one example of each label that the top candidates place near the decision boundary. For extraction and generation tasks without labels, the equivalent is coverage of output shapes: at least one example where a field is absent, one where it is ambiguous, one long input.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as Application
+    participant Sel as Example selector
+    participant Emb as Embedding model
+    participant Idx as Example index
+    participant Ren as Prompt renderer
+    participant LLM as Model API
+    App->>Sel: select(route, tenant, input)
+    Sel->>Emb: embed input
+    Emb-->>Sel: vector
+    Sel->>Idx: top 30 where route, tenant scope, status active
+    Idx-->>Sel: candidates with labels and token counts
+    Sel->>Sel: MMR re-rank, cap per label, fit token budget
+    alt fewer than minimum candidates or index timeout
+        Sel->>Sel: fall back to static set for route
+    end
+    Sel-->>Ren: example ids, pool version, order
+    Ren->>LLM: cached prefix, then example block, then input
+    LLM-->>Ren: output
+    Ren-->>App: output plus manifest with example ids
+```
+*One request with dynamic selection. Filtering happens inside the index query in step 4, not after it, and a static fallback in step 8 keeps the route working when the index is slow or empty.*
+
+Step 4 carries the security property: the tenant scope and the status filter are part of the query, so an example from another tenant or a retired example is never a candidate. Filtering after retrieval would also work for correctness but fails quietly on quality, because a top 30 dominated by other tenants' examples leaves few or none after the filter. Step 7 is where most of the quality is decided; a selector that returns the raw top five skips it. Step 8 is an operational requirement rather than an optimization: the example index is now on the request path, and its unavailability should degrade the route to the static set, not fail it. Step 9 records the selected example identifiers and the pool version in the call manifest described in [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/); without it, a bad output cannot be traced to the examples that shaped it.
+
+### Ordering, Placement, and Rendering
+
+Order matters because of the recency effect measured by Zhao et al.: the examples nearest the input have the most influence. The common practice is to place the most similar example last, directly before the input, which uses the bias in favor of relevance. Whether that is the best order for a particular model and task is an empirical question, settled by the order-permutation eval described below rather than by convention.
+
+Placement follows the layer rules of [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/). Static examples that define the output contract belong with the task instructions, in the stable prefix. Dynamic examples come after the static prefix, because any per-request content earlier in the input ends the cacheable prefix at that point. Examples drawn from production traffic or user-generated content are data in provenance terms: they are wrapped, escaped, and attributed like retrieved documents, because a demonstration is an instruction in effect.
+
+Rendering has two options. Examples can be written as fake conversation turns, a user message followed by an assistant message per example, or as a delimited block inside one message. Fake turns match how chat models were trained to continue conversations and often produce the cleanest format adherence. They also put user-controlled or pool-controlled content into the assistant role, which the model treats as its own previous output, and they are easily confused with real history by any component that trims or summarizes the conversation. A delimited block with explicit `example`, `input`, and `output` tags keeps examples visibly separate from history and from instructions. For dynamic examples from a pool that outside parties can influence, the delimited block is the safer default.
+
+:::caution[Examples teach their surface, not only their mapping]
+A model reproduces the features its examples share: answer length, sentence openings, the presence of a disclaimer, the number of list items, even names and amounts. If every example answer is about 40 words, outputs cluster near 40 words whatever the instructions say. Before adding examples, list the features they share by accident and vary them deliberately, or the instructions and the examples will disagree and the examples will often win.
+:::
+
+### Worked Example: Static, Dynamic, or Many Examples for a Router
+
+Assume, for illustration, a ticket router that assigns each support ticket to one of 40 queues, with 500,000 requests a day. The instructions and queue descriptions form a 1,200-token prefix; the ticket averages 300 tokens; each example averages 180 tokens. Assume an input price of 3.00 USD per million tokens, a cached input price of 0.30 USD per million, a warm cache for any prefix identical across requests, and output cost equal across options and therefore excluded. Assume the accuracies in the table, measured on the route's golden dataset; they are invented for the illustration, and real values must come from the measurement described in the next section.
+
+| Option | Cached tokens | Uncached tokens | Input cost per day | Accuracy (illustrative) | Misroutes per day |
+|---|---|---|---|---|---|
+| Zero-shot | 1,200 | 300 | 630 USD | 81% | 95,000 |
+| 8 static examples | 2,640 | 300 | 846 USD | 86% | 70,000 |
+| 40 static examples, one per queue | 8,400 | 300 | 1,710 USD | 89% | 55,000 |
+| 8 dynamic examples | 1,200 | 1,740 | 2,790 USD | 91% | 45,000 |
+
+The cost column follows from the token split. Eight static examples add 1,440 tokens to the cached prefix: (2,640 x 0.30 + 300 x 3.00) / 1,000,000 = 0.001692 USD per request, or 846 USD a day. Eight dynamic examples add the same 1,440 tokens after the prefix, where they are billed at the full price: (1,200 x 0.30 + 1,740 x 3.00) / 1,000,000 = 0.00558 USD per request, or 2,790 USD a day. The dynamic set costs 3.3 times the static set of the same size, entirely because of where it sits. Forty static examples are five times as many tokens as eight dynamic ones and still cost 1,080 USD a day less.
+
+Whether the dynamic option is worth that 1,080 USD depends on what a misroute costs. Between 40 static and 8 dynamic examples, the illustrative accuracy gap is two points, 10,000 misroutes a day. The break-even cost per misroute is 1,080 / 10,000 = 0.108 USD. If a misrouted ticket costs a re-queue and a few minutes of agent time, which is usually more than 0.11 USD, dynamic selection pays; if misroutes are cheap and self-correcting, the static set of 40 is the better system and is also simpler to evaluate. The embedding call for selection is negligible in this example (300 tokens at an embedding price in the cents per million range is well under 0.01 USD per thousand requests); the index lookup adds latency, which matters for interactive routes and must be measured. A mixed design is often the best point: a small static set that fixes the output format in the cached prefix, plus two to four dynamic examples for the boundary.
+
+```mermaid
+xychart-beta
+    title "Accuracy vs number of examples (illustrative)"
+    x-axis "examples" [0, 1, 2, 4, 8, 16, 32, 64]
+    y-axis "accuracy %" 78 --> 94
+    line [81, 86, 88, 90, 91, 91.5, 91.5, 91]
+    line [81, 83, 84, 85, 86, 87.5, 88.5, 89]
+```
+*Illustrative curves: dynamic nearest-neighbor examples (upper line) and a random static set (lower line). The dynamic curve saturates early; the static curve rises slowly with coverage.*
+
+Dynamic selection extracts most of its gain from the first few examples, because the nearest neighbors carry the relevant boundary; adding more mostly adds near-duplicates and tokens, and the curve can bend down when distant examples dilute the signal. A static set gains slowly because each added example covers one more region of input space. The two curves predict different budget policies: a small k for dynamic selection, and for static sets either the smallest set that fixes the format or, when labels are many and cache prices low, one example per label.
+
+## Comparing Example Strategies
+
+| Strategy | Mechanism | Strengths | Costs and risks | When to prefer |
+|---|---|---|---|---|
+| Zero-shot | Instructions only | Cheapest, no example drift, no bias from examples | Format and boundary errors the instructions cannot fix | Reasoning models; tasks the eval shows are already at target |
+| Static curated set | Fixed examples in the prompt release | Cacheable, reviewed, stable, easy to evaluate | Thin coverage of heterogeneous inputs | Format contracts; low-cardinality tasks; strict audit needs |
+| Dynamic nearest neighbors | Top-k by embedding similarity | Relevant demonstrations per input | Near-duplicates, label skew, uncached tokens, index on the request path | Many classes or input types; error cost justifies uncached tokens |
+| Dynamic with diversity and balance | Similarity re-ranked by MMR and label caps | Relevance plus coverage of the boundary | Extra selection logic and tuning | Default form of dynamic selection |
+| Learned or optimized selection | Retriever trained on downstream success, or an optimizer that searches example sets | Picks examples by measured effect, not similarity | Needs labeled data and a metric; retrains with model changes | High-volume routes with a reliable automatic metric |
+| Many-shot | Hundreds to thousands of examples in context | Can approach fine-tuning without training | Linear cost and latency, attention dilution | Labeled data exists, volume is low, fine-tuning is unavailable |
+| Fine-tuning | The mapping moves into weights | No per-call example tokens | Training pipeline, versioning, migration burden | Stable task, high volume, examples outgrow the context budget |
+
+Down the rows, the mapping moves from the instructions into the examples and finally into the weights, and the cost moves from per-call tokens to a training pipeline. The decision between the last rows and the rest is made with the framework in [Prompting vs. RAG vs. Fine-Tuning](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/). Programmatic optimizers sit in the learned-selection row: DSPy's `BootstrapFewShot`, for example, runs a program on training inputs, keeps the traces that pass a supplied metric as demonstrations, and by default includes up to 4 bootstrapped and 16 labeled demonstrations (per its documentation as of December 2026). Its output is a static set chosen by measurement, which keeps the cache and review benefits of a static set. LangChain's core package exposes the simpler selectors as reusable components, including semantic-similarity, maximal-marginal-relevance, and length-based selectors (as of December 2026).
+
+## Operating the Example Pool
+
+A dynamic pool is a dataset that shapes production outputs on every call, and it needs the controls of one. Each example carries an identifier, the input, the output, its label or output class, the route and output schema version it was written for, a tenant scope, a source (written by an expert, promoted from production, generated), the reviewer, and a status. The pool is versioned as a whole, so that a manifest can name the exact pool snapshot behind any output, and the embedding index is rebuilt from a snapshot, never edited in place.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Candidate
+    Candidate --> InReview: source recorded, PII scan passed
+    Candidate --> Rejected: PII scan or dedup failed
+    InReview --> Active: reviewer approves, eval delta not negative
+    InReview --> Rejected: reviewer rejects
+    Active --> Quarantined: complaint, failed eval, or poisoning signal
+    Quarantined --> Active: investigation clears it
+    Quarantined --> Retired: confirmed bad
+    Active --> Retired: schema or policy change
+    Rejected --> [*]
+    Retired --> [*]
+```
+*Life cycle of one example in a managed pool. Only Active examples are retrievable, and the path into Active passes through a scan, a review, and an eval.*
+
+The diagram encodes three rules. Nothing enters the pool directly from production: a production interaction becomes a Candidate, and a human or an automated check with a recorded owner moves it on, because an output promoted automatically on the strength of a thumbs-up can be wrong, and the pool will then teach the error to every similar input. Quarantine exists as a separate state because removing an example must be fast, while deciding whether it was bad can take time; the index query excludes quarantined examples immediately. Retirement on a schema or policy change is mandatory: an example written for version 3 of an output schema demonstrates the wrong contract for version 4, and examples are the strongest format signal in the prompt.
+
+```yaml
+# Illustrative selector configuration; keys are this platform's, not a library's
+route: ticket-router
+pool_version: pool-2026-12-01
+static_examples: [ex-0012, ex-0044, ex-0107]   # format contract, in cached prefix
+dynamic:
+  candidates: 30            # retrieved before re-ranking
+  k: 4                      # rendered after re-ranking
+  mmr_lambda: 0.7           # 1.0 = pure similarity, lower = more diversity
+  max_per_label: 2
+  max_tokens: 900
+  filters: { status: active, schema_version: 4, tenant_scope: [global, request_tenant] }
+  order: most_similar_last
+  fallback: static_only     # on index timeout or fewer than k candidates
+  timeout_ms: 40
+```
+
+The parameters with the largest effect are `k`, the diversity weight, and the per-label cap; the rest are guards. The tenant scope is a list because global examples, written by the product team for every tenant, and tenant-specific examples coexist; the scope is resolved from the authenticated request, never from the input text. The index must also be rebuilt when the embedding model changes, because vectors from two embedding models are not comparable, as described in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/); a mixed index returns neighbors at random without any error.
+
+:::tip[Decontaminate the pool against the eval set]
+An example pool and a golden dataset are often built from the same production samples. If an eval item, or a near-duplicate of it, is in the pool, dynamic selection retrieves it and the model is shown the answer, so the eval score measures lookup rather than generalization. Deduplicate the pool against every eval set by embedding similarity, not only by exact match, and record the pool version used in each eval run.
+:::
+
+## Measuring Example Quality
+
+Every example strategy is a hypothesis tested by ablation on the route's [golden dataset](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). The baseline comparison is zero-shot against static against dynamic, scored per slice, not only overall, because examples often help common classes and hurt rare ones or the reverse. A strategy that wins overall and loses two points on the fraud slice may be the wrong one for a bank.
+
+Order and sample sensitivity are measured directly. For a static set, score the eval under several random permutations of the same examples, and under several random draws of the same size from the pool; the spread across runs is the variance the current score hides. A large spread means the route's quality depends on an arbitrary choice and will move unpredictably at the next model migration, which is why the same sweep belongs in the migration gate of [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/).
+
+Bias is measured by comparing distributions. The label distribution of predictions should track the label distribution of the eval set, not the label distribution of the examples shown; a correlation between the per-call share of a label among the examples and the probability of predicting that label is the majority-label bias in measurable form. Copying is measured as the rate at which outputs contain verbatim spans, entities, or amounts from the examples that were not in the input. The value of an individual example is measured by leave-one-out: remove it from the static set, or exclude it from the pool, and re-run; an example whose removal changes nothing is dead weight, and one whose removal improves the score is harmful.
+
+In production, the manifest supplies the signals: the distribution of selected example identifiers, which shows whether a handful of examples dominate; the fallback rate to the static set; the selection latency; the mean similarity of the selected examples to the input, a falling value of which means traffic has moved away from what the pool covers; and per-slice quality from online evaluation, covered in [Quality Monitoring and Drift Detection](/ai-systems-architecture/en/llmops/observability/quality-drift/).
+
+## Failure Modes and Operations
+
+Example failures produce well-formed, plausible outputs. The signature is a shift in a distribution, not an error.
+
+```mermaid
+timeline
+    title Self-reinforcing pool drift after automatic promotion
+    Week 1 : Outputs with positive user feedback auto-promoted to pool
+    Week 3 : A wrong label on a new refund-dispute pattern is promoted
+           : Users of that flow rarely leave feedback, no signal
+    Week 4 : Similar tickets retrieve the wrong example as nearest neighbor
+           : More wrong outputs, some promoted in turn
+    Week 6 : Refund-dispute slice accuracy falls from 90 to 74 percent
+           : Overall accuracy moves less than one point
+    Week 7 : Per-slice eval alert, examples quarantined by source
+           : Promotion changed to candidate plus review
+```
+*An illustrative incident. A feedback loop turned one wrong example into a cluster of them, and an overall metric hid the damage.*
+
+Automatic promotion is the most dangerous pool design. Nearest-neighbor retrieval guarantees that a wrong example is shown precisely to the inputs most likely to repeat its mistake, and promotion of the resulting outputs multiplies it. The overall metric barely moves because the slice is small. Detection requires per-slice evaluation, and recovery requires that every example carries its source and promotion date, so that everything promoted through the faulty path can be quarantined at once. The general mechanics of feedback loops are covered in [User Feedback Loops](/ai-systems-architecture/en/llmops/operations/feedback-loops/).
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Majority-label bias | Example set skewed toward one label | Over-prediction of that label | Prediction vs eval label distribution; correlation with example label share | Per-label caps; balanced static sets; calibration check |
+| Surface copying | Examples share length, phrasing, or entities | Outputs repeat example names, amounts, or structure | Verbatim-span and foreign-entity rate in outputs | Vary incidental features; synthetic placeholders for entities |
+| Stale example contract | Output schema or policy changed, examples not | Old format or retired policy in outputs | Schema validation failures by example id; pool schema version vs route | Retire examples on schema change; schema version as a hard filter |
+| Pool poisoning | Attacker-influenced content enters the pool | Targeted wrong outputs for inputs near the poisoned example | Per-example outcome tracking; source audit | Review before activation; quarantine by source; no direct promotion |
+| Cross-tenant leakage | Tenant scope missing from the index query | One tenant's data appears in another's outputs | Canary records per tenant; scope audit of selection logs | Scope as query filter from the authenticated request |
+| Eval contamination | Eval items present in the pool | High offline scores that do not hold online | Near-duplicate scan of pool against eval sets | Deduplicate; version pool in eval runs |
+| Mixed embedding index | Embedding model changed without full re-index | Irrelevant examples selected, quality slowly down | Mean selected similarity drops; selection overlap with old index | Rebuild index per embedding version; switch atomically |
+| Index outage on request path | Example index slow or down | Latency spikes or failed requests | Selection latency and timeout rate | Timeout with static fallback; fallback-rate alert |
+| Reasoning-model degradation | Examples given to a model trained to reason freely | Lower accuracy than zero-shot | Zero-shot ablation in the migration gate | Remove procedural examples; keep only format examples |
+
+An example is the highest-leverage piece of data in a prompt: unlike a retrieved document that the model is asked to read, an example is shown as the correct way to respond. An attacker who can get one input-output pair into a pool can target every future input near it, and the attack class, applied to retrieval stores and memory, is described in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). The controls are the ones in the life cycle diagram: a recorded source for every example, review before activation, and quarantine by source.
+
+:::danger[Examples from production carry production data]
+An example promoted from a real interaction contains a real customer's text, often names, account details, and amounts. Shown to another user's request, it is a disclosure; shown to another tenant's request, it is a cross-tenant breach that no output filter is designed to catch, because the leaked text arrives looking like a correct demonstration. Scrub or replace personal data before an example enters the pool, enforce tenant scope in the index query, and treat the pool as personal data for retention and erasure, as described in [PII and Sensitive Data: Masking, Tokenization, Redaction](/ai-systems-architecture/en/security/defenses/pii-handling/).
+:::
+
+Under data protection regimes such as GDPR and KVKK, an example drawn from a customer's interaction is personal data processed for a new purpose, and an erasure request must reach the pool and the index built from it; the reuse rules are covered in [Reusing Production Data: Consent, Anonymization, and Quality](/ai-systems-architecture/en/data-governance/data-lifecycle/reusing-production-data/). For auditability, the manifest's example identifiers and pool version answer the question an auditor will ask about a disputed automated decision: what was the model shown when it produced this output.
+
+## When to Use Examples and How to Select Them
+
+Start zero-shot and add examples only for a failure the eval shows: a format the instructions do not fix, a boundary between labels that the model places wrongly, an edge case it mishandles. Use a small static set when the problem is format or a few known boundaries, when the label space is small, or when the route must be reproducible for audit; keep it in the cached prefix and version it with the prompt, as in [Prompt Authoring](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-authoring/). When the requirement is a machine-readable format, prefer schema-constrained output from [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/) over examples, and keep one example only if it improves content quality inside the schema.
+
+Use dynamic selection when inputs are heterogeneous, the label space is large, an ablation shows a gain over the best static set, and the error cost exceeds the uncached-token cost, as in the break-even calculation above. Use it with diversity and label caps, with tenant and status filters inside the query, with a static fallback, and with example identifiers in every manifest. Consider learned selection or an optimizer only for high-volume routes with a reliable automatic metric. Consider many-shot when labeled data exists, volume is low, and fine-tuning is unavailable; when the examples needed outgrow the context budget at production volume, the mapping belongs in the weights.
+
+Do not give procedural examples to a reasoning model without an ablation showing they help. Do not promote production outputs into a pool without review. Do not let a pool shared across tenants answer requests without a scope filter. Do not tune instructions and examples separately: they are one prompt, and an example that contradicts an instruction is usually the one that wins.
+
+Several adjacent topics are easily confused with this one. Retrieving documents for the model to read is retrieval-augmented generation, covered in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/); example selection retrieves demonstrations of how to respond, and the two pipelines should not share an index. Returning a stored answer for a similar query is [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/), which skips the model; example selection feeds the model. How much budget the example class receives against evidence and history is set by [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), and the price mechanics of a stable prefix are in [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/).
+
+## Further Reading
+
+- Tom B. Brown et al., *Language Models are Few-Shot Learners*, NeurIPS, 2020.
+- Sewon Min, Xinxi Lyu, Ari Holtzman, Mikel Artetxe, Mike Lewis, Hannaneh Hajishirzi, and Luke Zettlemoyer, *Rethinking the Role of Demonstrations: What Makes In-Context Learning Work?*, EMNLP, 2022.
+- Tony Z. Zhao, Eric Wallace, Shi Feng, Dan Klein, and Sameer Singh, *Calibrate Before Use: Improving Few-Shot Performance of Language Models*, ICML, 2021.
+- Yao Lu, Max Bartolo, Alastair Moore, Sebastian Riedel, and Pontus Stenetorp, *Fantastically Ordered Prompts and Where to Find Them: Overcoming Few-Shot Prompt Order Sensitivity*, ACL, 2022.
+- Ohad Rubin, Jonathan Herzig, and Jonathan Berant, *Learning To Retrieve Prompts for In-Context Learning*, NAACL, 2022.
+- Rishabh Agarwal et al., *Many-Shot In-Context Learning*, NeurIPS, 2024.
