@@ -1,3 +1,245 @@
 ---
 title: "Long Context ve Retrieval: Kalite, Maliyet ve Latency"
+description: Bir corpus'un tamamı ne zaman context window'a konmalı, ne zaman sorgu başına retrieve edilmeli; cevap kalitesi, maliyet, latency ve güncellik ölçüsüyle.
+lastUpdated: 2026-12-07
 ---
+
+Bir bilgi kümesi, istek anında modele iki yoldan ulaşabilir. Long context yaklaşımı corpus'un tamamını ya da büyük ve sabit bir parçasını her çağrıda context window'a koyar ve sorunun ihtiyaç duyduğunu bulmayı modelin dikkatine bırakır. Retrieval yaklaşımı ise corpus'u bir index'te tutar ve her istekte, bir arama sisteminin ilgili diye puanladığı az sayıda pasajı seçer; model yalnızca bunları görür. İkisi de aynı sebepten vardır: modelin ağırlıkları sizin dokümanlarınızı içermez ve window, onlara giden tek kanaldır.
+
+İki yaklaşım farklı yerlerde başarısız olur. Retrieval seçim anında başarısız olur: cevabın ihtiyaç duyduğu pasaj ilk k sonuç arasında değilse model onu hiç görmez ve modelin kalitesi ne olursa olsun bu kayıp telafi edilemez. Long context kullanım anında başarısız olur: pasaj oradadır, ama window'daki diğer tüm token'larla rekabet eder ve modelin mevcut bir pasajı kullanma yeteneği, [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasında anlatıldığı gibi, input büyüdükçe düşer. Retrieval, eksiklik riskini küçük, ucuz ve hızlı bir input karşılığında üstlenir. Long context ise seçim adımını ve o adımda ters gidebilecek her şeyi ortadan kaldırmak için seyreltme riskini ve corpus'la orantılı bir çağrı başı maliyeti üstlenir.
+
+Temel trade-off'un üç ekseni vardır. Kalitede long context, soru corpus'un tamamını ya da tek bir sorgunun asla retrieve edemeyeceği bir olgu zincirini gerektirdiğinde kazanır; retrieval ise soru, modelin efektif context uzunluğundan çok daha büyük bir corpus'tan tek bir somut bilgiye ihtiyaç duyduğunda kazanır. Maliyette long context corpus boyutu çarpı sorgu hacmiyle ölçeklenir; prompt caching bunu yumuşatır ama ortadan kaldırmaz. Retrieval ise k ile ve sabit bir index maliyetiyle ölçeklenir. Latency'de long context, bir cache isabeti büyük kısmını ortadan kaldırmadıkça tüm corpus üzerinde prefill öder; retrieval ise kısa bir prefill'in önüne bir arama gidiş-dönüşü ekler.
+
+```mermaid
+flowchart LR
+    Q["User question"] --> R{"Corpus delivery strategy"}
+    R -->|"long context"| LC["Assemble full corpus as stable prefix"]
+    LC --> PC["Provider prefix cache: hit or write"]
+    PC --> M1["Model reads corpus plus question"]
+    R -->|"retrieval"| S["Search index: embed, match, rerank"]
+    S --> K["Top k passages"]
+    K --> M2["Model reads k passages plus question"]
+    IDX["Offline ingestion, chunking, indexing"] -.-> S
+    M1 --> A["Answer"]
+    M2 --> A
+```
+*İki teslim yolu. Long context seçim problemini modelin dikkatine taşır; retrieval ise onu offline bir index'e ve sorgu başına yapılan bir aramaya taşır.*
+
+Long context yolunda corpus'u kararlı bir sırayla birleştirmenin ötesinde bir offline pipeline yoktur ve çalışma anındaki baskın bileşen, çağrının tam prefill mi yoksa onun bir kesrini mi ödeyeceğine karar veren provider prefix cache'idir. Retrieval yolunda ise offline bir pipeline, recall'u her cevabın kalitesine tavan koyan bir arama adımını besler. Cache yalnızca maliyeti ve latency'yi değiştirir; doğruluğu değiştiren iki kutu, arama adımı ve modelin uzun bir input'u okumasıdır.
+
+## Her Yol Bilgiyi Nerede Kaybeder
+
+### Retrieval Bilgiyi Sorguda Kaybeder
+
+Bir retrieval pipeline'ı her soruyu bir arama sorgusuna sıkıştırır, index'teki her pasajı bu sorguya göre puanlar ve ilk k pasajı tutar; mekanikleri [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) ve [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfalarında anlatılır. Burada önemli olan, bu sıkıştırmanın hizmet edemediği soru sınıfıdır; çünkü bu sorularda kalite tavanını model değil, retriever belirler.
+
+Li ve arkadaşları bunu *Retrieval Augmented Generation or Long-Context LLMs?* (EMNLP Industry Track, 2024) çalışmasında doğrudan analiz etti. Aynı soruları LongBench ve InfiniteBench'ten dokuz veri seti üzerinde iki yoldan da geçirdiler ve retrieval'ın yanlış, long context'in doğru cevapladığı soruları kategorilere ayırdılar. Dört sebep baskındı. Çok adımlı sorular, bir sonraki sorguyu kurmak için bir önceki aramanın sonucuna ihtiyaç duyar; multi-hop soru cevaplamada olduğu gibi, tek bir retrieval ikinci bilgiyi bulamaz. "Toplantıda ne karar verildi?" gibi genel sorular, belirli bir pasajla eşleşecek bir sorguya dönüştürülmesi zor sorulardır. Uzun ve karmaşık sorular, retriever'ın tek bir vektöre kodlaması zor sorulardır. Örtük sorular ise metnin bütününü anlamayı gerektirir; bir romandaki karakterin motivasyonu hakkındaki bir soru gibi, cevap hiçbir yerde tek bir noktada yazılı değildir.
+
+Her sebep sorunun bir özelliğidir; bu yüzden daha iyi bir embedding modeli açığı daraltır ama kapatmaz. [Query Dönüşümü: Rewriting, Decomposition ve HyDE](/ai-systems-architecture/tr/retrieval/search-ranking/query-transformation/) sayfasında ele alınan query dönüşümü, çok adımlı ve genel durumlara birden fazla sorgu göndererek saldırır; agentic retrieval döngüleri ise modelin okuduktan sonra yeniden arama yapmasına izin vererek. İkisi de model çağrısı eklediği için sistemi maliyet ve latency açısından long context yoluna yaklaştırır.
+
+### Long Context Bilgiyi Dikkatte Kaybeder
+
+Long context yolunda seçim adımı yoktur; dolayısıyla kayıplar modelin uzun bir input'u kullanmasından gelir. Kullanımın, ilan edilen window'ların çok içinde, uzunluk ve konumla bozulduğuna dair kanıtlar [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasındadır; aynı sayfa efektif context uzunluğunu da tanımlar: bir modelin belirli bir görevi hâlâ kabul edilebilir biçimde yaptığı en büyük input. Buradan iki sonuç çıkar. İlan edilen window'a sığan ama route'un görevi için efektif uzunluğu aşan bir corpus, fiyatı ne olursa olsun long context adayı değildir. Ve bozulma göreve bağlı olduğu için bir corpus, aynı metin üzerinde lookup soruları için iyi, toplama ya da karşılaştırma soruları için kötü bir long context adayı olabilir.
+
+Retrieval da k büyüdüğünde bu problemden kaçamaz. Jin ve arkadaşları *Long-Context LLMs Meet RAG* (ICLR, 2025) çalışmasında birçok long context modelinde, retrieve edilen pasajlar arttıkça cevap kalitesinin önce yükselip sonra düştüğünü gösterdi ve başlıca sebep olarak hard negative'leri belirledi: konu olarak yakın oldukları için retriever'ın ilgili diye puanladığı, ama cevabı içermeyen ve modeli yanıltan pasajlar. Rastgele ilgisiz metni görmezden gelmek kolaydır; makul görünen bir ıskayı değil. Bu, karşılaştırma için önemlidir; çünkü gerçek dünyadaki en güçlü corpus'lar, yani politika kütüphaneleri, ürün dokümantasyonu ve sözleşme setleri, birbirine çok benzeyen içeriklerle doludur. Böyle bir corpus üzerindeki long context input'u, modelin bakış açısından tüm hard negative'lerin dahil edildiği bir retrieval sonucudur.
+
+:::caution[Window'a sığmak test değildir]
+"Corpus window'a sığıyor mu?" sorusunun ucuz ve karar gibi görünen bir cevabı vardır. Kaliteyi belirleyen soru ise "bu model bu görevi bu input uzunluğunda yapabiliyor mu?" sorusudur ve route'un kendi soruları üzerinde ölçülmelidir. Bir milyon token'lık window'a sığan 600.000 token'lık bir corpus, modelin görevin gerektirdiği bilgileri güvenilir biçimde bulup birleştirebildiği uzunluğun çok ötesinde kalabilir.
+:::
+
+## Yayımlanmış Karşılaştırmalar Ne Gösteriyor
+
+Bu soru üzerine araştırma literatürü doğrudandır ve tek bir kazanan çıkarmaz. Sırayla okunduğunda, modeller geliştikçe cevabın nasıl değiştiğini de gösterir.
+
+Xu ve arkadaşları, *Retrieval Meets Long Context Large Language Models* (ICLR, 2024) çalışmasında açık modeller üzerinde retrieval'ı ve genişletilmiş context window'ları karşılaştırdı. 4.000 token'lık window'a sahip ve basit retrieval kullanan bir model, aynı modelin 16.000 token'lık window'a fine-tune edilmiş haline çok daha düşük hesaplamayla yakın performansa ulaştı ve retrieval, window boyutundan bağımsız olarak sonuçları iyileştirdi: en iyi konfigürasyonları olan, 32.000 token'lık window'lu ve retrieval destekli Llama 2 70B, dokuz long context görevinin ortalamasında hem retrieval'sız karşılığını hem de GPT-3.5-turbo-16k'yı geçti. O neslin modelleriyle retrieval ve long context birbirini tamamlıyordu ve kazanan, ikisinin birleşimiydi.
+
+Li ve arkadaşları, yukarıdaki çalışmada daha yeni modellerle farklı bir sonuca ulaştı. Yeterli kaynak verildiğinde long context yolu, test edilen üç modelin hepsinde ortalamada retrieval'ı geçti. Ana tablolarında Gemini-1.5-Pro long context ile 49,70, retrieval ile 37,33; GPT-4o ise 48,67'ye karşı 32,60 puan aldı. Retriever olarak Contriever, 300 kelimelik chunk'lar ve k = 5 kullanıldı. Makalenin metni ile tabloları bazı rakamlarda birbirini tutmaz; bu sayfadaki rakamlar tablolardan alınmıştır.
+
+Databricks'ten Leng ve arkadaşları, *Long Context RAG Performance of Large Language Models* (arXiv, 2024) çalışmasında 20 model üzerinde, 2.000'den 128.000 token'a ve modellerin desteklediği yerde 2 milyona kadar artan miktarda retrieve edilmiş context ile retrieval çalıştırdı. Daha fazla doküman retrieve etmek bir noktaya kadar fayda sağladı, ama o dönemin yalnızca birkaç en yeni modeli 64.000 token'ın üzerinde doğruluğunu tutarlı biçimde korudu. Kuan Li ve arkadaşları, *LaRA* (ICML, 2025) çalışmasında dört görev türü ve üç long context türüne yayılan 2.326 test vakalık bir benchmark kurdu, on bir modeli değerlendirdi ve makalenin alt başlığının da söylediği gibi sihirli bir çözüm olmadığı sonucuna vardı: daha iyi seçim; model yeteneğine, context uzunluğuna, görev türüne ve retrieve edilen içeriğin özelliklerine bağlıdır.
+
+Chan ve arkadaşları, *Don't Do RAG: When Cache-Augmented Generation Is All You Need for Knowledge Tasks* (arXiv, 2024, 2025'te revize edildi) çalışmasında long context yolunu cache'lenmiş haliyle savundu: sınırlı bir bilgi tabanını context'e önceden yükle, modelin key-value durumunu cache'le ve her sorguyu retrieval adımı olmadan buna karşı cevapla. İddiaları kendi öncülleriyle, yani sınırlı ve yönetilebilir boyutta bir bilgi tabanıyla sınırlıdır ve değerlendirmeleri herkese açık soru cevaplama veri setlerini kullanır.
+
+Kanıtların sınırları vardır. Bu çalışmaların hepsi, modellerin eğitim sırasında görmüş olabileceği herkese açık corpus'lar kullanır; bu da hem closed-book hem de long context cevaplarını olduğundan iyi gösterir. Hepsi artık yerini yenilerine bırakmış model nesillerini test eder ve long context davranışı her nesilde iyileşir. Hiçbiri seçenekleri prompt caching ile fiyatlandırmaz; oysa caching maliyet karşılaştırmasını herhangi bir kalite sonucundan daha fazla değiştirir. Bu el kitabının tutumu şudur: karar route bazında, route'un kendi sorularından verilir ve yayımlanmış çalışmalar en iyi, sağlam biçimde ortaya koydukları şey için kullanılır: retrieval, metnin bütününü ya da bir arama zincirini gerektiren sorularda kaybeder; long context, input efektif uzunluğu aştıkça ve ıskalarla doldukça kaybeder; gerçek soru karışımlarının çoğu da her iki türü içerir.
+
+```mermaid
+quadrantChart
+    title Where each path tends to win
+    x-axis Small corpus --> Corpus far above effective length
+    y-axis Single-fact lookup --> Whole-corpus reasoning
+    quadrant-1 Hybrid or task splitting
+    quadrant-2 Long context
+    quadrant-3 Either, decide on cost
+    quadrant-4 Retrieval
+```
+*Ölçülmüş veri değil, bir karar haritası. Yatay eksen, corpus boyutunun görev için ölçülmüş efektif uzunluğa oranıdır; dikey eksen, tipik bir sorunun corpus'un ne kadarına ihtiyaç duyduğudur.*
+
+Sol alt çeyrekte iki yol da doğru cevap verdiği için karar maliyete ve operasyonel sadeliğe göre verilir. Sağ üst çeyreğin tek başına iyi bir cevabı yoktur: corpus bütünüyle okunamayacak kadar büyüktür ve sorular onun büyük kısmına ihtiyaç duyar; bu durumda görev, dokümanlar üzerinde bir map-reduce geçişinde olduğu gibi bölünmeli ya da retrieval ile daha sonra long context'te okunacak bir alt kümeye daraltılmalıdır.
+
+## Maliyet ve Latency, Adım Adım
+
+### Hesaplı Örnek: 150.000 Token'lık Bir Ürün ve Politika Corpus'u
+
+Örnek olarak, 150.000 token'lık bir ürün ve politika corpus'undan çalışanların sorularını cevaplayan ve mesai saatlerine yayılmış günde 20.000 soru alan bir asistan varsayalım. Temel input fiyatı milyon token başına 3 USD'dir. Long context yolunda corpus her isteğin kararlı prefix'idir ve yapısı ile geçersizleşmesi [Prompt Caching: Yapı, Kazanım ve Geçersizleşme](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasında anlatılan provider prefix cache'inden sunulur. Cache okuma fiyatının temel input fiyatının 0,1 katı, cache yazmanın 1,25 katı olduğunu ve isteklerin %95'inin cache'e isabet ettiğini varsayalım. Bu çarpanlar, Aralık 2026 itibarıyla Anthropic'in çoğu model için yayımladığı 5 dakikalık cache fiyatlandırmasıyla örtüşür; en yeni modellerinden bazıları daha düşük okuma çarpanları listeler ve diğer provider'lar farklı fiyatlandırır. Retrieval yolunda, 800 token'lık 12 chunk ile talimat ve soru için 2.000 token, yani çağrı başına 11.600 input token'ı ve arama altyapısı (vector store, reranker ve sorgu embedding'leri) için örnek amaçlı günde 150 USD varsayalım.
+
+Long context'te soru başı maliyet, corpus çarpı karma bir input fiyatıdır. Bir cache isabeti 150.000 token'ı milyon başına 0,30 USD'den, 0,045 USD tutar; bir ıska aynı token'ları milyon başına 3,75 USD'lik yazma fiyatından, 0,5625 USD tutar. %95 isabet oranında karma maliyet 0,95 çarpı 0,045 artı 0,05 çarpı 0,5625, soru başına yaklaşık 0,071 USD, günde yaklaşık 1.420 USD'dir. Caching olmadan her çağrı 0,45 USD, günde 9.000 USD öder; cache'siz bir long context tasarımının yüksek hacimde nadiren savunulabilmesinin sebebi budur. Retrieval'da soru başı maliyet, milyon başına 3 USD'den 11.600 token, yaklaşık 0,035 USD, günde 700 USD artı 150 USD altyapı, yani günde yaklaşık 850 USD'dir.
+
+| Konfigürasyon | Çağrı başına input token | Soru başına maliyet | Günlük maliyet | Örnek ilk token süresi |
+|---|---|---|---|---|
+| Long context, cache'siz | 150.000 | 0,450 USD | 9.000 USD | yaklaşık 6 sn |
+| Long context, %95 cache isabeti | 150.000 | 0,071 USD | 1.420 USD | isabette yaklaşık 1,5 sn |
+| Retrieval, k = 12 | 11.600 | 0,035 USD artı altyapı | 850 USD | yaklaşık 0,8 sn |
+| Önce retrieval, %35'i long context'e düşer | 11.600, ardından 150.000 | 0,060 USD artı altyapı | 1.350 USD | 0,8 sn ya da düşüşte yaklaşık 2,3 sn |
+
+Latency sütunu, ölçümlerle değiştirilebilsin diye burada açıkça belirtilen varsayımlara dayanır: saniyede 25.000 token'lık efektif bir prefill hızı, bu da cache'siz 150.000 token'lık bir prefill için yaklaşık 6 saniye eder; bir cache isabeti için varsayılan 1,5 saniye, çünkü isabet prefill hesaplamasının çoğunu atlar ama provider'ın gerçek davranışı değişkendir ve ölçülmelidir; retrieval yolunda ise 0,5 saniyelik bir prefill'in önünde arama ve reranking için 300 milisaniye. İlk token süresinin neden prefill edilen token'ları izlediği [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasında açıklanır.
+
+Şimdi kaliteyi ekleyelim. Route'un golden set'inin %70 lookup sorusundan ve birden fazla dokümana yayılan %30 sentez sorusundan oluştuğunu, route'un eval'inin retrieval için lookup'ta 0,92, sentezde 0,62; long context için lookup'ta 0,90, sentezde 0,82 doğruluk ölçtüğünü varsayalım. Retrieval toplamda 0,7 çarpı 0,92 artı 0,3 çarpı 0,62, yani 0,830 puan alır. Long context 0,7 çarpı 0,90 artı 0,3 çarpı 0,82, yani 0,876 alır. Bir router her soruyu kusursuz bir doğrulukla daha iyi olan yola gönderseydi sonuç 0,7 çarpı 0,92 artı 0,3 çarpı 0,82, yani 0,890 olurdu; iki yolun da tek başına ulaştığından iyi. Tablodaki "önce retrieval" satırı, bir sonraki bölümde incelenen bu router'ın gerçekçi halidir; maliyetini belirleyen varsayım %35'lik düşüş oranıdır.
+
+Bu rakamların ötesinde üç sonuç geçerlidir. Long context'in karşılanabilir olup olmadığını liste fiyatı değil, caching belirler ve isabet oranı tasarımın değil, trafiğin ve cache ömrünün bir özelliğidir. Retrieval'ın buradaki maliyet avantajı yaklaşık 1,7 kattır; birkaç puanlık kalitenin bu bedeli ödemeyi haklı çıkarabileceği kadar küçüktür. Ve kalite farkı soruların bir alt kümesinde yaşar; dolayısıyla doğru tasarım çoğu zaman tümü için tek bir yol seçmek değil, o alt kümeyi yönlendirmektir.
+
+### Corpus Büyüdükçe Karşılaştırma Nasıl Değişir
+
+Long context'te soru başı maliyet corpus boyutuyla doğrusal olarak büyür; retrieval'ın soru başı maliyeti ise k'ya bağlıdır ve corpus boyutuna neredeyse hiç bağlı değildir. Örneğin varsayımları sabit tutulduğunda cache'li long context yolu her bin corpus token'ı için günde yaklaşık 9,45 USD tutar; retrieval ise günde 850 USD civarında kalır.
+
+```mermaid
+xychart-beta
+    title "Daily cost vs corpus size, 20,000 questions a day (illustrative)"
+    x-axis "Corpus size (thousand tokens)" [50, 100, 200, 400, 800]
+    y-axis "USD per day" 0 --> 8000
+    line [473, 945, 1890, 3780, 7560]
+    line [850, 850, 850, 850, 850]
+```
+*Yükselen çizgi: %95 cache isabetli long context. Düz çizgi: k = 12 ve sabit altyapılı retrieval. Bu varsayımlar altında çizgiler 90.000 token civarında kesişir.*
+
+Yaklaşık 90.000 token'ın altında cache'li long context yolu burada daha ucuzdur, çünkü index sabit bir maliyettir. Bunun üstünde fark her dokümanla açılır ve grafiğin çizmediği iki etki long context çizgisini dikleştirir. Bazı provider'lar bir prompt uzunluğu eşiğinin üzerinde token başı fiyatı artırır: Aralık 2026 itibarıyla Google'ın Gemini API fiyatlandırması Gemini 3.1 Pro Preview için 200.000 token'a kadar milyon input token başına 2,00 USD, üzerinde 4,00 USD listeler ve cache'lenmiş token'lar her birinin onda biridir; Anthropic ise Claude Haiku 5.5 dışındaki Claude 4.6 ve sonraki modellerin bir milyon token'lık window'un tamamını standart fiyattan faturaladığını belirtir. Ayrıca açık (explicit) cache'ler depolama ücreti taşıyabilir: aynı Gemini fiyatlandırma sayfası, Gemini 3.1 Pro Preview için cache depolamayı saat başına milyon token için 4,50 USD olarak listeler; 150.000 token'lık bir corpus için günde yaklaşık 16 USD eder, burada önemsizdir ama çok sayıda büyük tenant başına cache'te önemlidir. Fiyat eğrisi sorun olmadan çok önce corpus, modelin görev için efektif uzunluğunu geçer; bu, hiçbir fiyat değişikliğinin kaldıramayacağı bir kalite sınırıdır.
+
+## İki Yolu Birlikte Kullanan Hibrit Tasarımlar
+
+### Önce Retrieval, Gerektiğinde Long Context
+
+Li ve arkadaşlarının Self-Route adını verdiği tasarım, her soruyu önce retrieval'dan geçirir ve retrieve edilen pasajlar yeterli olmadığında modelden bunu beyan etmesini ister; yalnızca bu sorular long context yoluna gönderilir. Mekanizma, modelin güvenilir bir ret üretmesine dayanır ve prompt bunu açıkça ister.
+
+```text
+Answer the question using only the passages below.
+If the passages do not contain enough information to answer,
+output exactly: UNANSWERABLE
+Do not use outside knowledge.
+
+<passages> ... top k chunks ... </passages>
+Question: ...
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant O as Orchestrator
+    participant S as Search index
+    participant M as Model
+    U->>O: question
+    O->>S: query, top k
+    S-->>O: k passages
+    O->>M: passages plus question, may answer UNANSWERABLE
+    alt passages sufficient
+        M-->>O: answer with citations
+        O-->>U: answer
+    else model declines
+        M-->>O: UNANSWERABLE
+        O->>M: cached full corpus plus question
+        M-->>O: answer
+        O-->>U: answer, marked as long-context path
+    end
+```
+*Beyan edilmiş bir geri dönüşle önce retrieval. Soruların çoğu 6. adımda biter; reddedilenler ikinci bir long context çağrısının bedelini öder (adım 8-10).*
+
+Çalışmada bu tasarım long context kalitesinin çoğunu token'larının bir kesriyle korudu; çünkü model soruların Gemini-1.5-Pro ile %76,78'ini, GPT-4o ile %57,36'sını retrieve edilen pasajlardan cevaplanabilir buldu. Gemini-1.5-Pro ile long context'in 49,70'ine karşı 46,41 puan alırken long context token'larının %38,39'unu kullandı; GPT-4o ile 48,67'ye karşı 48,89 puan alırken %61,40'ını kullandı. k üzerindeki ablation tasarrufun nereden geldiğini açıklar: çok küçük k değerlerinde tek başına retrieval çöktü, yönlendirilmiş tasarım ise long context'e yakın kaldı; çünkü reddetmek ucuzdur ve geri dönüş ıskaları yakalar.
+
+Bu tasarımın doğruluğu, 6. adımın tek bir yönde dürüst olmasına dayanır. Yanlış bir ret para ve latency'ye mal olur, çünkü soru gereksiz yere uzun yola girer. Yanlış bir cevap, yani modelin reddetmek yerine yetersiz pasajlardan cevap vermesi, kaliteye mal olur ve router bunu hiç görmez. Bu nedenle ret oranı ile cevaplanan soruların doğruluğu ayrı ayrı ölçülmelidir; bir model değişikliğinden sonra düşen ret oranı bir tasarruf değil, bir uyarı işaretidir, çünkü modelin reddetmesi gereken soruları cevaplamaya başladığı anlamına gelebilir. Bir modelin kanıtının desteklemediği bir cevap üretmesi probleminin geneli [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) sayfasının konusudur.
+
+:::tip[Ret üzerinden yönlendirmeden önce soru türüne göre yönlendirin]
+Ret tabanlı bir geri dönüş, sonunda yeniden yönlendirdiği her soru için bir retrieval çağrısı öder. Ucuz bir sınıflandırıcı, özetler, karşılaştırmalar ve "hepsini listele" soruları gibi corpus'un tamamını gerektiren soruları ayırt edebiliyorsa bunları doğrudan long context'e gönderin ve ret tabanlı geri dönüşü geri kalanlar için tutun. Sınıflandırıcının yanlış yönlendirmeleri golden set üzerinde ölçülebilir; reddetmesi gerekirken cevap veren bir model için bu geçerli değildir.
+:::
+
+### Long Context'e Retrieval
+
+İkinci hibrit, küçük chunk'lar yerine dokümanların ya da bölümlerin tamamını retrieve eder ve bunlardan onlarcasını long context'e yerleştirir. Bu, retrieval'ın efektif uzunluğun ötesine ölçeklenme yeteneğini korurken chunking'in kestiği çevre metni geri getirir; bu da örtük ve çok adımlı sorulara yardımcı olur. Ama hard negative problemini de tüm şiddetiyle içeri alır. Jin ve arkadaşları, retrieve edilen pasajları en yüksek puanlıları input'un başında ve sonunda olacak şekilde yeniden sıralamayı önerdi; bu, [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasında anlatılan konum etkilerinden yararlanan, eğitim gerektirmeyen bir azaltma yöntemidir. Retrieve edilen miktar da diğer her bütçeyi belirleyen aynı ölçümden gelmelidir.
+
+### Sabitlenmiş Çekirdek, Retrieve Edilen Uzun Kuyruk
+
+Üçüncü hibrit corpus'u erişim sıklığına göre böler: cevapların çoğunda atıf yapılan politikalar ya da güncel fiyat listesi gibi küçük bir çekirdek her çağrının cache'lenmiş prefix'ine sabitlenir, uzun kuyruk ise retrieve edilir. Bu, yokluğu en pahalıya mal olan materyal için retrieval hatalarını ortadan kaldırırken prefix'i küçük tutar. Bedeli kürasyondur: çekirdeğe neyin gireceğine birinin karar vermesi gerekir ve bu karar zamanla kayar.
+
+| Yaklaşım | Kalite profili | Maliyet ölçeklenmesi | Latency profili | Güncellik | Ne zaman tercih edilir |
+|---|---|---|---|---|---|
+| Long context, cache'li | Efektif uzunluk içinde, metnin bütününü ve çok adımı gerektiren sorularda güçlü | Corpus boyutu çarpı sorgu sayısıyla doğrusal; cache okuma fiyatı | İsabette prefill atlanır, ıskada tam prefill | Her güncelleme cache'i geçersiz kılar | Corpus efektif uzunluk içinde, sorular onun büyük kısmını gerektiriyor, içerik kararlı |
+| Chunk retrieval | Tek bilgilik lookup'ta güçlü; tavanı recall belirler | Corpus boyutundan bağımsız; sabit index maliyeti | Arama gidiş-dönüşü artı kısa prefill | Doküman başına artımlı yeniden indexleme | Corpus efektif uzunluğun çok üstünde, ağırlıklı lookup soruları |
+| Önce retrieval, long context'e geri dönüş | Retler dürüst olduğunda daha düşük maliyetle long context'e yakın | Retrieval maliyeti artı ret oranı çarpı long context maliyeti | Cevaplanan sorularda hızlı, geri dönüşlerde en yavaş | İki mekanizmanın da güncel kalması gerekir | Efektif uzunluğa sığan bir corpus üzerinde karışık soru türleri |
+| Long context'e kaba taneli retrieval | Bağlama bağlı sorularda chunk'lardan iyi; hard negative'lere açık | Retrieve edilen hacimle orantılı | Çağrı başına orta düzey prefill, nadiren cache'lenir | Artımlı yeniden indexleme | Corpus bütünüyle okunamayacak kadar büyük, cevaplar çevre metni gerektiriyor |
+| Sabitlenmiş çekirdek artı retrieval | Çekirdek materyal için retrieval riskini kaldırır | Küçük cache'li prefix artı retrieval | Retrieval'a yakın | Çekirdek küratörlü, kuyruk index'li | Cevaplara küçük bir doküman kümesi hakim |
+
+## Güncellik, Erişim Kontrolü ve Veri Maruziyeti
+
+Bu üç özellik, birçok gerçek sistemde kalite ya da maliyetten önce kararı belirler.
+
+Long context yolunda güncellik bir cache geçersizleştirme problemidir. Prefix cache'leri birebir token dizileri üzerinden eşleşir; dolayısıyla tek bir dokümanı değiştirmek prefix'i o dokümandan itibaren değiştirir ve her replica'daki bir sonraki istek tam bir cache yazma bedeli öder. Önbelleğe alınmış verinin ne zaman ve nasıl geçersiz kılınacağının klasik analizi [Önbellek Geçersizleştirme: TTL, Olay Tabanlı ve Versiyonlu Anahtarlar](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasındadır; AI'a özgü sonuç, corpus sırasının en kararlı dokümanları başa, en değişkenleri sona koyması gerektiğidir; böylece bir güncelleme yalnızca kuyruğu geçersiz kılar. Retrieval yolunda bir güncelleme, [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasında anlatıldığı gibi tek bir dokümanı yeniden indexler ve bir sonraki sorgu onu görür.
+
+Erişim kontrolü, long context yolunun en zayıf olduğu yerdir. Bir corpus prefix'i, ancak her kullanıcı içindeki her dokümana yetkiliyse kullanıcılar arasında paylaşılabilir. Yetkiler farklıysa sistemin her yetki kümesi için bir prefix kurması gerekir; her küme kendi cache yazma bedelini öder, kendi isabet oranına sahiptir ve kendi depolama ücretini taşıyabilir. Çok sayıda yetki grubunda hesaplı örnekteki cache ekonomisi ortadan kalkar. Retrieval ise yetkileri, [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında anlatıldığı gibi sorgu anında bir filtre olarak uygular; dolayısıyla maliyet grup sayısıyla katlanmaz.
+
+:::danger[Paylaşılan bir corpus prefix'i yetkiler arasında sızar]
+"Tüm dokümanlardan" tek bir cache'lenmiş prefix kurup bunu her kullanıcıya sunmak, her kullanıcının isteğine, kullanıcının okuyamayacakları dahil her dokümanı verir. Modelin cevabı bunlardan alıntı yapabilir ve hiçbir output filtresi bir yeniden ifadeyi güvenilir biçimde yakalayamaz. Long context prefix'lerini yetki kümesi başına kurun, kümeyi çağrıdan önce doğrulayın ve yetki kontrolü olmadan birleştirilmiş bir prefix'i bir kalite sorunu değil, bir veri ihlali olarak ele alın.
+:::
+
+Veri maruziyeti gönderilenle ölçeklenir. Long context yolu her çağrıda corpus'un tamamını inference provider'ına gönderir ve corpus, tam prompt'ları yakalayan her istek loglamasında yer alır. Kişisel ya da düzenlemeye tabi veri içeren corpus'larda bu, KVKK ve GDPR'daki veri minimizasyonu ilkesiyle, ilgili on iki chunk göndermekten çok daha fazla çelişir; bkz. [PII ve Hassas Veri: Masking, Tokenization, Redaction](/ai-systems-architecture/tr/security/defenses/pii-handling/) ve [Gizlilik Kısıtları Altında Prompt ve Yanıt Loglama](/ai-systems-architecture/tr/llmops/observability/logging-privacy/). Saldırı yüzeyi de aynı yönde farklılaşır. Bir retrieval corpus'undaki zehirlenmiş ya da injection içeren bir doküman yalnızca onu retrieve eden soruları etkiler; aynı doküman bir long context prefix'inde her istekte bulunur. Savunmalar [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) ve [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfalarında ele alınır; bu karar açısından önemli olan, long context yolunun herhangi bir kötü niyetli dokümanın etki alanını tüm route'a genişletmesidir.
+
+## Seçimi Ölçmek ve İşletmek
+
+Karşılaştırma, [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulmuş, route'un kendi golden dataset'i üzerinde, aynı model ve aynı talimatlarla iki yoldan da geçirilen bir deneydir. Soruları türe göre katmanlara ayırın, en azından lookup, çok adımlı, toplama ve doküman bütünü soruları olarak; çünkü yollar türe göre farklılaşır ve genel bir ortalama bu farkı gizler. Her kol için katman başına doğruluğu, gerçekçi cache isabet oranlarında soru başı maliyeti, p50 ve p95'te ilk token süresini ve retrieval kolu için altın pasajın recall at k değerini kaydedin. Böylece retrieval kolunun hataları temiz biçimde ayrışır: recall at k'nın altın pasajı kaçırdığı sorular retrieval hatası, pasajın retrieve edildiği ama cevabın yine de yanlış olduğu sorular generation hatasıdır; bu teşhis [RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasında ele alınır. Yönlendirmeli bir tasarım için ret oranını ve cevaplanan ve reddedilen soruların doğruluğunu ayrı ayrı ekleyin.
+
+Model, corpus boyutu, soru karışımı ya da fiyatlandırma değiştiğinde karşılaştırmayı yeniden çalıştırın; bir model migration'ı kararı her iki yöne de kaydırabilir, bu yüzden karşılaştırma [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) kontrol listesine aittir.
+
+Production'da long context yolu ölçülmüş efektif uzunluğa karşı corpus token sayısı, cache isabet oranı, cache yazma hacmi ve isabet ile ıskaya göre ayrılmış ilk token süresi üzerinden izlenir; retrieval yolu atıf oranı, ret oranı ve index güncellik gecikmesi üzerinden; yönlendirmeli bir tasarım ise maliyeti kaliteye bağlayan sinyal olan geri dönüş oranı üzerinden.
+
+```mermaid
+timeline
+    title Corpus growth on a long-context route, illustrative
+    Month 1 : Corpus 120K tokens, within measured effective length
+            : Cache hit rate 96 percent, accuracy at baseline
+    Month 4 : Corpus 210K tokens after a product line launch
+            : Prompt crosses a provider price threshold, cost per question doubles
+    Month 6 : Daily policy updates placed at the start of the corpus
+            : Every update invalidates the full prefix, hit rate falls to 70 percent
+    Month 8 : Corpus 380K tokens, past effective length for synthesis questions
+            : Synthesis accuracy down 9 points, no errors logged
+```
+*Örnek amaçlı bir hata zaman çizelgesi. Her adım makul bir yerel değişiklikti; birlikte, kimse kararı yeniden gözden geçirmeden route'u long context çeyreğinden retrieval çeyreğine taşıdılar.*
+
+Bu dizide hiçbir istek başarısız olmadı; maliyet artışı trafiğe bağlandı, isabet oranındaki düşüş latency olarak göründü, kalite kaybı ise yalnızca örneklemeli değerlendirmelerde ortaya çıktı. Çözüm, kararın ön koşullarını, yani efektif uzunluğu, fiyat eşiklerini ve beklenen isabet oranını route üzerinde alarm eşikleri olarak kaydetmektir; böylece herhangi birinin aşılması kararı yeniden açar.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Sessiz büyüme | Corpus efektif uzunluğu aşar | Doğruluk önce sentez sorularında düşer | Ölçülmüş uzunluğa karşı corpus token'ları; katman başına eval | Corpus boyutunda alarm; retrieval'a ya da sabitlenmiş çekirdeğe geçiş |
+| Cache çöküşü | Prefix'in başında değişken dokümanlar ya da cache ömrünün altında kalan trafik | Maliyet ve latency sıçrar, kalite değişmez | Cache isabet oranı, saat başına cache yazma token'ları | Prefix'i kararlıdan değişkene sıralamak; sunulan yerde daha uzun cache ömrü |
+| Geçersizleşme izdihamı | Yoğun trafik sırasında corpus güncellemesi | Replica'lar genelinde tam fiyatlı yazma patlaması | Deploy'larla hizalanan cache yazma sıçramaları | Geçişten önce yeni prefix'i ısıtmak, bkz. [Cache Stampede ve Thundering Herd: Önleme Teknikleri](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) |
+| Fiyat kademesi geçişi | Prompt bir provider'ın uzunluk eşiğini aşar | Soru başı maliyet basamak atlar | Soru başı maliyet histogramı | Corpus'u eşiğin altında tutmak ya da kararı açıkça fiyatlandırmak |
+| Retrieval tavanı | Soru karışımı çok adımlı ya da genel sorulara kayar | Makul ama eksik cevaplar, yeni sorularda düşük recall at k | Katman başına doğruluk; ret oranı | Bu soruları long context'e ya da görev bölmeye yönlendirmek |
+| Dürüst olmayan geri dönüş | Yönlendirmeli tasarımda model reddetmek yerine cevap verir | Ret oranı düşerken doğruluk da düşer | Golden set üzerinde cevaplanan soruların doğruluğu | Ret prompt'unu yeniden ayarlamak; bilinen türler için sınıflandırıcıyla yönlendirme |
+| Yetki sızıntısı | Bazı kullanıcıların okuyamayacağı dokümanlardan kurulmuş paylaşılan prefix | Cevaplar kısıtlı içerikten alıntı yapar | Prefix yetki denetimi; kısıtlı terim canary'leri | Yetki kümesi başına prefix'ler; filtreli retrieval |
+
+## Long Context ile Retrieval Arasında Seçim Yapmak
+
+Corpus, route'un kendi ölçümüyle belirlenen efektif uzunluğa sığıyorsa, sorular sık sık corpus'un büyük kısmına aynı anda ihtiyaç duyuyorsa, içerik cache ömrüne göre nadiren değişiyorsa ve route'un tüm kullanıcıları içeriğin tamamına yetkiliyse prompt caching ile long context kullanın: incelenen bir sözleşme, tek bir mevzuat metni, odaklı bir asistan için bir ürün kılavuzu. Maliyet kesişim noktasının altında bu, işletilecek bir ingestion pipeline'ı olmayan daha sade sistemdir de.
+
+Corpus efektif uzunluğun birçok katıysa, sınırsız büyüyorsa, sürekli değişiyorsa ya da kullanıcı başına yetkiler taşıyorsa ve soruların çoğu az miktarda somut kanıta ihtiyaç duyuyorsa retrieval kullanın. k'yı büyütmeden önce küçük k'daki recall'u iyileştirin.
+
+Soru karışımı iki türü de içeriyorsa ve corpus ya da bir sorunun ihtiyaç duyduğu alt küme efektif uzunluğa sığıyorsa yönlendirmeli bir hibrit kullanın: lookup çoğunluğu için retrieval, metnin bütününü gerektiren sorular için long context; yönlendirme, sınıflandırılabildiği yerde soru türüne, sınıflandırılamadığı yerde ölçülmüş bir ret tabanlı geri dönüşe göre yapılır. Cevaplara küçük bir doküman kümesi hakimse sabitlenmiş bir çekirdek kullanın.
+
+Corpus ilan edilen window'a sığıyor diye long context'i seçmeyin, yüksek hacimde cache'siz çalıştırmayın ve her yetki kümesi ayrı ayrı cache'lenemiyorsa karışık yetkili corpus'lar için kullanmayın. Bir dokümanı özetlemek, her maddeyi bir listeye göre kontrol etmek ya da bölümler arasındaki çelişkileri bulmak gibi metnin bütünü üzerinden tanımlanan görevler için retrieval'ı seçmeyin; bunlar daha iyi bir retriever'a değil, long context'e ya da görevin açıkça bölünmesine ihtiyaç duyar.
+
+Komşu kararlar başka sayfalarda ele alınır. Bilginin prompt'ta mı, index'te mi yoksa ağırlıklarda mı yaşaması gerektiği [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasındadır. Bir window'un ne kadarının ve hangi sırayla doldurulacağı [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasındadır. Cache'lenmiş bir prefix'in nasıl yapılandırıldığı, fiyatlandırıldığı ve geçersiz kılındığı [Prompt Caching](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasındadır. Konuşma geçmişi aynı window için rekabet eden ayrı bir kaynaktır ve [Konuşma Context'ini Yönetmek](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/) sayfasında ele alınır. Bu sayfa yalnızca bir corpus'un modele nasıl ulaşacağı seçimine sahiptir.
+
+## İleri Okuma
+
+- Peng Xu, Wei Ping, Xianchao Wu, Lawrence McAfee, Chen Zhu, Zihan Liu, Sandeep Subramanian, Evelina Bakhturina, Mohammad Shoeybi, and Bryan Catanzaro, *Retrieval Meets Long Context Large Language Models*, ICLR, 2024.
+- Zhuowan Li, Cheng Li, Mingyang Zhang, Qiaozhu Mei, and Michael Bendersky, *Retrieval Augmented Generation or Long-Context LLMs? A Comprehensive Study and Hybrid Approach*, EMNLP Industry Track, 2024.
+- Bowen Jin, Jinsung Yoon, Jiawei Han, and Sercan O. Arik, *Long-Context LLMs Meet RAG: Overcoming Challenges for Long Inputs in RAG*, ICLR, 2025.
+- Kuan Li, Liwen Zhang, Yong Jiang, Pengjun Xie, Fei Huang, Shuai Wang, and Minhao Cheng, *LaRA: Benchmarking Retrieval-Augmented Generation and Long-Context LLMs, No Silver Bullet for LC or RAG Routing*, ICML, 2025.
+- Quinn Leng, Jacob Portes, Sam Havens, Matei Zaharia, and Michael Carbin, *Long Context RAG Performance of Large Language Models*, arXiv, 2024.
+- Brian J. Chan, Chao-Ting Chen, Jui-Hung Cheng, and Hen-Hsen Huang, *Don't Do RAG: When Cache-Augmented Generation Is All You Need for Knowledge Tasks*, arXiv, 2024.

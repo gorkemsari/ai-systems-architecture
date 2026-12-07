@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Sun, 06 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Mon, 07 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Long Context ve Retrieval: Kalite, Maliyet ve Latency</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/</link>
+      <guid isPermaLink="false">context-engineering/context-design/long-context-vs-retrieval#2026-12-07</guid>
+      <pubDate>Mon, 07 Dec 2026 06:00:00 +0000</pubDate>
+      <description>Bir corpus&#x27;un tamamı ne zaman context window&#x27;a konmalı, ne zaman sorgu başına retrieve edilmeli; cevap kalitesi, maliyet, latency ve güncellik ölçüsüyle.</description>
+    </item>
     <item>
       <title>Few-Shot Prompting ve Örnek Seçimi</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/context-design/few-shot-example-selection/</link>

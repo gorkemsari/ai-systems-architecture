@@ -1,3 +1,245 @@
 ---
 title: "Long Context vs. Retrieval: Quality, Cost, and Latency"
+description: When to put a whole corpus into the context window and when to retrieve per query, measured on answer quality, cost per query, latency, and freshness.
+lastUpdated: 2026-12-07
 ---
+
+A body of knowledge can reach a model at request time in two ways. The long-context approach places the whole corpus, or a large fixed part of it, into the context window on every call and lets the model's attention find what the question needs. The retrieval approach keeps the corpus in an index and, per request, selects a small number of passages that a search system scores as relevant, so the model sees only those. Both exist because the model's weights do not contain your documents, and the window is the only channel to it.
+
+The two approaches fail in different places. Retrieval fails at selection time: if the passage the answer needs is not among the top k, the model never sees it, and no amount of model quality recovers it. Long context fails at use time: the passage is present, but it competes with every other token in the window, and the model's ability to use a present passage falls as the input grows, as described in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/). Retrieval trades omission risk for a small, cheap, fast input. Long context trades dilution risk and a per-call cost proportional to the corpus for the removal of the selection step and everything that can go wrong in it.
+
+The core trade-off has three axes. On quality, long context wins when the question needs the whole corpus or a chain of facts that no single query would retrieve, and retrieval wins when the question needs one specific fact from a corpus much larger than the model's effective context length. On cost, long context scales with corpus size times query volume, softened but not removed by prompt caching, while retrieval scales with k plus a fixed index cost. On latency, long context pays prefill over the whole corpus unless a cache hit removes most of it, while retrieval adds a search round trip in front of a short prefill.
+
+```mermaid
+flowchart LR
+    Q["User question"] --> R{"Corpus delivery strategy"}
+    R -->|"long context"| LC["Assemble full corpus as stable prefix"]
+    LC --> PC["Provider prefix cache: hit or write"]
+    PC --> M1["Model reads corpus plus question"]
+    R -->|"retrieval"| S["Search index: embed, match, rerank"]
+    S --> K["Top k passages"]
+    K --> M2["Model reads k passages plus question"]
+    IDX["Offline ingestion, chunking, indexing"] -.-> S
+    M1 --> A["Answer"]
+    M2 --> A
+```
+*The two delivery paths. Long context moves the selection problem into the model's attention; retrieval moves it into an offline index and a per-query search.*
+
+On the long-context path there is no offline pipeline beyond assembling the corpus in a stable order, and the dominant runtime component is the provider's prefix cache, which decides whether the call pays full prefill or a fraction of it. On the retrieval path an offline pipeline feeds a search step whose recall caps the quality of every answer. The cache changes only cost and latency; the search step and the model's reading of a long input are the two boxes that change correctness.
+
+## How Each Path Loses Information
+
+### Retrieval Loses Information at the Query
+
+A retrieval pipeline compresses each question into a search query, scores every indexed passage against it, and keeps the top k; its mechanics are covered in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) and [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/). What matters here is the class of questions that the compression cannot serve, because for those the quality ceiling is set by the retriever, not by the model.
+
+Li and colleagues analyzed this directly in *Retrieval Augmented Generation or Long-Context LLMs?* (EMNLP Industry Track, 2024). They ran the same questions through both paths on nine datasets from LongBench and InfiniteBench and categorized the questions that retrieval got wrong while long context got right. Four causes dominated. Multi-step questions need the result of one lookup to form the next query, as in multi-hop question answering, so a single retrieval cannot find the second fact. General questions, such as "what did the meeting decide?", are hard to turn into a query that matches any specific passage. Long, complex questions are hard for the retriever to encode into one vector. Implicit questions need an understanding of the whole text, such as a question about a character's motivation in a novel, where the answer is never stated in one place.
+
+Each cause is a property of the question, so a better embedding model narrows but does not close the gap. Query transformation, covered in [Query Transformation: Rewriting, Decomposition, and HyDE](/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/), attacks the multi-step and general cases by issuing several queries, and agentic retrieval loops attack them by letting the model search again after reading. Both move the system toward the long-context path in cost and latency, because they add model calls.
+
+### Long Context Loses Information in Attention
+
+The long-context path has no selection step, so its losses come from the model's use of a long input. The evidence that use degrades with length and position, well inside advertised windows, is in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), which also defines the effective context length: the largest input at which a model still performs a given task acceptably. Two consequences follow. A corpus that fits the advertised window but exceeds the effective length for the route's task is not a long-context candidate, whatever the price. And because degradation is task-dependent, a corpus can be a good long-context candidate for lookup questions and a poor one for aggregation or comparison questions over the same text.
+
+Retrieval does not escape this problem once k grows. Jin and colleagues showed in *Long-Context LLMs Meet RAG* (ICLR, 2025) that for many long-context models, answer quality first rises and then falls as more retrieved passages are added, and they identify hard negatives as a main cause: passages that the retriever scores as relevant because they are topically close, but that do not contain the answer and mislead the model. Random irrelevant text is easy to ignore; a plausible near-miss is not. This matters for the comparison, because the strongest real-world corpora, such as policy libraries, product documentation, and contract sets, are full of near-duplicates. A long-context input over such a corpus is, from the model's point of view, a retrieval result with every hard negative included.
+
+:::caution[Fitting in the window is not the test]
+The question "does the corpus fit in the window?" has a cheap answer that looks like a decision. The question that decides quality is "does this model perform this task at this input length?", and it has to be measured on the route's own questions. A 600,000-token corpus that fits a one-million-token window can still sit far beyond the length at which the model reliably finds and combines the facts the task needs.
+:::
+
+## What the Published Comparisons Show
+
+The research literature on this question is direct and does not produce a single winner. Read in sequence, it also shows how the answer moved as models improved.
+
+Xu and colleagues, *Retrieval Meets Long Context Large Language Models* (ICLR, 2024), compared retrieval and extended context windows on open models. A model with a 4,000-token window plus simple retrieval reached performance comparable to the same model fine-tuned to a 16,000-token window, at much lower computation, and retrieval improved results regardless of window size: their best configuration, a retrieval-augmented Llama 2 70B with a 32,000-token window, outperformed both its non-retrieval counterpart and GPT-3.5-turbo-16k on the average of nine long-context tasks. With models of that generation, retrieval and long context were complements, and the combination won.
+
+Li and colleagues, in the study above, reached a different headline with newer models. With sufficient resources, the long-context path outperformed retrieval on average for all three models tested. In their main table Gemini-1.5-Pro scored 49.70 with long context against 37.33 with retrieval, and GPT-4o scored 48.67 against 32.60, using a Contriever retriever, 300-word chunks, and k = 5. The paper's text and tables disagree on some of its figures; the numbers on this page are from the tables.
+
+Leng and colleagues at Databricks, *Long Context RAG Performance of Large Language Models* (arXiv, 2024), ran retrieval with growing amounts of retrieved context, from 2,000 to 128,000 tokens and up to 2 million where models supported it, across 20 models. Retrieving more documents helped up to a point, but only a few of the newest models of that time kept accuracy consistent above 64,000 tokens. Kuan Li and colleagues, *LaRA* (ICML, 2025), built a benchmark of 2,326 test cases across four task types and three kinds of long context, evaluated eleven models, and concluded, as the paper's subtitle says, that there is no silver bullet: the better choice depends on model capability, context length, task type, and the characteristics of the retrieved content.
+
+Chan and colleagues, *Don't Do RAG: When Cache-Augmented Generation Is All You Need for Knowledge Tasks* (arXiv, 2024, revised 2025), argued for the long-context path in its cached form: preload a constrained knowledge base into the context, cache the model's key-value state, and answer every query against it with no retrieval step. Their claim is limited by its own premise, a knowledge base of limited and manageable size, and their evaluation uses public question-answering datasets.
+
+The evidence has limits. All of these studies use public corpora that the models may have seen in training, which flatters closed-book and long-context answers alike. They test model generations that are already replaced, and long-context behavior improves with each generation. None of them prices the options with prompt caching, which changes the cost comparison more than any quality result does. The position this handbook takes is that the decision is made per route, from the route's own questions, and that the published work is best used for what it established firmly: retrieval loses on questions that need the whole text or a chain of lookups, long context loses as the input grows past the effective length and fills with near-misses, and most real question mixes contain both kinds.
+
+```mermaid
+quadrantChart
+    title Where each path tends to win
+    x-axis Small corpus --> Corpus far above effective length
+    y-axis Single-fact lookup --> Whole-corpus reasoning
+    quadrant-1 Hybrid or task splitting
+    quadrant-2 Long context
+    quadrant-3 Either, decide on cost
+    quadrant-4 Retrieval
+```
+*A decision map, not measured data. The horizontal axis is corpus size relative to the measured effective length for the task; the vertical axis is how much of the corpus a typical question needs.*
+
+The lower-left quadrant is decided by cost and operational simplicity, because both paths answer correctly. The upper-right has no good single answer: the corpus is too large to read whole and the questions need much of it, so the task must be split, as in a map-reduce pass over documents, or narrowed by retrieval to a subset that is then read in long context.
+
+## Cost and Latency, Worked Through
+
+### Worked Example: A 150,000-Token Product and Policy Corpus
+
+Assume, for illustration, an assistant that answers staff questions from a product and policy corpus of 150,000 tokens, receiving 20,000 questions a day spread over working hours. The base input price is 3 USD per million tokens. On the long-context path, the corpus is the stable prefix of every request and is served from the provider's prefix cache, whose structure and invalidation are covered in [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/). Assume the cache read price is 0.1 times base input and a cache write is 1.25 times base input, and that 95% of requests hit the cache. These multipliers match Anthropic's published 5-minute cache pricing for most models as of December 2026; some of its newest models list lower read multipliers, and other providers price differently. On the retrieval path, assume 12 chunks of 800 tokens plus 2,000 tokens of instructions and question, 11,600 input tokens per call, and an illustrative 150 USD a day for the search infrastructure: vector store, reranker, and query embeddings.
+
+The long-context cost per question is the corpus times a blended input rate. A cache hit costs 150,000 tokens at 0.30 USD per million, 0.045 USD; a miss costs the same tokens at the write price of 3.75 USD per million, 0.5625 USD. At a 95% hit rate the blend is 0.95 times 0.045 plus 0.05 times 0.5625, about 0.071 USD per question, or about 1,420 USD a day. Without caching, every call pays 0.45 USD, 9,000 USD a day, which is why an uncached long-context design is rarely defensible at volume. The retrieval cost per question is 11,600 tokens at 3 USD per million, about 0.035 USD, 700 USD a day, plus 150 USD of infrastructure, about 850 USD a day.
+
+| Configuration | Input tokens per call | Cost per question | Cost per day | Illustrative time to first token |
+|---|---|---|---|---|
+| Long context, uncached | 150,000 | 0.450 USD | 9,000 USD | about 6 s |
+| Long context, 95% cache hits | 150,000 | 0.071 USD | 1,420 USD | about 1.5 s on hits |
+| Retrieval, k = 12 | 11,600 | 0.035 USD plus infrastructure | 850 USD | about 0.8 s |
+| Retrieval first, 35% fall back to long context | 11,600, then 150,000 | 0.060 USD plus infrastructure | 1,350 USD | 0.8 s, or about 2.3 s when falling back |
+
+The latency column rests on assumptions stated here so they can be replaced with measurements: an effective prefill rate of 25,000 tokens per second, which gives about 6 seconds for an uncached 150,000-token prefill; an assumed 1.5 seconds for a cache hit, because a hit skips most prefill computation but the provider's actual behavior varies and must be measured; and 300 milliseconds for search and reranking in front of a 0.5-second prefill on the retrieval path. Why time to first token tracks prefilled tokens is explained in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/).
+
+Now add quality. Assume the route's golden set is 70% lookup questions and 30% synthesis questions that span several documents, and assume the route's eval measures retrieval at 0.92 accuracy on lookup and 0.62 on synthesis, and long context at 0.90 on lookup and 0.82 on synthesis. Retrieval scores 0.7 times 0.92 plus 0.3 times 0.62, 0.830 overall. Long context scores 0.7 times 0.90 plus 0.3 times 0.82, 0.876. If a router sent each question to its better path with perfect accuracy, the result would be 0.7 times 0.92 plus 0.3 times 0.82, 0.890, better than either path alone. The retrieval-first row in the table is the realistic version of that router, analyzed in the next section; its 35% fallback rate is the assumption that drives its cost.
+
+Three conclusions hold beyond these numbers. Caching, not the list price, decides whether long context is affordable, and the hit rate is a property of traffic and cache lifetime, not of the design. Retrieval's cost advantage here is about 1.7 times, small enough that a few points of quality can justify paying it. And the quality gap lives in a subset of questions, so the right design is often to route that subset rather than to choose one path for all.
+
+### How the Comparison Moves as the Corpus Grows
+
+The long-context cost per question grows linearly with corpus size, while retrieval's per-question cost depends on k and barely on corpus size. Holding the example's assumptions fixed, the cached long-context path costs about 9.45 USD a day per thousand corpus tokens, and retrieval stays near 850 USD a day.
+
+```mermaid
+xychart-beta
+    title "Daily cost vs corpus size, 20,000 questions a day (illustrative)"
+    x-axis "Corpus size (thousand tokens)" [50, 100, 200, 400, 800]
+    y-axis "USD per day" 0 --> 8000
+    line [473, 945, 1890, 3780, 7560]
+    line [850, 850, 850, 850, 850]
+```
+*Rising line: long context with 95% cache hits. Flat line: retrieval with k = 12 and fixed infrastructure. The lines cross near 90,000 tokens under these assumptions.*
+
+Below about 90,000 tokens the cached long-context path is cheaper here, because the index is a fixed cost. Above it, the gap widens with every document, and two effects the chart does not draw steepen the long-context line. Some providers raise the per-token price above a prompt-length threshold: as of December 2026, Google's Gemini API pricing lists Gemini 3.1 Pro Preview at 2.00 USD per million input tokens up to 200,000 tokens and 4.00 USD above, with cached tokens at a tenth of each, while Anthropic states that Claude 4.6 and later models other than Claude Haiku 5.5 bill the full one-million-token window at standard rates. And explicit caches can carry a storage charge: the same Gemini pricing page lists cache storage for Gemini 3.1 Pro Preview at 4.50 USD per million tokens per hour, about 16 USD a day for a 150,000-token corpus, negligible here and significant for many large per-tenant caches. Long before the price curve becomes the problem, the corpus passes the model's effective length for the task, which is a quality limit that no pricing change removes.
+
+## Hybrid Designs That Use Both Paths
+
+### Retrieval First, Long Context on Demand
+
+The design Li and colleagues call Self-Route runs every question through retrieval first and asks the model to declare when the retrieved passages are not sufficient; only those questions are sent to the long-context path. The mechanism depends on the model emitting a reliable refusal, which the prompt makes explicit.
+
+```text
+Answer the question using only the passages below.
+If the passages do not contain enough information to answer,
+output exactly: UNANSWERABLE
+Do not use outside knowledge.
+
+<passages> ... top k chunks ... </passages>
+Question: ...
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant O as Orchestrator
+    participant S as Search index
+    participant M as Model
+    U->>O: question
+    O->>S: query, top k
+    S-->>O: k passages
+    O->>M: passages plus question, may answer UNANSWERABLE
+    alt passages sufficient
+        M-->>O: answer with citations
+        O-->>U: answer
+    else model declines
+        M-->>O: UNANSWERABLE
+        O->>M: cached full corpus plus question
+        M-->>O: answer
+        O-->>U: answer, marked as long-context path
+    end
+```
+*Retrieval first with a declared fallback. Most questions end at step 6; the declined ones pay a second, long-context call (steps 8-10).*
+
+In the study, this design kept most of long context's quality at a fraction of its tokens, because the model judged 76.78% of questions answerable from the retrieved passages with Gemini-1.5-Pro and 57.36% with GPT-4o. With Gemini-1.5-Pro it scored 46.41 against 49.70 for long context while using 38.39% of long context's tokens; with GPT-4o it scored 48.89 against 48.67 while using 61.40%. The ablation over k explains where the savings come from: at very small k, retrieval alone collapsed while the routed design stayed close to long context, because declining is cheap and the fallback catches the misses.
+
+The correctness of this design rests on step 6 being honest in one direction. A false decline costs money and latency, because the question takes the long path unnecessarily. A false answer, where the model answers from insufficient passages instead of declining, costs quality, and the router never sees it. The decline rate and the accuracy of answered questions must therefore be measured separately; a falling decline rate after a model change is a warning sign rather than a saving, because it can mean the model has started answering what it should have declined. The general problem of a model producing an answer that its evidence does not support is the subject of [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/).
+
+:::tip[Route on question type before routing on refusal]
+A refusal-based fallback pays for a retrieval call on every question it ends up rerouting. If a cheap classifier can identify the questions that need the whole corpus, such as summaries, comparisons, and "list every" questions, send those directly to long context and keep the refusal fallback for the remainder. The classifier's misroutes are measurable on the golden set, which is not true of a model answering when it should have declined.
+:::
+
+### Retrieval Into a Long Context
+
+The second hybrid retrieves whole documents or sections instead of small chunks and places dozens of them in a long context. This keeps retrieval's ability to scale past the effective length while restoring the surrounding text that chunking cuts away, which helps implicit and multi-step questions. It also imports the hard-negative problem at full strength. Jin and colleagues proposed reordering the retrieved passages so the highest-scored sit at the beginning and end of the input, a training-free mitigation that exploits the position effects described in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), and the amount retrieved must come from the same measurement that sets any other budget.
+
+### Pinned Core, Retrieved Long Tail
+
+The third hybrid splits the corpus by access frequency: a small core, such as the policies cited in most answers or the current price list, is pinned in the cached prefix of every call, and the long tail is retrieved. This removes retrieval failures for the material whose absence costs most while keeping the prefix small. The cost is curation: someone decides what belongs in the core, and that decision drifts.
+
+| Approach | Quality profile | Cost scaling | Latency profile | Freshness | When to prefer |
+|---|---|---|---|---|---|
+| Long context, cached | Strong on whole-text and multi-step questions within the effective length | Linear in corpus size times queries; cache-read price | Prefill avoided on hits, full prefill on misses | Every update invalidates the cache | Corpus within effective length, questions need much of it, stable content |
+| Chunk retrieval | Strong on single-fact lookup; ceiling set by recall | Flat in corpus size; fixed index cost | Search round trip plus short prefill | Incremental re-indexing per document | Corpus far above effective length, lookup-heavy questions |
+| Retrieval first, long-context fallback | Close to long context at lower cost when declines are honest | Retrieval cost plus decline rate times long-context cost | Fast for answered questions, slowest for fallbacks | Both mechanisms must stay current | Mixed question types over a corpus that fits the effective length |
+| Coarse retrieval into long context | Better on context-dependent questions than chunks; exposed to hard negatives | Proportional to retrieved volume | Moderate prefill per call, rarely cached | Incremental re-indexing | Corpus too large to read whole, answers need surrounding text |
+| Pinned core plus retrieval | Removes retrieval risk for the core material | Small cached prefix plus retrieval | Close to retrieval | Core curated, tail indexed | A small set of documents dominates answers |
+
+## Freshness, Access Control, and Data Exposure
+
+These three properties decide many real systems before quality or cost does.
+
+Freshness on the long-context path is a cache invalidation problem. Prefix caches match on exact token sequences, so changing one document changes the prefix from that document onward, and the next request on every replica pays a full cache write. The classical analysis of when and how to invalidate cached data is in [Cache Invalidation: TTL, Event-Based, and Versioned Keys](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/); the AI-specific consequence is that the corpus order should put the most stable documents first and the most volatile last, so an update invalidates only the tail. On the retrieval path an update re-indexes one document, a process covered in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/), and the next query sees it.
+
+Access control is where the long-context path is weakest. A corpus prefix is shared across users only if every user is entitled to every document in it. When entitlements differ, the system must build one prefix per entitlement set, and each set pays its own cache writes, has its own hit rate, and may carry its own storage charge. With many permission groups, the cache economics of the worked example disappear. Retrieval applies permissions as a filter at query time, as described in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), so the cost does not multiply with the number of groups.
+
+:::danger[A shared corpus prefix leaks across entitlements]
+Building one cached prefix from "all documents" and serving it to every user hands each user's request every document, including those the user may not read. The model's answer can quote them, and no output filter reliably catches a paraphrase. Build long-context prefixes per entitlement set, verify the set before the call, and treat a prefix assembled without an entitlement check as a data breach, not a quality issue.
+:::
+
+Data exposure scales with what is sent. The long-context path sends the whole corpus to the inference provider on every call, and it appears in any request logging that captures full prompts. For corpora containing personal or regulated data, that conflicts with the data-minimization principle in KVKK and GDPR far more than sending twelve relevant chunks does; see [PII and Sensitive Data](/ai-systems-architecture/en/security/defenses/pii-handling/) and [Prompt and Response Logging Under Privacy Constraints](/ai-systems-architecture/en/llmops/observability/logging-privacy/). The attack surface differs in the same direction. A poisoned or injected document in a retrieval corpus affects only the questions that retrieve it; the same document in a long-context prefix is present in every request. Defenses are covered in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/) and [Prompt Injection](/ai-systems-architecture/en/security/threats/prompt-injection/); for this decision, the point is that the long-context path widens the blast radius of any malicious document to the whole route.
+
+## Measuring the Choice and Operating It
+
+The comparison is an experiment on the route's own golden dataset, built as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), run through both paths with the same model and the same instructions. Stratify the questions by type, at least lookup, multi-step, aggregation, and whole-document questions, because the paths differ by type and an overall average hides the difference. Record for each arm the accuracy per stratum, the cost per question at realistic cache-hit rates, time to first token at p50 and p95, and for the retrieval arm the recall at k of the gold passage. The retrieval arm's failures then split cleanly: questions where recall at k missed the gold passage are retrieval failures, and questions where the passage was retrieved and the answer was still wrong are generation failures, the diagnosis covered in [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/). For a routed design, add the decline rate and the accuracy of answered and declined questions separately.
+
+Rerun the comparison when a model, the corpus size, the question mix, or pricing changes; a model migration can move the decision in either direction, so it belongs in the checklist of [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/).
+
+In production, the long-context path is watched through corpus tokens against the measured effective length, cache-hit rate, cache-write volume, and time to first token split by hit and miss; the retrieval path through citation rate, decline rate, and index freshness lag; a routed design through its fallback rate, the signal that ties cost to quality.
+
+```mermaid
+timeline
+    title Corpus growth on a long-context route, illustrative
+    Month 1 : Corpus 120K tokens, within measured effective length
+            : Cache hit rate 96 percent, accuracy at baseline
+    Month 4 : Corpus 210K tokens after a product line launch
+            : Prompt crosses a provider price threshold, cost per question doubles
+    Month 6 : Daily policy updates placed at the start of the corpus
+            : Every update invalidates the full prefix, hit rate falls to 70 percent
+    Month 8 : Corpus 380K tokens, past effective length for synthesis questions
+            : Synthesis accuracy down 9 points, no errors logged
+```
+*An illustrative failure timeline. Each step was a reasonable local change; together they moved the route from the long-context quadrant into the retrieval quadrant without anyone revisiting the decision.*
+
+No request failed in this sequence; the cost rise was attributed to traffic, the hit-rate fall appeared as latency, and the quality loss appeared only in sampled evaluations. The mitigation is to record the decision's preconditions, the effective length, the price thresholds, and the expected hit rate, as alert thresholds on the route, so that crossing any of them reopens the decision.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Silent outgrowth | Corpus grows past effective length | Accuracy falls on synthesis questions first | Corpus tokens against measured length; per-stratum eval | Alert on corpus size; move to retrieval or pinned core |
+| Cache collapse | Volatile documents early in the prefix, or traffic below cache lifetime | Cost and latency jump, quality unchanged | Cache-hit rate, cache-write tokens per hour | Order prefix stable to volatile; longer cache lifetime where offered |
+| Invalidation stampede | Corpus update during peak traffic | Burst of full-price writes across replicas | Cache-write spikes aligned with deploys | Warm the new prefix before switching, as in [Cache Stampede and Thundering Herd](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-stampede/) |
+| Price-tier crossing | Prompt passes a provider's length threshold | Cost per question steps up | Cost per question histogram | Keep corpus below threshold or price the decision explicitly |
+| Retrieval ceiling | Question mix shifts toward multi-step or global questions | Plausible partial answers, low recall at k on new questions | Per-stratum accuracy; decline rate | Route those questions to long context or task splitting |
+| Dishonest fallback | Model answers instead of declining in a routed design | Decline rate falls while accuracy falls | Accuracy of answered questions on the golden set | Re-tune the decline prompt; classifier routing for known types |
+| Entitlement leak | Shared prefix built from documents some users cannot read | Answers quote restricted content | Prefix entitlement audit; restricted-term canaries | Per-entitlement prefixes; retrieval with filters |
+
+## Choosing Between Long Context and Retrieval
+
+Use long context, with prompt caching, when the corpus fits within the effective length that the route's own sweep measured, the questions often need much of the corpus at once, the content changes rarely relative to cache lifetime, and all users of the route are entitled to all of it: a contract under review, one regulatory text, a product manual for a focused assistant. Below the cost crossover it is also the simpler system, with no ingestion pipeline to operate.
+
+Use retrieval when the corpus is many times larger than the effective length, grows without bound, changes continuously, or carries per-user permissions, and most questions need a small amount of specific evidence. Improve recall at small k before raising k.
+
+Use a routed hybrid when the question mix contains both kinds and the corpus, or the subset a question needs, fits within the effective length: retrieval for the lookup majority, long context for the questions that need the whole text, with routing by question type where it can be classified and by a measured refusal fallback where it cannot. Use a pinned core when a small set of documents dominates answers.
+
+Do not choose long context because the corpus fits the advertised window, do not run it uncached at volume, and do not use it for corpora with mixed entitlements unless each entitlement set can be cached separately. Do not choose retrieval for tasks defined over the whole text, such as summarizing a document, checking every clause against a list, or finding contradictions between sections; those need long context or an explicit split of the task, not a better retriever.
+
+Adjacent decisions are covered elsewhere. Whether knowledge should live in the prompt, the index, or the weights at all is [Prompting vs. RAG vs. Fine-Tuning](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/). How much of a window to fill and in what order is [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/). How a cached prefix is structured, priced, and invalidated is [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/). Conversation history is a separate source competing for the same window, covered in [Managing Conversation Context](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/). This page owns only the choice of how a corpus reaches the model.
+
+## Further Reading
+
+- Peng Xu, Wei Ping, Xianchao Wu, Lawrence McAfee, Chen Zhu, Zihan Liu, Sandeep Subramanian, Evelina Bakhturina, Mohammad Shoeybi, and Bryan Catanzaro, *Retrieval Meets Long Context Large Language Models*, ICLR, 2024.
+- Zhuowan Li, Cheng Li, Mingyang Zhang, Qiaozhu Mei, and Michael Bendersky, *Retrieval Augmented Generation or Long-Context LLMs? A Comprehensive Study and Hybrid Approach*, EMNLP Industry Track, 2024.
+- Bowen Jin, Jinsung Yoon, Jiawei Han, and Sercan O. Arik, *Long-Context LLMs Meet RAG: Overcoming Challenges for Long Inputs in RAG*, ICLR, 2025.
+- Kuan Li, Liwen Zhang, Yong Jiang, Pengjun Xie, Fei Huang, Shuai Wang, and Minhao Cheng, *LaRA: Benchmarking Retrieval-Augmented Generation and Long-Context LLMs, No Silver Bullet for LC or RAG Routing*, ICML, 2025.
+- Quinn Leng, Jacob Portes, Sam Havens, Matei Zaharia, and Michael Carbin, *Long Context RAG Performance of Large Language Models*, arXiv, 2024.
+- Brian J. Chan, Chao-Ting Chen, Jui-Hung Cheng, and Hen-Hsen Huang, *Don't Do RAG: When Cache-Augmented Generation Is All You Need for Knowledge Tasks*, arXiv, 2024.
