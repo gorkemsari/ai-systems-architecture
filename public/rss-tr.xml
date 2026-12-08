@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Mon, 07 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 08 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Context Tasarımı</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/context-design/</link>
+      <guid isPermaLink="false">context-engineering/context-design#2026-12-08</guid>
+      <pubDate>Tue, 08 Dec 2026 06:00:00 +0000</pubDate>
+      <description>Context window&#x27;a neyin, ne kadarının, hangi katman ve sırayla, hangi örneklerle girdiği ve bir korpusun bütün olarak mı okunacağı yoksa retrieve mi edileceği.</description>
+    </item>
     <item>
       <title>Long Context ve Retrieval: Kalite, Maliyet ve Latency</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/</link>

@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Mon, 07 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 08 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Context Design</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/context-engineering/context-design/</link>
+      <guid isPermaLink="false">context-engineering/context-design#2026-12-08</guid>
+      <pubDate>Tue, 08 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How to decide what enters a model&#x27;s context window, how much, in which layer and order, with which examples, and whether a corpus is read whole or retrieved.</description>
+    </item>
     <item>
       <title>Long Context vs. Retrieval: Quality, Cost, and Latency</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/</link>

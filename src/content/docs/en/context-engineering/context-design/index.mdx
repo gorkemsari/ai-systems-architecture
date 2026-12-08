@@ -1,3 +1,93 @@
 ---
 title: Context Design
+description: How to decide what enters a model's context window, how much, in which layer and order, with which examples, and whether a corpus is read whole or retrieved.
+lastUpdated: 2026-12-08
 ---
+
+Everything a model uses to answer a request arrives through one channel: the tokens in its context window. The weights hold what the model learned in training; the window holds everything specific to this call: policy, instructions, examples, evidence, tool results, and the question. This chapter covers the design of that input: how much of it there should be, how it is divided into layers with different owners and trust levels, which demonstrations go into it, and whether a body of knowledge is placed in it whole or selected per query. Context design treats the input as the output of a build step with rules, not as a string that grows until something breaks.
+
+The tension that runs through the chapter is that every token added to the window helps in one way and costs in three others. Adding content raises the probability that the information, instruction, or demonstration the answer needs is present. The same token is billed on every call, lengthens prefill and therefore time to first token, and competes for the model's attention, so the probability that the model uses what is present falls as the input grows and fills with near-misses. Untrusted tokens add a fourth cost: the window has no privilege separation, so each retrieved page or tool result is also a place where an instruction can hide. All four pages reach the same answer: the right input is the smallest one that measurably contains what the task needs, arranged so that position, caching, and authority all work for it rather than against it.
+
+The chapter describes mechanisms and measurements, not settings for particular models. Provider prices, caching multipliers, channel semantics, and published long-context results appear in the topic pages as dated examples verified in December 2026; the methods hold as of December 2026, and every number is meant to be re-measured when the model changes.
+
+## How the Four Topics Build on One Another
+
+The first page defines the budget and the component that enforces it; the other three each decide one part of what fills that budget. Prompt architecture decides where each kind of content goes and with what authority. Example selection decides one of the content classes the budget allocates. The long-context comparison decides how the largest potential consumer of the budget, a knowledge corpus, reaches the window at all.
+
+```mermaid
+flowchart LR
+    LA["LLM anatomy: window as a hard limit"] --> CWE
+    CWE["Context window economics"] -->|"effective budget, assembler, manifest"| PA
+    CWE -->|"examples class and its cap"| FS
+    CWE -->|"effective length decides the corpus path"| LCR
+    PA["Prompt architecture"] -->|"placement rule for dynamic examples"| FS
+    FS["Few-shot and example selection"]
+    LCR["Long context vs. retrieval"]
+    PA --> PC["Prompt caching"]
+    LCR --> PC
+    LCR --> RAG["RAG architecture"]
+    PA --> INJ["Prompt injection defenses"]
+    CWE --> CONV["Conversation context"]
+```
+*Dependencies between the chapter's four topics and the pages they hand work to. Edge labels name what one page passes to another.*
+
+Context window economics sits at the root because it supplies the three things every other page uses: an effective budget measured on the route's own task rather than read from a model card, a context assembler that enforces the budget with pinned content and priority classes, and a manifest that records what each call contained. Prompt architecture shares the assembler and hands few-shot selection a placement rule: dynamic examples drawn from production are data in provenance terms and sit after the stable prefix. The long-context page reuses the effective length as its first test, because a corpus that exceeds it is not a long-context candidate at any price.
+
+## The Topics
+
+[Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/) answers how large a route's input should be and what is dropped when candidates exceed it. It separates the three prices of a token, money, prefill latency, and attention, summarizes the evidence that use of the input degrades with length and position, defines the effective budget from a position-and-length sweep, and describes the assembler that fills priority classes, protects pinned content, and orders evidence for position effects. It matters because the most common context failure produces no error: the needed paragraph was in the input, and the answer missed it.
+
+[Prompt Architecture: Layering Instructions, Examples, and Data](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/) answers how an input assembled from several owners is kept reviewable and how data is kept from acting as instructions. It assigns each layer an owner, an authority level, and a channel, resolves conflicts between platform, product, and tenant layers in code before rendering, escapes delimiters inside data. It matters because a concatenated prompt lets a tenant setting or a retrieved page carry the same weight as the platform's policy, and the model, not a rule, decides which one wins.
+
+[Few-Shot Prompting and Example Selection](/ai-systems-architecture/en/context-engineering/context-design/few-shot-example-selection/) answers when examples help, which ones to show, and how to run the pool they come from. It explains what demonstrations carry most strongly (format and output vocabulary) and the biases they introduce, compares a static set in the cached prefix with per-request selection, and treats the example pool as a dataset with a review life cycle, tenant scope, and decontamination. It matters because an example is shown to the model as the correct way to respond, so a wrong, stale, or leaked example does more damage than any other piece of data in the input.
+
+[Long Context vs. Retrieval: Quality, Cost, and Latency](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/) answers whether a body of knowledge should be read whole on every call or selected per query. It shows where each path loses information, retrieval at the query and long context in attention, prices both paths with prompt caching, and describes the hybrids that route between them. It matters because the choice fixes cost scaling, freshness, entitlement handling, and the blast radius of a poisoned document for the life of the route.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| Context Window Economics | How large should this route's input be, what goes first under pressure, and where in the window should evidence sit? | Answers miss evidence that was retrieved; input size or cost per call keeps rising; an agent run grows over many steps; setting a budget for a new route |
+| Prompt Architecture | How is an input from several owners layered, mapped to channels, and protected against data acting as instructions? | Adding tenant customization; inserting retrieved, uploaded, or tool content; behavior differs between runs of the same request; cached-token ratio drops |
+| Few-Shot Prompting and Example Selection | Do examples help this route, which ones should it show, and how is the example pool kept correct and safe? | A zero-shot prompt is wrong in a consistent way; an output format will not hold; promoting production interactions into examples; migrating to a reasoning model |
+| Long Context vs. Retrieval | Should this corpus be read whole on every call, retrieved per query, or routed between the two? | Designing a knowledge assistant; a corpus "fits in the window"; retrieval misses multi-step or whole-document questions; corpus size, pricing, or entitlements change |
+
+## One Assembler, Four Decisions
+
+Read together, the four pages describe one request-time pipeline. The corpus path is chosen per route; the examples and evidence are selected per request; the budget decides what fits; the layer model decides where each item goes and with what authority; and a single manifest records the result.
+
+```mermaid
+flowchart TD
+    REQ["Request: route, tenant, user message"] --> PATH{"Corpus path for this route"}
+    PATH -->|"long context"| PRE["Cached corpus prefix per entitlement set"]
+    PATH -->|"retrieval"| EV["Ranked evidence chunks"]
+    REQ --> EX["Example selection: static set or per-request"]
+    PRE --> BUD["Budget: pinned set, priority classes, effective length"]
+    EV --> BUD
+    EX --> BUD
+    BUD --> LAY["Layering: channels, precedence, escaping, order"]
+    LAY --> OUT["Rendered input"]
+    LAY --> MAN["Manifest: budget, layer hashes, example ids, path"]
+    OUT --> LLM["Model call"]
+    MAN --> EVAL["Evals and production signals"]
+    EVAL -->|"re-measure on model or corpus change"| BUD
+```
+*The chapter as one pipeline. Diamonds are per-route decisions; boxes run on every request. The manifest feeds the measurements that keep the budget and the path choice current.*
+
+The first shared conclusion is that the window's useful size is measured, not advertised. The economics page sets the budget from a sweep on the route's task, the long-context page refuses a corpus that exceeds that length, and the few-shot page shows the same saturation for examples. Each of these measurements is tied to one model, so every page puts its own re-measurement into the migration gate of [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/).
+
+The second is that position serves three purposes at once, and one layout satisfies all of them. Prompt caching rewards a stable prefix, so fixed policy, task instructions, tool definitions, and static examples go first. Position effects reward placing the task and the question last, after the evidence. And the end of the input, where untrusted content tends to land, is the region of strongest recency, so the layout restates trusted instructions after the data.
+
+The third is that the manifest is the chapter's common artifact. The assembler records tokens per class and what was dropped, the renderer records the version and hash of every layer, the example selector records example identifiers and the pool version, and a routed knowledge design records which path answered. With it, a wrong answer can be traced to missing evidence, a changed layer, a misleading example, or a fallback in minutes; without it, the input that produced the answer cannot be reconstructed. In regulated settings the same record answers the auditor's question of what the model was shown when it produced a disputed output.
+
+The fourth is that every piece of content entering the window is a security decision as well as a quality decision. The budget is a data-minimization control, the layer model keeps data out of instruction channels, the example pool is a poisoning target that sees every similar input, and a shared long-context prefix gives every user every document in it. None of these controls inside the window bounds the risk; they reduce it, and the decisive controls sit in the tools and the authorization layer described in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/).
+
+## Suggested Reading Order
+
+Read the pages in sidebar order. Context window economics comes first because it defines the effective budget, the assembler, the pinned set, and the manifest that the other three pages refer to without re-explaining. Prompt architecture comes second because it completes the assembler with the placement and authority rules. Few-shot selection comes third because it fills one class of the budget within one layer of the architecture. The long-context comparison comes last because it uses both the effective length and the caching-aware layout to decide the largest question in the chapter: whether a corpus belongs in the window at all.
+
+Two shortcuts are reasonable. A reader whose answers ignore evidence that was clearly retrieved can start at the economics page's worked example, which shows why more chunks can lower accuracy. A reader told that a new model's large window makes retrieval unnecessary can start at the long-context page's cost table and decision map.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes [Anatomy of an LLM as a System Component](/ai-systems-architecture/en/foundations/ai-component-model/llm-anatomy/). From Model Strategy, [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) decides whether a gap is closed in the context at all; this chapter takes over once the answer is the prompt or the index. [Reasoning Models and Test-Time Compute](/ai-systems-architecture/en/model-strategy/model-landscape/reasoning-models/) explains the hidden reasoning tokens that the output reserve must cover and why procedural examples can hurt such models, and [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/) is where a request goes when its pinned content alone exceeds a route's budget. Two pages of the companion handbook underlie the chapter's general mechanics: [Load Shedding: Which Requests to Drop and How](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/load-shedding/) is the principle behind dropping the lowest-priority context first, and [Cache Invalidation: TTL, Event-Based, and Versioned Keys](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) is the analysis behind ordering a cached corpus from stable to volatile.
+
+The next chapter, [Reliable Prompting in Production](/ai-systems-architecture/en/context-engineering/production-prompting/), turns the structure designed here into operated artifacts. [Prompt Authoring: Prompts as Software Artifacts](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-authoring/) versions and tests the layers this chapter defines, [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/) replaces format examples with schema constraints where it can, [Managing Conversation Context](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/) owns the summarization and truncation that the assembler triggers, and [Prompt Caching: Structure, Savings, and Invalidation](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/) prices the stable prefix every page here recommends. The retrieval path starts at [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/), and the ranking quality that decides what fills an evidence budget is in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/). The sweeps and ablations every page relies on run against the route's eval set, built as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). The latency cost of a long input is explained in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/), its money cost in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/), and the attacks on example pools and corpora in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/).

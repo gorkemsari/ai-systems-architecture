@@ -1,3 +1,93 @@
 ---
 title: Context Tasarımı
+description: Context window'a neyin, ne kadarının, hangi katman ve sırayla, hangi örneklerle girdiği ve bir korpusun bütün olarak mı okunacağı yoksa retrieve mi edileceği.
+lastUpdated: 2026-12-08
 ---
+
+Bir modelin bir isteği yanıtlarken kullandığı her şey tek bir kanaldan gelir: context window'daki token'lar. Ağırlıklar modelin eğitimde öğrendiklerini taşır; window ise bu çağrıya özgü her şeyi taşır: politika, talimatlar, örnekler, kanıt, tool sonuçları ve soru. Bu bölüm o input'un tasarımını ele alır: ne kadar büyük olması gerektiğini, farklı sahiplere ve güven düzeylerine sahip katmanlara nasıl bölündüğünü, içine hangi örneklerin girdiğini ve bir bilgi kümesinin window'a bütün olarak mı konduğunu yoksa sorgu başına mı seçildiğini. Context tasarımı input'u, bir şey bozulana kadar büyüyen bir string olarak değil, kuralları olan bir build adımının çıktısı olarak ele alır.
+
+Bölüm boyunca süren gerilim şudur: window'a eklenen her token bir yönden yardım eder, üç yönden bedel çıkarır. İçerik eklemek, cevabın ihtiyaç duyduğu bilginin, talimatın ya da örneğin input'ta bulunma olasılığını artırır. Aynı token her çağrıda faturalanır, prefill'i ve dolayısıyla ilk token'a kadar geçen süreyi uzatır ve modelin dikkati için yarışır; input büyüyüp neredeyse-isabetlerle (near-miss) doldukça modelin mevcut olanı kullanma olasılığı düşer. Güvenilmeyen token'lar dördüncü bir bedel ekler: window'da yetki ayrımı yoktur, dolayısıyla retrieve edilen her sayfa ya da tool sonucu aynı zamanda bir talimatın saklanabileceği bir yerdir. Dört sayfa da aynı cevaba varır: doğru input, görevin ihtiyaç duyduğunu ölçülebilir biçimde içeren en küçük input'tur ve konum, caching ve yetki onun aleyhine değil lehine çalışacak şekilde düzenlenir.
+
+Bölüm belirli modeller için ayarları değil, mekanizmaları ve ölçümleri anlatır. Sağlayıcı fiyatları, caching çarpanları, kanal semantiği ve yayımlanmış long-context sonuçları konu sayfalarında Aralık 2026'da doğrulanmış tarihli örnekler olarak geçer; yöntemler Aralık 2026 itibarıyla geçerlidir ve her sayı, model değiştiğinde yeniden ölçülmek üzere verilmiştir.
+
+## Dört Konu Birbirinin Üzerine Nasıl Kurulur
+
+İlk sayfa bütçeyi ve onu uygulatan bileşeni tanımlar; diğer üçü, bu bütçeyi dolduran şeyin birer parçasına karar verir. Prompt mimarisi her içerik türünün nereye ve hangi yetkiyle gideceğine karar verir. Örnek seçimi, bütçenin pay ayırdığı içerik sınıflarından birine karar verir. Long-context karşılaştırması ise bütçenin potansiyel olarak en büyük tüketicisinin, yani bir bilgi korpusunun, window'a hangi yoldan ulaşacağına karar verir.
+
+```mermaid
+flowchart LR
+    LA["LLM anatomy: window as a hard limit"] --> CWE
+    CWE["Context window economics"] -->|"effective budget, assembler, manifest"| PA
+    CWE -->|"examples class and its cap"| FS
+    CWE -->|"effective length decides the corpus path"| LCR
+    PA["Prompt architecture"] -->|"placement rule for dynamic examples"| FS
+    FS["Few-shot and example selection"]
+    LCR["Long context vs. retrieval"]
+    PA --> PC["Prompt caching"]
+    LCR --> PC
+    LCR --> RAG["RAG architecture"]
+    PA --> INJ["Prompt injection defenses"]
+    CWE --> CONV["Conversation context"]
+```
+*Bölümün dört konusu arasındaki bağımlılıklar ve işi devrettikleri sayfalar. Kenar etiketleri bir sayfanın diğerine ne aktardığını adlandırır.*
+
+Context window ekonomisi köktedir, çünkü diğer her sayfanın kullandığı üç şeyi sağlar: model kartından okunan değil route'un kendi görevinde ölçülen etkin bir bütçe (effective budget), bu bütçeyi pinned içerik ve öncelik sınıflarıyla uygulatan bir context assembler ve her çağrının neyi içerdiğini kaydeden bir manifest. Prompt mimarisi aynı assembler'ı paylaşır ve few-shot seçimine bir yerleşim kuralı devreder: production'dan alınan dinamik örnekler köken (provenance) açısından veridir ve kararlı prefix'ten sonra yer alır. Long-context sayfası etkin uzunluğu ilk test olarak yeniden kullanır, çünkü bu uzunluğu aşan bir korpus, fiyatı ne olursa olsun long-context adayı değildir.
+
+## Konular
+
+[Context Window Ekonomisi: Bütçe, Önceliklendirme ve Lost-in-the-Middle](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/), bir route'un input'unun ne kadar büyük olması gerektiğini ve adaylar bunu aştığında neyin düşürüleceğini yanıtlar. Bir token'ın üç bedelini, yani para, prefill latency'si ve dikkati birbirinden ayırır; input kullanımının uzunluk ve konumla bozulduğuna dair kanıtları özetler; etkin bütçeyi bir konum-uzunluk taramasından tanımlar ve öncelik sınıflarını dolduran, pinned içeriği koruyan ve kanıtı konum etkilerine göre sıralayan assembler'ı anlatır. Önemlidir, çünkü en yaygın context hatası hiçbir hata üretmez: gereken paragraf input'taydı ve cevap onu kaçırdı.
+
+[Prompt Mimarisi: Talimat, Örnek ve Verinin Katmanlanması](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/), birden çok sahipten derlenen bir input'un nasıl gözden geçirilebilir tutulacağını ve verinin talimat gibi davranmasının nasıl önleneceğini yanıtlar. Her katmana bir sahip, bir yetki düzeyi ve bir kanal atar; platform, ürün ve tenant katmanları arasındaki çatışmaları render'dan önce kodda çözer; veri içindeki delimiter'ları escape eder. Önemlidir, çünkü birleştirilmiş (concatenated) bir prompt, bir tenant ayarının ya da retrieve edilmiş bir sayfanın platform politikasıyla aynı ağırlığı taşımasına izin verir ve hangisinin kazanacağına bir kural değil, model karar verir.
+
+[Few-Shot Prompting ve Örnek Seçimi](/ai-systems-architecture/tr/context-engineering/context-design/few-shot-example-selection/), örneklerin ne zaman yardım ettiğini, hangilerinin gösterileceğini ve geldikleri havuzun nasıl işletileceğini yanıtlar. Gösterimlerin en güçlü taşıdığı şeyi (format ve output sözcük dağarcığı) ve getirdikleri bias'ları açıklar; cache'lenen prefix'teki statik bir seti istek başına seçimle karşılaştırır ve örnek havuzunu inceleme yaşam döngüsü, tenant kapsamı ve kontaminasyon temizliği olan bir veri seti olarak ele alır. Önemlidir, çünkü bir örnek modele doğru cevap verme biçimi olarak gösterilir; bu yüzden yanlış, eskimiş ya da sızmış bir örnek, input'taki diğer her veri parçasından daha fazla zarar verir.
+
+[Long Context ve Retrieval: Kalite, Maliyet ve Latency](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/), bir bilgi kümesinin her çağrıda bütün olarak mı okunacağını yoksa sorgu başına mı seçileceğini yanıtlar. Her yolun bilgiyi nerede kaybettiğini gösterir, retrieval'ın sorguda, long context'in ise dikkatte; iki yolu prompt caching ile fiyatlandırır ve aralarında yönlendirme yapan hibrit tasarımları anlatır. Önemlidir, çünkü bu seçim route'un ömrü boyunca maliyetin nasıl ölçekleneceğini, güncelliği, yetkilendirmelerin nasıl ele alınacağını ve zehirlenmiş bir dokümanın etki alanını sabitler.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Context Window Ekonomisi | Bu route'un input'u ne kadar büyük olmalı, baskı altında önce ne düşer ve kanıt window'un neresinde durmalı? | Cevaplar retrieve edilmiş kanıtı kaçırdığında; input boyutu ya da çağrı başına maliyet sürekli arttığında; bir agent çalışması adımlar boyunca büyüdüğünde; yeni bir route için bütçe belirlerken |
+| Prompt Mimarisi | Birden çok sahipten gelen bir input nasıl katmanlanır, kanallara eşlenir ve verinin talimat gibi davranmasına karşı korunur? | Tenant özelleştirmesi eklerken; retrieve edilmiş, yüklenmiş ya da tool'dan gelen içerik eklerken; aynı istek farklı çalıştırmalarda farklı davrandığında; cache'lenen token oranı düştüğünde |
+| Few-Shot Prompting ve Örnek Seçimi | Örnekler bu route'a yardım ediyor mu, hangileri gösterilmeli ve örnek havuzu nasıl doğru ve güvenli tutulur? | Zero-shot bir prompt tutarlı biçimde yanlış olduğunda; bir output formatı oturmadığında; production etkileşimlerini örneğe dönüştürürken; bir reasoning model'e geçerken |
+| Long Context ve Retrieval | Bu korpus her çağrıda bütün olarak mı okunmalı, sorgu başına mı retrieve edilmeli, yoksa ikisi arasında mı yönlendirilmeli? | Bir bilgi asistanı tasarlarken; bir korpus "window'a sığıyor" olduğunda; retrieval çok adımlı ya da doküman genelindeki soruları kaçırdığında; korpus boyutu, fiyatlandırma ya da yetkilendirmeler değiştiğinde |
+
+## Tek Assembler, Dört Karar
+
+Birlikte okunduğunda dört sayfa, istek anında çalışan tek bir pipeline'ı anlatır. Korpus yolu route başına seçilir; örnekler ve kanıt istek başına seçilir; bütçe neyin sığacağına karar verir; katman modeli her parçanın nereye ve hangi yetkiyle gideceğine karar verir; tek bir manifest de sonucu kaydeder.
+
+```mermaid
+flowchart TD
+    REQ["Request: route, tenant, user message"] --> PATH{"Corpus path for this route"}
+    PATH -->|"long context"| PRE["Cached corpus prefix per entitlement set"]
+    PATH -->|"retrieval"| EV["Ranked evidence chunks"]
+    REQ --> EX["Example selection: static set or per-request"]
+    PRE --> BUD["Budget: pinned set, priority classes, effective length"]
+    EV --> BUD
+    EX --> BUD
+    BUD --> LAY["Layering: channels, precedence, escaping, order"]
+    LAY --> OUT["Rendered input"]
+    LAY --> MAN["Manifest: budget, layer hashes, example ids, path"]
+    OUT --> LLM["Model call"]
+    MAN --> EVAL["Evals and production signals"]
+    EVAL -->|"re-measure on model or corpus change"| BUD
+```
+*Tek bir pipeline olarak bölüm. Eşkenar dörtgenler route başına kararlardır; kutular her istekte çalışır. Manifest, bütçeyi ve yol seçimini güncel tutan ölçümleri besler.*
+
+İlk ortak sonuç, window'un kullanılabilir boyutunun ilan edilmediği, ölçüldüğüdür. Ekonomi sayfası bütçeyi route'un görevi üzerindeki bir taramadan belirler; long-context sayfası bu uzunluğu aşan bir korpusu reddeder; few-shot sayfası da örnekler için aynı doygunluğu gösterir. Bu ölçümlerin her biri tek bir modele bağlıdır; bu yüzden her sayfa kendi yeniden ölçümünü [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındaki migration kapısına koyar.
+
+İkincisi, konumun aynı anda üç amaca hizmet etmesi ve tek bir yerleşimin üçünü de karşılamasıdır. Prompt caching kararlı bir prefix'i ödüllendirir; bu yüzden sabit politika, görev talimatları, tool tanımları ve statik örnekler en başa gelir. Konum etkileri görevin ve sorunun kanıttan sonra, en sona konmasını ödüllendirir. Input'un sonu ise güvenilmeyen içeriğin genellikle düştüğü ve recency etkisinin en güçlü olduğu bölgedir; bu yüzden yerleşim, güvenilir talimatları verinin ardından yeniden ifade eder.
+
+Üçüncüsü, manifest'in bölümün ortak artifact'ı olmasıdır. Assembler sınıf başına token'ları ve neyin düşürüldüğünü, renderer her katmanın versiyonunu ve hash'ini, örnek seçici örnek kimliklerini ve havuz versiyonunu, yönlendirmeli bir bilgi tasarımı da hangi yolun cevap verdiğini kaydeder. Manifest sayesinde yanlış bir cevap dakikalar içinde eksik kanıta, değişmiş bir katmana, yanıltıcı bir örneğe ya da bir fallback'e kadar izlenebilir; manifest olmadan cevabı üreten input yeniden kurulamaz. Regüle ortamlarda aynı kayıt, denetçinin itiraz edilen bir çıktı için sorduğu soruyu yanıtlar: model bu çıktıyı üretirken kendisine ne gösterilmişti.
+
+Dördüncüsü, window'a giren her içerik parçasının bir kalite kararı olduğu kadar bir güvenlik kararı da olmasıdır. Bütçe bir veri minimizasyonu kontrolüdür; katman modeli veriyi talimat kanallarının dışında tutar; örnek havuzu, benzer her input'u gören bir zehirleme hedefidir; paylaşılan bir long-context prefix'i de her kullanıcıya içindeki her dokümanı verir. Window içindeki bu kontrollerin hiçbiri riski sınırlamaz, yalnızca azaltır; belirleyici kontroller [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında anlatılan tool'larda ve yetkilendirme katmanında yer alır.
+
+## Önerilen Okuma Sırası
+
+Sayfaları kenar çubuğundaki sırayla okuyun. Context window ekonomisi ilk sıradadır, çünkü diğer üç sayfanın yeniden açıklamadan başvurduğu etkin bütçeyi, assembler'ı, pinned seti ve manifest'i tanımlar. Prompt mimarisi ikinci sıradadır, çünkü assembler'ı yerleşim ve yetki kurallarıyla tamamlar. Few-shot seçimi üçüncü sıradadır, çünkü bütçenin bir sınıfını mimarinin bir katmanı içinde doldurur. Long-context karşılaştırması en sondadır, çünkü bölümün en büyük sorusuna karar vermek için hem etkin uzunluğu hem de caching'i gözeten yerleşimi kullanır: bir korpus window'a hiç girmeli mi.
+
+İki kısayol makuldür. Cevapları açıkça retrieve edilmiş kanıtı görmezden gelen bir okur, ekonomi sayfasının çözümlü örneğiyle başlayabilir; bu örnek daha fazla chunk'ın neden doğruluğu düşürebileceğini gösterir. Yeni bir modelin büyük window'unun retrieval'ı gereksiz kıldığı söylenen bir okur, long-context sayfasının maliyet tablosu ve karar haritasıyla başlayabilir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm, [Bir Sistem Bileşeni Olarak LLM'in Anatomisi](/ai-systems-architecture/tr/foundations/ai-component-model/llm-anatomy/) sayfasını varsayar. Model Stratejisi kısmından [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/), bir açığın context'te kapatılıp kapatılmayacağına karar verir; cevap prompt ya da index olduğunda işi bu bölüm devralır. [Reasoning Model'ler ve Test-Time Compute](/ai-systems-architecture/tr/model-strategy/model-landscape/reasoning-models/), output rezervinin karşılaması gereken gizli reasoning token'larını ve prosedürel örneklerin bu modellere neden zarar verebileceğini açıklar; [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) ise pinned içeriği tek başına route'un bütçesini aşan bir isteğin gideceği yerdir. Yardımcı el kitabının iki sayfası bölümün genel mekaniğinin altında yatar: [Yük Atma: Hangi İstekler Düşürülür ve Nasıl](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/load-shedding/), önce en düşük öncelikli context'i düşürmenin arkasındaki ilkedir; [Önbellek Geçersizleştirme: TTL, Olay Tabanlı ve Versiyonlu Anahtarlar](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) ise cache'lenen bir korpusu kararlıdan değişkene doğru sıralamanın arkasındaki analizdir.
+
+Sonraki bölüm, [Production'da Güvenilir Prompting](/ai-systems-architecture/tr/context-engineering/production-prompting/), burada tasarlanan yapıyı işletilen artifact'lara dönüştürür. [Prompt Yazımı: Yazılım Artefaktı Olarak Prompt'lar](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-authoring/) bu bölümün tanımladığı katmanları versiyonlar ve test eder; [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) mümkün olduğunda format örneklerinin yerine şema kısıtlarını koyar; [Konuşma Context'ini Yönetmek](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/) assembler'ın tetiklediği summarization ve truncation'ın sahibidir; [Prompt Caching: Yapı, Kazanım ve Geçersizleşme](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) ise buradaki her sayfanın önerdiği kararlı prefix'i fiyatlandırır. Retrieval yolu [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) ile başlar; bir kanıt bütçesini neyin dolduracağına karar veren sıralama kalitesi ise [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasındadır. Her sayfanın dayandığı taramalar ve ablation'lar, [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulan route eval setine karşı çalışır. Uzun bir input'un latency bedeli [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasında, parasal bedeli [Token Ekonomisi](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/) sayfasında, örnek havuzlarına ve korpuslara yönelik saldırılar ise [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında açıklanır.
