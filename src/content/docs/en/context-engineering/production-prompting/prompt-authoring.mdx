@@ -1,3 +1,258 @@
 ---
 title: "Prompt Authoring: Prompts as Software Artifacts"
+description: How to package a prompt with its model binding, typed inputs, and output contract, write testable rules, render deterministically, and gate edits.
+lastUpdated: 2026-12-09
 ---
+
+A production prompt is source code for an interpreter you do not control. Its text is executed by a model whose weights, serving stack, and sampling behavior belong to someone else, and the same text produces a different distribution of outputs when any of those change. Treating the prompt as a software artifact means giving it what other source code already has: a defined unit of change, an identity, a typed interface for its inputs, a declared contract for its outputs, tests that run before a change ships, a reviewer who sees what the change does rather than only what it says, and an owner. Prompt authoring is the discipline of producing that artifact.
+
+Without it, prompts decay in a recognizable way. Each production complaint adds one more sentence. A copy of the prompt is pasted into a second service and diverges. Someone edits the live prompt in a vendor console to fix an urgent case, and nobody can say afterwards which text produced last Tuesday's answers. A model upgrade arrives and the team discovers that half the instructions were tuned to the quirks of the old model. None of these produces an error. The responses stay well formed; their quality and their compliance with policy drift.
+
+The core trade-off is iteration speed against change safety. A prompt edited freely in a console can be improved in minutes by the domain expert who understands the task best, and every edit is an unreviewed production change to a component whose behavior cannot be predicted from a text diff. A prompt that is versioned, linted, evaluated, and reviewed changes more slowly and costs eval runs on every edit, and in exchange each change has a known effect on measured behavior and can be traced, reverted, and audited. A second trade-off sits inside the first: the more of the prompt's behavior is pinned down by structure (typed variables, schemas, rule identifiers), the more testable it becomes, and the more machinery an author must learn before writing a sentence.
+
+## What a Prompt Artifact Contains
+
+The text alone is not the unit of change, because the text does not determine the behavior. Behavior is a function of at least four things: the template text, the values rendered into it, the model snapshot that executes it, and the sampling parameters. A change to any of them is a behavior change, and an artifact that versions only the text lets the other three move without a version bump. The unit to version is therefore a package that binds them, together with the two interfaces through which the prompt touches the rest of the system: the variables it accepts and the output it promises.
+
+```mermaid
+flowchart LR
+    subgraph PKG["Prompt package, one immutable version"]
+        T["Template text and partials"]
+        V["Input schema: typed variables"]
+        M["Model binding: pinned id and params"]
+        O["Output contract: schema and parser version"]
+        E["Static examples"]
+        S["Eval suite reference and rule ids"]
+    end
+    C["Calling service"] -->|"typed inputs"| V
+    O -->|"parsed result"| P["Downstream parser and consumers"]
+    S -.->|"gates every change"| PKG
+```
+*The prompt package. Two interfaces face the rest of the system: typed inputs from callers and a declared output contract toward parsers. Everything inside changes together under one version.*
+
+The diagram is drawn around the two boundaries because those are where a prompt edit breaks code that nobody reviewed. A renamed variable breaks every caller that still passes the old name. A changed output field breaks every parser that reads it. Inside the box, the model binding is listed as a peer of the text, not as deployment configuration, because a prompt tuned on one model is a different program on another; [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) covers what a migration costs. Static examples belong in the package for the same reason: they are part of the behavior specification, as [Few-Shot Prompting and Example Selection](/ai-systems-architecture/en/context-engineering/context-design/few-shot-example-selection/) explains. The eval suite reference closes the loop: the artifact declares which tests define "still works".
+
+The model binding must name an identifier that does not move. Providers differ in what their identifiers promise, so the guarantee has to be read per provider. Anthropic's model documentation (as of December 2026) states that each model ID identifies a pinned version whose weights and configuration are not updated, that dateless IDs from the Claude 4.6 generation onward are snapshots rather than aliases, and that some earlier models also had convenience aliases that pointed to the most recent dated snapshot. The same page adds a caveat that matters for authoring: the serving infrastructure around a fixed model, such as routing, safety classifiers, and sampling logic, can change and occasionally produces minor observable differences. A pinned identifier reduces drift; it does not eliminate it, which is why the eval suite runs on a schedule and not only on edits.
+
+```yaml
+# prompts/support-answer/prompt.yaml (illustrative layout, not a product format)
+id: support-answer
+version: 3.4.0                    # semver over the three compatibility axes
+owner: team-support-ai
+model:
+  id: example-model-2026-10       # pinned snapshot id, never a moving alias
+  params: { temperature: 0.2, max_output_tokens: 800 }
+inputs:                           # typed interface; rendering fails on a missing key
+  question:  { type: string, max_tokens: 600, trust: untrusted }
+  locale:    { type: enum, values: [en, de, tr] }
+  documents: { type: list, item: document_ref, max_items: 12 }
+template: answer.j2               # includes partials/policy.j2 at a pinned version
+output:
+  schema: schemas/answer-v2.json  # read by answer_parser 2.x
+evals:
+  suite: evals/support-answer     # cases tagged with the rule ids in the template
+```
+
+Every field in the manifest is something a reviewer must be able to see change. The `trust` attribute on an input is what lets a linter enforce the placement rules from [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/), such as never rendering an untrusted field into an instruction layer; the rules themselves live on that page. Existing formats make the same move in different shapes. Microsoft's Prompty format (its v2 specification, as of December 2026) puts the model, its options, typed inputs, and tools in YAML frontmatter above a Jinja2 or Mustache template body. Google's Dotprompt puts the model, configuration, an input schema, and an output format and schema in frontmatter, with schemas written in Picoschema, a compact YAML notation that compiles to JSON Schema. What matters is not the format but that text and bindings travel as one versioned file.
+
+Each published version is immutable and identified twice: by a content hash over everything that affects the rendered request, and by a human-readable version. The hash answers "is this the same program", including for changes that a careless author did not bump. The version answers "what kind of change was this", which is what callers and parsers need. The discipline is the one the Distributed Systems Handbook describes for build outputs in [Artifact Management: OCI Registry and Helm Charts](https://gorkemsari.github.io/distributed-systems/en/deployment/gitops-cicd/artifact-management/): build once, never overwrite a published version, and promote the same artifact through environments.
+
+### Three Axes of Compatibility
+
+Semantic versioning for code has one axis, the API. A prompt has three, and a change can break one while leaving the others intact. The input interface is a schema shared with callers, and it evolves under the same rules as any message schema: adding an optional field with a default is compatible, renaming or removing one is not, as in [Schema Evolution and Schema Registry](https://gorkemsari.github.io/distributed-systems/en/communication/async-messaging/schema-evolution-registry/). The output contract is a schema shared with consumers, and it is best protected the way service contracts are, with consumer-driven tests as in [Consumer-Driven Contract Testing (Pact)](https://gorkemsari.github.io/distributed-systems/en/communication/api-gateway/contract-testing/); how the output is constrained to the schema at generation time is covered in [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/). The third axis has no classical equivalent: behavior. A one-word edit with identical interfaces can change which answers the model gives.
+
+| Change | Axis | Breaks | Version bump | Required evidence before merge |
+|---|---|---|---|---|
+| Rename or remove an input variable | Input | Callers passing the old name | Major | Caller inventory; render test with every caller's fixture |
+| Add optional input with default | Input | Nothing, if the default renders sensibly | Minor | Render snapshot with and without the field |
+| Rename, remove, or retype an output field | Output | Parsers and downstream consumers | Major | Consumer contract tests; parser version bump |
+| Reword a rule, add or remove an instruction | Behavior | Quality on some slice, possibly unseen | Minor | Paired eval delta per rule, no rule below its floor |
+| Change model id or sampling parameters | Behavior | Everything tuned to the old model | Major | Full suite plus format-sensitivity check |
+| Edit a shared partial | Behavior, every dependent | Every prompt that includes it | Minor in each dependent | Eval of every dependent prompt, not only the one being fixed |
+
+Behavior changes are never patch-level: the only change guaranteed to be behavior-neutral is one that leaves the rendered bytes identical, which is checkable by hash. Whitespace, punctuation, and reordering all change the token sequence and can change outputs; the format-sensitivity evidence for this is summarized in [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/).
+
+## Writing Instructions That Can Be Reviewed and Tested
+
+An instruction in a production prompt is a requirement, and it should be written so that a test can check it and a reviewer can see when it changed. Three habits do most of the work. Each rule is atomic: one behavior per rule, so that an eval case can say which rule it exercises. Each rule has a stable identifier that does not change when the wording does, so that adherence can be reported per rule over time and a diff can say "R2 reworded" rather than "paragraph 3 changed". And each rule that is not self-evident carries its reason.
+
+```text
+<task version="support-answer 3.4.0">
+[R1] Answer only from the documents in <documents>. If they do not
+     contain the answer, say so and offer to open a ticket.
+     Why: answers are shown to customers as company statements.
+[R2] Quote amounts, dates, and fees exactly as written in the source.
+     Why: downstream billing checks compare them literally.
+[R3] Write in the language given by the locale field, formal register.
+[R4] Return JSON matching the answer schema. Put the ids of the
+     documents you used in "sources".
+</task>
+```
+
+The identifiers are for the humans and tools around the prompt more than for the model. Eval cases are tagged with the rule they test, so a regression report reads "R2 adherence fell from 98% to 91%" instead of "score fell 1.2 points". The reason lines serve the model: Anthropic's prompting documentation (as of December 2026) states that giving the context or motivation behind an instruction helps the model produce more targeted responses and generalize from the explanation, and recommends saying what to do rather than what not to do. A rule with a reason also survives review better, because the next author can tell whether the reason still holds before deleting the rule.
+
+Two forces work against this structure over time. The first is patch accretion. Every incident adds a rule, almost none are removed, and the prompt grows into a list of special cases. The cost is not only tokens. Instructions compete: Jaroslawicz et al. (*How Many Instructions Can LLMs Follow at Once?*, arXiv 2025) measured 20 models on up to 500 simultaneous keyword-inclusion instructions and found that even the best models reached only about 68% adherence at that density, with a bias toward instructions that appear earlier. Production prompts are far below 500 rules and the task is synthetic, so the number does not transfer; the direction does. Each added rule can lower adherence to the existing ones, which is why every rule addition is evaluated against the whole suite and why rules are periodically pruned by ablation: remove a rule, rerun its tagged cases, and delete it if nothing changes.
+
+The second force is contradiction. Rules added months apart by different authors conflict at their edges ("be concise" against "always explain the fee breakdown"), and the model resolves the conflict differently across runs. OpenAI's GPT-5 prompting guide states that contradictory or vague instructions can be more damaging to GPT-5 than to other models because it spends reasoning tokens trying to reconcile them; for reasoning models a contradiction costs latency and money as well as consistency. Contradictions between layers with different owners are resolved in code before rendering, as described in [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/). Contradictions inside one author's text are a review concern: the reviewer reads the rule list as a specification and asks, for each new rule, which existing rules it can conflict with and which eval case covers the boundary.
+
+Wording is also coupled to its model. Anthropic's documentation (as of December 2026) notes that its more recent models are more responsive to the system prompt, so emphatic phrasing written for older models, such as capitalized "CRITICAL: you MUST", can now cause a tool or behavior to trigger too often, and it suggests plain conditional wording instead. Emphasis that compensated for an older model's inattention over-steers a newer one, which is why the model binding is part of the artifact.
+
+:::tip[Write the eval case in the same change as the rule]
+A rule without a tagged eval case is a rule nobody will notice losing. Require that every pull request adding or rewording a rule also adds or updates at least one case that fails without the rule. The case documents the intent better than the rule text does, and it lets the next author prune or reword the rule with evidence instead of fear.
+:::
+
+## From Source to Rendered Bytes: Templates, Composition, and Lint
+
+The model never sees the template. It sees the bytes the renderer produces, so the rendered request is the real artifact under test, and rendering must be deterministic: the same package version and the same inputs must produce byte-identical output on every host and in every environment. Three sources of nondeterminism are common. Locale-dependent formatting turns `49.90` into `49,90` on a server with a different default locale. Unordered collections render documents or tenant settings in a different order per process. And template whitespace handling adds or removes newlines depending on engine configuration. Each one changes the token sequence, which can change outputs, defeats the stable prefix that [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/) depends on, and makes a test that passed in CI unrepresentative of production.
+
+Template engines also fail open by default. In Jinja2, an undefined variable renders as an empty string unless the environment is configured with `StrictUndefined`, which raises an error instead. A caller that passes `customer_locale` to a template expecting `locale` produces a prompt with an empty language field and no exception; the model fills the gap with its own default. The fix is the typed input schema from the package: the renderer validates inputs against it before rendering, rejects missing or extra keys, enforces per-field length limits, and renders with strict undefined handling as a second line.
+
+:::danger[An empty variable is silent corruption]
+When a policy fragment, a customer's entitlements, or the document list renders as an empty string, the request still succeeds and the response still looks plausible. The model answers without the constraint it was supposed to obey. Fail the render on any missing or empty required input, and alert on render failures per route; never let a template engine substitute an empty value for a required field.
+:::
+
+Composition is where prompt codebases acquire their largest risk. Shared partials, a policy block or a tone guide included by many prompts, remove copy-paste drift, which is a real failure: a fix applied to one of five pasted copies leaves four routes with the old behavior. But a partial converts one edit into N behavior changes, and the author of the edit usually evaluates only the prompt they were fixing.
+
+```mermaid
+flowchart TD
+    PP["partials/policy.j2 edited"] --> A["support-answer"]
+    PP --> B["email-draft"]
+    PP --> C["refund-agent"]
+    PP --> D["chat-summary"]
+    A --> EA["eval: support-answer suite"]
+    B --> EB["eval: email-draft suite"]
+    C --> EC["eval: refund-agent suite"]
+    D --> ED["eval: chat-summary suite"]
+    EA --> G{"all dependents pass?"}
+    EB --> G
+    EC --> G
+    ED --> G
+    G -->|"yes"| R["publish new partial version"]
+    G -->|"no"| X["block merge, report failing rules"]
+```
+*Blast radius of a shared partial. The dependency graph decides which suites a change must pass; the author's intended route is only one of them.*
+
+The diagram is the build graph of a prompt repository. The tooling must know, for every partial, which prompts include it, and a change to the partial triggers the eval suite of every dependent, exactly as a change to a shared library triggers the tests of its dependents. The alternative, for partials with many dependents whose owners differ, is to version the partial and let each prompt pin a version, so an edit reaches a dependent only when its owner bumps the pin and runs its own suite. Pinning trades propagation speed for isolation; a security fix to a policy partial then needs a coordinated bump across owners, which the dependency graph makes visible.
+
+Templates should stay logic-light. Conditionals that select whole sections ("if tenant has refunds enabled, include the refund rules") multiply the number of distinct prompts the suite must cover: four independent conditionals produce 16 renderings, and the eval set rarely covers each. When a template needs branching, the branching belongs in renderer code that selects among a few named variants, each with its own fixtures and eval coverage.
+
+A linter runs before any model call and catches the defects that need no model to detect:
+
+- a variable used in the template but absent from the input schema, or declared but never used;
+- an untrusted input rendered into an instruction layer;
+- a rendered token count above the route's budget for the largest fixture;
+- a rule identifier that is duplicated, or that has no tagged eval case;
+- secrets, internal hostnames, or credentials in template text;
+- a model binding that names a moving alias instead of a pinned identifier.
+
+Lint is cheap enough to run in the editor. The budget check uses the route's budget from [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/); the secrets rule follows [Secrets and Credentials in Context](/ai-systems-architecture/en/security/defenses/secrets-in-context/).
+
+Some systems go further and treat the prompt text itself as a build output. DSPy (Khattab et al., ICLR 2024) has the author declare a module's input and output signature and a metric, and an optimizer generates instructions and selects demonstrations against a training set. The artifact the team owns is then the signature, the metric, and the data; the generated prompt is compiled output, and it must be versioned and evaluated like a binary, because recompiling against a new model or new data produces a different program.
+
+## Testing a Prompt Change Before It Ships
+
+A prompt change passes four layers of tests, ordered by cost. The first two need no model. Lint checks the source. Render tests render every fixture and compare the output with a stored snapshot, so the reviewer sees the exact bytes that changed, including the side effects of a partial or whitespace edit. The third layer is contract tests on the output: recorded or freshly generated outputs are run through the real downstream parser to prove the output contract still holds; the mechanics of replay and mocks are in [The Deterministic Test Layer](/ai-systems-architecture/en/evaluation/testing-foundations/deterministic-tests/). The fourth layer is the behavioral eval: the candidate and the current version both run on the route's eval cases, and the comparison, per rule and in aggregate, decides the merge.
+
+```mermaid
+flowchart LR
+    ED["Edit template or binding"] --> L["Lint: schema, trust, budget, secrets"]
+    L --> RS["Render all fixtures, diff snapshots"]
+    RS --> CT["Contract tests: real parser on outputs"]
+    CT --> EV["Paired eval vs current version"]
+    EV --> RV["Review: rendered diff, rule deltas, token delta"]
+    RV --> PB["Publish immutable version and hash"]
+    PB --> RO["Rollout via change management"]
+    L -.->|"fail"| ED
+    CT -.->|"fail"| ED
+    EV -.->|"rule below floor"| ED
+```
+*The authoring pipeline for one change. The cheap deterministic stages run first so that expensive eval runs are spent only on changes that are well formed.*
+
+The order matters for signal as well as cost: a change that breaks the parser would also score badly in the eval, which would report a quality drop and hide the cause. The review step comes after the evidence exists, so the reviewer reads the rendered diff, the per-rule eval deltas, and the change in input tokens per request instead of reasoning about the effect of a wording change from the text alone. Publishing is separated from rollout: the pipeline produces an immutable version, and how that version reaches traffic, by flag, canary, or label move, is the subject of [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/). How suites are run as gates in CI, with thresholds and flake handling, is covered in [Evals in CI/CD](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/), and how the cases are built in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). What belongs on this page is the question an author faces first: is my suite able to see the effect of my edit at all?
+
+### Worked Example: Can 400 Cases See a 3-Point Regression?
+
+Assume, for illustration, a support route whose current prompt passes 92% of a 400-case suite, and a candidate edit that truly lowers the pass rate to 89%. The question is whether the suite detects the 3-point drop.
+
+Compared as two independent scores, it does not. The standard error of a pass rate of 0.92 on 400 cases is the square root of 0.92 times 0.08 divided by 400, about 1.36 points; for 0.89 it is about 1.56 points. The standard error of their difference is the square root of the sum of squares, about 2.07 points. A 3-point drop is 1.45 standard errors, below the 1.96 needed for 95% confidence. To detect a drop with 80% power, the drop must be roughly 2.8 standard errors, about 5.8 points. A suite of this size, read as two independent scores, cannot see a 3-point regression on most runs.
+
+```mermaid
+xychart-beta
+    title "Minimum detectable drop, unpaired, base pass rate 92 pct"
+    x-axis "Eval cases" [100, 200, 400, 800, 1600, 3200]
+    y-axis "Drop in points" 0 --> 12
+    line [10.7, 7.6, 5.4, 3.8, 2.7, 1.9]
+```
+*Approximate drop detectable with 80% power at 95% confidence when two prompt versions are scored as independent samples. Halving the detectable drop needs four times the cases.*
+
+Growing the suite is an expensive way to gain sensitivity: going from 5.4 to 2.7 points needs 1,600 cases instead of 400. The cheaper lever is pairing. Both versions run on the same 400 cases, and only the cases whose outcome differs between versions carry information. Suppose 24 cases are discordant: 18 pass under the current version and fail under the candidate, 6 the reverse. The net is 12 cases, the same 3 points. McNemar's test on the discordant pairs gives a statistic of 18 minus 6 divided by the square root of 24, about 2.45, which is significant at 95%. The same 400 cases detect the regression once the comparison is paired, because the variation between cases, which dominates the unpaired standard error, cancels out.
+
+Sampling noise must be measured before the result is trusted. Running the current version against itself twice yields its own discordant cases, for example 10 cases that flip between runs at temperature 0.2. That is the noise floor; a candidate's discordance must be read against it. Running each case three times and scoring by majority reduces the flips, at three times the cost.
+
+The cost is small next to the engineering time an edit takes. Assume an average of 3,500 input tokens and 350 output tokens per call, and illustrative prices of 3 USD per million input tokens and 15 USD per million output tokens. Two versions, 400 cases, three samples each is 2,400 calls: 8.4 million input tokens cost 25.20 USD and 840,000 output tokens cost 12.60 USD, 37.80 USD per comparison. Reusing the current version's stored results when neither its package hash nor the model binding changed halves that to about 18.90 USD. At a concurrency of 20 and 5 seconds per call, the run takes about 10 minutes. LLM-judge scoring, where rules cannot be checked deterministically, adds its own calls; R2 and R4 in the example above are checkable by code and need no judge.
+
+:::caution[A suite tuned against becomes a training set]
+When authors iterate on wording until the suite passes, the prompt starts to fit the specific cases rather than the task: the suite score rises while production quality does not. Keep a held-out slice that authors cannot see during iteration, score it only at merge, and refresh it from production samples. A growing gap between the visible suite and the held-out slice is the signal that the prompt is overfitting.
+:::
+
+## Failure Modes and Operations
+
+Prompt artifact failures are change failures: the system serves a different program than the team believes, or the right program with consequences nobody evaluated.
+
+```mermaid
+timeline
+    title Shared policy partial edited to fix one route
+    Day 1 1000 : Author shortens refund wording in partials/policy.j2
+               : Only the chat route suite runs and passes, PR merged
+    Day 1 1100 : Release ships the partial to all 9 prompts that include it
+    Day 1 to 4 : Email-draft route stops mentioning the verification step
+               : JSON valid, latency normal, no errors
+    Day 5 0900 : Weekly human review flags 4 of 50 sampled drafts
+    Day 5 1500 : Rollback via previous partial version
+               : Dependent-suite gate added for partial edits
+```
+*An illustrative incident. The edit was correct for the route its author tested and wrong for a route that shared the partial.*
+
+The timeline has the shape of most prompt incidents: a local change, a local test, a global effect, and slow human detection. Prevention is the dependency-driven gate shown earlier. Faster detection is operational: every request's trace carries the package version and hash, so the quality dashboard can be cut by prompt version and the drop on the email route can be correlated with the partial's release within hours. The span attributes and their conventions are covered in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/). Recovery is a version move, not an edit: the previous immutable version is still published, so rollback is moving a pointer back, which takes minutes and does not require anyone to recall the old wording.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Patch accretion | Each incident adds a rule, none are removed | Adherence to older rules slowly falls; prompt grows | Per-rule adherence trend; rule count and prompt tokens per version | Ablation pruning; one tagged eval case per rule |
+| Silent empty variable | Caller passes a renamed or missing field | Answers ignore a constraint; no error | Render validation failures; empty-field rate per input | Typed input schema; strict undefined; fail the request |
+| Copy-paste fork drift | Prompt duplicated into another service | Fix lands in one copy; routes diverge | Near-duplicate detection across prompt sources | Single package consumed by both, or a shared partial |
+| Partial fan-out | Shared partial edited for one route | Regression on a route nobody tested | Quality by package version per route | Dependent-suite gate; per-prompt partial pins |
+| Model drift under a fixed prompt | Moving alias updated, or serving changes under a pinned id | Quality shift with no prompt change | Scheduled eval of current production version; alerts on unchanged-hash score changes | Pinned ids; scheduled suite; migration as a major version |
+| Output contract break | Edit changes field names or format | Parser errors, or silent misparse into defaults | Parse failure rate; contract tests on recorded outputs | Output schema in the package; consumer contract tests; major bump |
+| Unreviewed hot edit | Prompt changed directly in a console or registry UI | Behavior change with no merge record | Registry audit log diffed against the repository; unknown hashes in traces | Publish only from the pipeline; console edits create drafts |
+| Render drift between environments | Locale, ordering, or whitespace differs per host | Tests pass but production differs; cache hit rate falls | Hash of rendered fixtures compared across environments | Fixed locale and ordering in the renderer; render hash in traces |
+| Suite overfitting | Wording iterated against visible cases | Suite score up, production quality flat | Visible-versus-held-out gap | Held-out slice; periodic refresh from production |
+
+The model-drift row needs a specific operational habit. When the prompt has not changed, nobody runs its suite, so a provider-side change or a moving alias goes unnoticed until users report it. Running the current production version of each prompt against its suite on a schedule, daily for high-stakes routes, turns "the model changed under us" from a suspicion into a dated measurement. The unchanged-hash alert is the key signal: a score change on a package whose hash did not change can only come from the model, the serving stack, or the inputs.
+
+## Choosing Where Prompts Live and How Much Process They Need
+
+The location of the source of truth decides who can change a prompt and how changes reach production. Three patterns are common, and large organizations usually run more than one.
+
+| Pattern | Source of truth | Who edits | Release path | When to prefer |
+|---|---|---|---|---|
+| Prompts in the application repository | Files next to the code that calls them | Engineers, through pull requests | Deployed with the service | Prompt changes are coupled to code changes; few non-engineer authors; strict audit needs |
+| Prompts in a registry | Versioned entries fetched at runtime | Engineers and domain experts, through a UI or API | Label or pointer move, independent of deploys | Many prompts edited by domain experts; frequent wording iteration; per-tenant variants |
+| Compiled prompts | Signatures, metrics, and data; text is generated | Engineers owning the optimizer pipeline | Recompile, evaluate, publish like a build output | Tasks with a clear metric and training data; frequent model changes that require retuning |
+
+A registry decouples prompt releases from service deploys, which is its value and its risk. Langfuse's prompt management, for example (as of December 2026), assigns each new version an automatic version number, serves the version labeled `production` when no label is requested, maintains a `latest` label pointing to the newest version, and supports rollback by moving the `production` label back to an earlier version. Moving a label is a production change made without a deploy, so the pipeline above has to govern label moves too: a label may only move to a version that passed the gates, and every move is logged with its author. How a registry stores, caches, and serves versions is the subject of [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/).
+
+Review needs material that a text diff does not provide. A reviewer approving a prompt change should see the rendered diff for representative fixtures, the per-rule eval deltas against the current version with the noise floor, the change in input tokens per request and therefore in cost, and whether the stable cacheable prefix changed. Ownership follows authority: the policy partial is owned and approved by the team accountable for policy, the task template by the product team, in the same way as code-owner rules in a repository. An edit to an instruction layer changes the behavior of every request on the route, so edit rights are privileged access; they are granted by role, logged, and reviewed like production configuration. The prompt is not a secret, since any user may be able to extract it, which is why credentials never belong in it, and the injection surface is in the data it renders rather than in its authorship; those concerns are covered in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/). In regulated settings the package version and hash recorded on each request are the evidence of which instructions governed a given decision, which is what [Model Risk Management for LLM Systems](/ai-systems-architecture/en/governance/risk-management/model-risk-management/) requires an institution to be able to show.
+
+Treat a prompt as a full artifact, with package, typed inputs, output contract, rule identifiers, paired eval gate, and controlled release, when its output reaches customers, triggers actions, feeds a parser, or is subject to audit, and when more than one person edits it. Use a registry when domain experts are the main authors and iteration is frequent, but only with publishing restricted to the pipeline. Use compiled prompts when the task has a reliable automatic metric and enough labeled data, and the team is prepared to treat the generated text as a binary it does not hand-edit.
+
+Do not build this machinery for exploration. A prototype whose prompt changes ten times an hour needs a notebook and a handful of cases, not a pipeline; the point at which it must acquire one is the point it becomes a dependency of anything else, as discussed in [From Demo to Production](/ai-systems-architecture/en/foundations/failure-and-fit/demo-to-production/). Do not let a registry UI become a way to edit production without evaluation; a registry without gates turns the most frequent change in an AI system into the least controlled one. Do not invent a private prompt language with inheritance and conditionals; when a template needs logic, the logic belongs in tested renderer code. And do not treat a passing suite as proof of quality on traffic it does not represent; online comparison, as in [Online Experimentation](/ai-systems-architecture/en/evaluation/evals-in-delivery/online-experimentation/), measures what the suite cannot.
+
+Two adjacent topics are easily confused with this one. How a prompt is structured into layers with owners and trust levels is [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/); this page covers how each layer's source is written, packaged, and tested. How a published version reaches traffic is change management, linked above.
+
+## Further Reading
+
+- Daniel Jaroslawicz, Brendan Whiting, Parth Shah, and Karime Maamari, *How Many Instructions Can LLMs Follow at Once?*, arXiv:2507.11538, 2025.
+- Omar Khattab et al., *DSPy: Compiling Declarative Language Model Calls into Self-Improving Pipelines*, ICLR, 2024.
+- Anthropic, *Prompting best practices* and *Model IDs and versioning*, Claude Platform documentation.
+- OpenAI, *GPT-5 prompting guide*, OpenAI Cookbook.
+- Google, *Dotprompt* reference (frontmatter and Picoschema), and Microsoft, *Prompty* specification, project documentation.

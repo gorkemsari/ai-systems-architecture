@@ -1,3 +1,258 @@
 ---
 title: "Prompt Yazımı: Yazılım Artefaktı Olarak Prompt'lar"
+description: Bir prompt'un model bağı, tipli girdileri ve çıktı sözleşmesiyle paketlenmesi, test edilebilir kural yazımı, deterministik render ve değişiklik kapıları.
+lastUpdated: 2026-12-09
 ---
+
+Production'daki bir prompt, kontrolünüzde olmayan bir yorumlayıcı için yazılmış kaynak koddur. Metni, ağırlıkları, serving altyapısı ve sampling davranışı başkasına ait bir model tarafından çalıştırılır; bunlardan herhangi biri değiştiğinde aynı metin farklı bir çıktı dağılımı üretir. Prompt'u bir yazılım artefaktı olarak ele almak, ona diğer kaynak kodun zaten sahip olduğu şeyleri vermek demektir: tanımlı bir değişiklik birimi, bir kimlik, girdileri için tipli bir arayüz, çıktıları için beyan edilmiş bir sözleşme, değişiklik yayına çıkmadan önce çalışan testler, değişikliğin yalnızca ne dediğini değil ne yaptığını gören bir reviewer ve bir sahip. Prompt yazımı, bu artefaktı üretme disiplinidir.
+
+Bu disiplin olmadığında prompt'lar tanıdık bir biçimde çürür. Her production şikayeti bir cümle daha ekler. Prompt'un bir kopyası ikinci bir servise yapıştırılır ve ayrışır. Biri acil bir vakayı düzeltmek için canlı prompt'u bir vendor konsolunda düzenler ve sonrasında geçen salının cevaplarını hangi metnin ürettiğini kimse söyleyemez. Bir model yükseltmesi gelir ve ekip, talimatların yarısının eski modelin tuhaflıklarına göre ayarlandığını keşfeder. Bunların hiçbiri hata üretmez. Yanıtlar iyi biçimli kalır; kaliteleri ve politikaya uyumları kayar.
+
+Temel trade-off, iterasyon hızı ile değişiklik güvenliği arasındadır. Bir konsolda serbestçe düzenlenen prompt, görevi en iyi anlayan alan uzmanı tarafından dakikalar içinde iyileştirilebilir; ama her düzenleme, davranışı bir metin diff'inden öngörülemeyen bir bileşende review edilmemiş bir production değişikliğidir. Versiyonlanan, lint'ten geçen, değerlendirilen ve review edilen bir prompt daha yavaş değişir ve her düzenlemede eval çalıştırma maliyeti getirir; karşılığında her değişikliğin ölçülen davranış üzerindeki etkisi bilinir, değişiklik izlenebilir, geri alınabilir ve denetlenebilir. İlkinin içinde ikinci bir trade-off vardır: prompt'un davranışının ne kadarı yapıyla (tipli değişkenler, şemalar, kural kimlikleri) sabitlenirse prompt o kadar test edilebilir olur ve yazarın tek bir cümle yazmadan önce öğrenmesi gereken mekanizma da o kadar artar.
+
+## Bir Prompt Artefaktının İçeriği
+
+Değişiklik birimi metnin kendisi değildir, çünkü davranışı metin belirlemez. Davranış en az dört şeyin fonksiyonudur: template metni, içine render edilen değerler, onu çalıştıran model snapshot'ı ve sampling parametreleri. Bunlardan herhangi birindeki değişiklik bir davranış değişikliğidir; yalnızca metni versiyonlayan bir artefakt, diğer üçünün versiyon artırılmadan hareket etmesine izin verir. Bu nedenle versiyonlanacak birim, bunları birbirine bağlayan bir pakettir; prompt'un sistemin geri kalanına dokunduğu iki arayüzü de bu pakete dahildir: kabul ettiği değişkenler ve vaat ettiği çıktı.
+
+```mermaid
+flowchart LR
+    subgraph PKG["Prompt package, one immutable version"]
+        T["Template text and partials"]
+        V["Input schema: typed variables"]
+        M["Model binding: pinned id and params"]
+        O["Output contract: schema and parser version"]
+        E["Static examples"]
+        S["Eval suite reference and rule ids"]
+    end
+    C["Calling service"] -->|"typed inputs"| V
+    O -->|"parsed result"| P["Downstream parser and consumers"]
+    S -.->|"gates every change"| PKG
+```
+*Prompt paketi. Sistemin geri kalanına iki arayüz bakar: çağıranlardan gelen tipli girdiler ve parser'lara yönelik beyan edilmiş bir çıktı sözleşmesi. Kutunun içindeki her şey tek bir versiyon altında birlikte değişir.*
+
+Diyagram iki sınırın etrafına çizilmiştir, çünkü bir prompt düzenlemesi kimsenin review etmediği kodu tam bu noktalarda bozar. Yeniden adlandırılan bir değişken, hâlâ eski adı geçen her çağıranı bozar. Değiştirilen bir çıktı alanı, onu okuyan her parser'ı bozar. Kutunun içinde model bağı, bir deployment konfigürasyonu olarak değil, metnin eşi olarak yer alır; çünkü bir modelde ayarlanmış prompt başka bir modelde farklı bir programdır. Bir migration'ın maliyeti [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasında ele alınır. Statik örnekler de aynı nedenle pakete aittir: [Few-Shot Prompting ve Örnek Seçimi](/ai-systems-architecture/tr/context-engineering/context-design/few-shot-example-selection/) sayfasında açıklandığı gibi davranış spesifikasyonunun parçasıdırlar. Eval suite referansı döngüyü kapatır: artefakt, "hâlâ çalışıyor" ifadesini hangi testlerin tanımladığını beyan eder.
+
+Model bağı, yerinden oynamayan bir kimliği adlandırmalıdır. Provider'lar kimliklerinin neyi vaat ettiği konusunda farklılaşır, bu yüzden garanti her provider için ayrıca okunmalıdır. Anthropic'in model dokümantasyonu (Aralık 2026 itibarıyla) her model ID'sinin ağırlıkları ve konfigürasyonu güncellenmeyen sabitlenmiş bir versiyonu tanımladığını, Claude 4.6 neslinden itibaren tarihsiz ID'lerin alias değil snapshot olduğunu ve bazı eski modellerin en son tarihli snapshot'ı gösteren kolaylık alias'larına da sahip olduğunu belirtir. Aynı sayfa, prompt yazımı açısından önemli bir uyarı ekler: sabit bir modelin etrafındaki serving altyapısı, yani yönlendirme, güvenlik sınıflandırıcıları ve sampling mantığı değişebilir ve zaman zaman küçük gözlemlenebilir farklar üretir. Sabitlenmiş bir kimlik kaymayı azaltır, ortadan kaldırmaz; eval suite'in yalnızca düzenlemelerde değil, bir takvime göre de çalışmasının sebebi budur.
+
+```yaml
+# prompts/support-answer/prompt.yaml (illustrative layout, not a product format)
+id: support-answer
+version: 3.4.0                    # semver over the three compatibility axes
+owner: team-support-ai
+model:
+  id: example-model-2026-10       # pinned snapshot id, never a moving alias
+  params: { temperature: 0.2, max_output_tokens: 800 }
+inputs:                           # typed interface; rendering fails on a missing key
+  question:  { type: string, max_tokens: 600, trust: untrusted }
+  locale:    { type: enum, values: [en, de, tr] }
+  documents: { type: list, item: document_ref, max_items: 12 }
+template: answer.j2               # includes partials/policy.j2 at a pinned version
+output:
+  schema: schemas/answer-v2.json  # read by answer_parser 2.x
+evals:
+  suite: evals/support-answer     # cases tagged with the rule ids in the template
+```
+
+Manifest'teki her alan, bir reviewer'ın değiştiğini görebilmesi gereken bir şeydir. Bir girdi üzerindeki `trust` özniteliği, bir linter'ın [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasındaki yerleşim kurallarını, örneğin güvenilmeyen bir alanın asla bir talimat katmanına render edilmemesini, zorlamasını sağlar; kuralların kendisi o sayfadadır. Mevcut formatlar aynı hamleyi farklı biçimlerde yapar. Microsoft'un Prompty formatı (v2 spesifikasyonu, Aralık 2026 itibarıyla) modeli, seçeneklerini, tipli girdileri ve tool'ları bir Jinja2 ya da Mustache template gövdesinin üstündeki YAML frontmatter'a koyar. Google'ın Dotprompt'u modeli, konfigürasyonu, bir girdi şemasını ve bir çıktı formatı ile şemasını frontmatter'a koyar; şemalar, JSON Schema'ya derlenen kompakt bir YAML notasyonu olan Picoschema ile yazılır. Önemli olan format değil, metnin ve bağlarının tek bir versiyonlu dosya olarak birlikte taşınmasıdır.
+
+Yayınlanan her versiyon değişmezdir ve iki kez tanımlanır: render edilen isteği etkileyen her şey üzerinden hesaplanan bir içerik hash'i ve insan tarafından okunabilir bir versiyon. Hash "bu aynı program mı" sorusunu, dikkatsiz bir yazarın versiyon artırmadığı değişiklikler için de yanıtlar. Versiyon ise "bu ne tür bir değişiklikti" sorusunu yanıtlar; çağıranların ve parser'ların ihtiyaç duyduğu da budur. Disiplin, Distributed Systems Handbook'un build çıktıları için [Artifact Yönetimi: OCI Registry ve Helm Charts](https://gorkemsari.github.io/distributed-systems/tr/deployment/gitops-cicd/artifact-management/) sayfasında anlattığıyla aynıdır: bir kez build et, yayınlanmış bir versiyonun üzerine asla yazma ve aynı artefaktı ortamlar boyunca terfi ettir.
+
+### Uyumluluğun Üç Ekseni
+
+Kod için semantik versiyonlamanın tek bir ekseni vardır: API. Bir prompt'un üç ekseni vardır ve bir değişiklik birini bozarken diğerlerini sağlam bırakabilir. Girdi arayüzü çağıranlarla paylaşılan bir şemadır ve her mesaj şeması gibi aynı kurallarla evrilir: varsayılan değeri olan isteğe bağlı bir alan eklemek uyumludur, bir alanı yeniden adlandırmak ya da kaldırmak değildir; bkz. [Şema Evrimi ve Schema Registry](https://gorkemsari.github.io/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/). Çıktı sözleşmesi tüketicilerle paylaşılan bir şemadır ve en iyi, servis sözleşmelerinin korunduğu gibi, [Tüketici Güdümlü Sözleşme Testi (Pact)](https://gorkemsari.github.io/distributed-systems/tr/communication/api-gateway/contract-testing/) sayfasındaki tüketici güdümlü testlerle korunur; çıktının üretim anında şemaya nasıl kısıtlandığı [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfasında ele alınır. Üçüncü eksenin klasik bir karşılığı yoktur: davranış. Arayüzleri aynı kalan tek kelimelik bir düzenleme, modelin hangi cevapları verdiğini değiştirebilir.
+
+| Değişiklik | Eksen | Bozduğu şey | Versiyon artışı | Merge öncesi gereken kanıt |
+|---|---|---|---|---|
+| Bir girdi değişkenini yeniden adlandırmak ya da kaldırmak | Girdi | Eski adı geçen çağıranlar | Major | Çağıran envanteri; her çağıranın fixture'ıyla render testi |
+| Varsayılanı olan isteğe bağlı girdi eklemek | Girdi | Varsayılan makul render ediliyorsa hiçbir şey | Minor | Alan varken ve yokken render snapshot'ı |
+| Bir çıktı alanını yeniden adlandırmak, kaldırmak ya da tipini değiştirmek | Çıktı | Parser'lar ve downstream tüketiciler | Major | Tüketici sözleşme testleri; parser versiyon artışı |
+| Bir kuralı yeniden ifade etmek, talimat eklemek ya da çıkarmak | Davranış | Bir dilimde kalite, muhtemelen görülmeyen | Minor | Kural bazında eşleştirilmiş eval farkı, hiçbir kural tabanının altında değil |
+| Model id'sini ya da sampling parametrelerini değiştirmek | Davranış | Eski modele göre ayarlanmış her şey | Major | Tam suite artı format hassasiyeti kontrolü |
+| Paylaşılan bir partial'ı düzenlemek | Davranış, her bağımlı | Onu içeren her prompt | Her bağımlıda minor | Yalnızca düzeltilen prompt'un değil, her bağımlı prompt'un eval'i |
+
+Davranış değişiklikleri asla patch seviyesinde değildir: davranış açısından nötr olduğu garanti edilen tek değişiklik, render edilen byte'ları birebir aynı bırakan değişikliktir ve bu hash ile kontrol edilebilir. Boşluk, noktalama ve yeniden sıralama token dizisini değiştirir ve çıktıları değiştirebilir; buna dair format hassasiyeti kanıtları [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasında özetlenir.
+
+## Review Edilebilir ve Test Edilebilir Talimatlar Yazmak
+
+Production prompt'undaki bir talimat bir gereksinimdir ve bir testin onu kontrol edebileceği, bir reviewer'ın değiştiğini görebileceği biçimde yazılmalıdır. İşin çoğunu üç alışkanlık yapar. Her kural atomiktir: kural başına tek bir davranış; böylece bir eval vakası hangi kuralı sınadığını söyleyebilir. Her kuralın, ifadesi değişse de değişmeyen kararlı bir kimliği vardır; böylece uyum zaman içinde kural bazında raporlanabilir ve bir diff "3. paragraf değişti" yerine "R2 yeniden ifade edildi" diyebilir. Ve kendiliğinden açık olmayan her kural gerekçesini taşır.
+
+```text
+<task version="support-answer 3.4.0">
+[R1] Answer only from the documents in <documents>. If they do not
+     contain the answer, say so and offer to open a ticket.
+     Why: answers are shown to customers as company statements.
+[R2] Quote amounts, dates, and fees exactly as written in the source.
+     Why: downstream billing checks compare them literally.
+[R3] Write in the language given by the locale field, formal register.
+[R4] Return JSON matching the answer schema. Put the ids of the
+     documents you used in "sources".
+</task>
+```
+
+Kimlikler modelden çok prompt'un etrafındaki insanlar ve araçlar içindir. Eval vakaları sınadıkları kuralla etiketlenir; böylece bir regresyon raporu "skor 1,2 puan düştü" yerine "R2 uyumu %98'den %91'e düştü" diye okunur. Gerekçe satırları ise modele hizmet eder: Anthropic'in prompting dokümantasyonu (Aralık 2026 itibarıyla), bir talimatın arkasındaki bağlamı ya da motivasyonu vermenin modelin daha hedefli yanıtlar üretmesine ve açıklamadan genelleme yapmasına yardım ettiğini belirtir ve ne yapılmaması gerektiğini değil ne yapılması gerektiğini söylemeyi önerir. Gerekçesi olan bir kural review'dan da daha iyi sağ çıkar, çünkü bir sonraki yazar kuralı silmeden önce gerekçenin hâlâ geçerli olup olmadığını anlayabilir.
+
+Zaman içinde bu yapıya karşı iki kuvvet çalışır. Birincisi yama birikimidir. Her incident bir kural ekler, neredeyse hiçbiri çıkarılmaz ve prompt özel durumlardan oluşan bir listeye dönüşür. Maliyet yalnızca token değildir. Talimatlar birbiriyle yarışır: Jaroslawicz ve arkadaşları (*How Many Instructions Can LLMs Follow at Once?*, arXiv 2025) 20 modeli 500'e kadar eşzamanlı anahtar kelime ekleme talimatıyla ölçmüş ve en iyi modellerin bile bu yoğunlukta yalnızca yaklaşık %68 uyuma ulaştığını, daha önce gelen talimatlara doğru bir eğilim olduğunu bulmuştur. Production prompt'ları 500 kuralın çok altındadır ve görev sentetiktir, dolayısıyla rakam aktarılamaz; yön ise aktarılır. Eklenen her kural mevcut kurallara uyumu düşürebilir. Her kural eklemesinin tüm suite'e karşı değerlendirilmesinin ve kuralların düzenli olarak ablation ile budanmasının sebebi budur: bir kuralı çıkar, etiketli vakalarını yeniden çalıştır, hiçbir şey değişmiyorsa kuralı sil.
+
+İkinci kuvvet çelişkidir. Farklı yazarların aylar arayla eklediği kurallar kenarlarında çatışır ("kısa ol" ile "ücret dökümünü her zaman açıkla") ve model bu çatışmayı çalıştırmadan çalıştırmaya farklı çözer. OpenAI'ın GPT-5 prompting rehberi, çelişkili ya da belirsiz talimatların GPT-5 için diğer modellere göre daha zararlı olabileceğini, çünkü modelin bunları uzlaştırmaya çalışırken reasoning token harcadığını belirtir; reasoning modellerinde bir çelişki tutarlılığın yanında latency ve para da kaybettirir. Farklı sahiplere ait katmanlar arasındaki çelişkiler, [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasında anlatıldığı gibi render'dan önce kodda çözülür. Tek bir yazarın metni içindeki çelişkiler bir review meselesidir: reviewer kural listesini bir spesifikasyon olarak okur ve her yeni kural için, onun hangi mevcut kurallarla çatışabileceğini ve sınırı hangi eval vakasının kapsadığını sorar.
+
+İfade biçimi de modeline bağlıdır. Anthropic'in dokümantasyonu (Aralık 2026 itibarıyla), daha yeni modellerinin system prompt'a daha duyarlı olduğunu, bu yüzden eski modeller için yazılmış, büyük harfli "CRITICAL: you MUST" gibi vurgulu ifadelerin artık bir tool'un ya da davranışın gereğinden sık tetiklenmesine yol açabileceğini belirtir ve bunun yerine sade, koşullu bir ifade önerir. Eski bir modelin dikkatsizliğini telafi eden vurgu yeni bir modeli fazla yönlendirir; model bağının artefaktın parçası olmasının sebebi budur.
+
+:::tip[Eval vakasını kuralla aynı değişiklikte yazın]
+Etiketli bir eval vakası olmayan kural, kaybolduğunu kimsenin fark etmeyeceği bir kuraldır. Bir kural ekleyen ya da yeniden ifade eden her pull request'in, kural olmadan başarısız olan en az bir vakayı da eklemesini ya da güncellemesini zorunlu kılın. Vaka niyeti kural metninden daha iyi belgeler ve bir sonraki yazarın kuralı korkuyla değil kanıtla budamasını ya da yeniden ifade etmesini sağlar.
+:::
+
+## Kaynaktan Render Edilen Byte'lara: Template, Kompozisyon ve Lint
+
+Model template'i asla görmez. Renderer'ın ürettiği byte'ları görür; dolayısıyla test edilen gerçek artefakt render edilen istektir ve render deterministik olmalıdır: aynı paket versiyonu ve aynı girdiler, her host'ta ve her ortamda byte düzeyinde aynı çıktıyı üretmelidir. Üç determinizm bozucu kaynak yaygındır. Locale'e bağlı biçimlendirme, varsayılan locale'i farklı bir sunucuda `49.90` değerini `49,90` yapar. Sırasız koleksiyonlar dokümanları ya da tenant ayarlarını process'e göre farklı sırada render eder. Template boşluk işleme de engine konfigürasyonuna bağlı olarak satır sonu ekler ya da kaldırır. Her biri token dizisini değiştirir; bu, çıktıları değiştirebilir, [Prompt Caching](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasının dayandığı kararlı prefix'i bozar ve CI'da geçen bir testi production'ı temsil etmez hale getirir.
+
+Template engine'leri varsayılan olarak açık başarısız olur. Jinja2'de tanımsız bir değişken, environment `StrictUndefined` ile yapılandırılmadıkça boş string olarak render edilir; `StrictUndefined` ise hata fırlatır. `locale` bekleyen bir template'e `customer_locale` geçen bir çağıran, dil alanı boş olan bir prompt üretir ve hiçbir exception oluşmaz; boşluğu model kendi varsayılanıyla doldurur. Çözüm paketteki tipli girdi şemasıdır: renderer, render'dan önce girdileri şemaya göre doğrular, eksik ya da fazla key'leri reddeder, alan bazında uzunluk limitlerini uygular ve ikinci bir savunma hattı olarak strict undefined ile render eder.
+
+:::danger[Boş bir değişken sessiz bir bozulmadır]
+Bir politika parçası, bir müşterinin yetkileri ya da doküman listesi boş string olarak render edildiğinde istek yine başarılı olur ve yanıt yine makul görünür. Model, uyması gereken kısıt olmadan yanıt verir. Zorunlu bir girdi eksik ya da boşsa render'ı başarısız kılın ve rota bazında render hatalarında alarm üretin; bir template engine'in zorunlu bir alanın yerine boş değer koymasına asla izin vermeyin.
+:::
+
+Kompozisyon, prompt kod tabanlarının en büyük riski edindiği yerdir. Paylaşılan partial'lar, yani birçok prompt'un içerdiği bir politika bloğu ya da ton rehberi, kopyala-yapıştır ayrışmasını ortadan kaldırır; bu gerçek bir hatadır: yapıştırılmış beş kopyanın birine uygulanan düzeltme dört rotayı eski davranışla bırakır. Ancak bir partial tek bir düzenlemeyi N davranış değişikliğine dönüştürür ve düzenlemeyi yapan yazar genellikle yalnızca düzelttiği prompt'u değerlendirir.
+
+```mermaid
+flowchart TD
+    PP["partials/policy.j2 edited"] --> A["support-answer"]
+    PP --> B["email-draft"]
+    PP --> C["refund-agent"]
+    PP --> D["chat-summary"]
+    A --> EA["eval: support-answer suite"]
+    B --> EB["eval: email-draft suite"]
+    C --> EC["eval: refund-agent suite"]
+    D --> ED["eval: chat-summary suite"]
+    EA --> G{"all dependents pass?"}
+    EB --> G
+    EC --> G
+    ED --> G
+    G -->|"yes"| R["publish new partial version"]
+    G -->|"no"| X["block merge, report failing rules"]
+```
+*Paylaşılan bir partial'ın etki alanı. Bir değişikliğin hangi suite'lerden geçmesi gerektiğine bağımlılık grafiği karar verir; yazarın hedeflediği rota bunlardan yalnızca biridir.*
+
+Diyagram, bir prompt deposunun build grafiğidir. Araçların her partial için onu hangi prompt'ların içerdiğini bilmesi gerekir ve partial'daki bir değişiklik, paylaşılan bir kütüphanedeki değişikliğin bağımlılarının testlerini tetiklemesi gibi, her bağımlının eval suite'ini tetikler. Sahipleri farklı çok sayıda bağımlısı olan partial'lar için alternatif, partial'ı versiyonlamak ve her prompt'un bir versiyonu sabitlemesine izin vermektir; böylece bir düzenleme bir bağımlıya ancak onun sahibi sabitlemeyi artırıp kendi suite'ini çalıştırdığında ulaşır. Sabitleme, yayılma hızını izolasyonla takas eder; bu durumda bir politika partial'ındaki güvenlik düzeltmesi sahipler arasında koordineli bir artış gerektirir ve bağımlılık grafiği bunu görünür kılar.
+
+Template'ler mantık açısından hafif kalmalıdır. Bütün bölümleri seçen koşullar ("tenant'ta iade açıksa iade kurallarını dahil et") suite'in kapsaması gereken farklı prompt sayısını katlar: birbirinden bağımsız dört koşul 16 render üretir ve eval seti nadiren her birini kapsar. Bir template dallanmaya ihtiyaç duyduğunda dallanma, her biri kendi fixture'larına ve eval kapsamına sahip birkaç adlandırılmış varyant arasından seçim yapan renderer koduna aittir.
+
+Bir linter herhangi bir model çağrısından önce çalışır ve tespiti için model gerekmeyen kusurları yakalar:
+
+- template'te kullanılan ama girdi şemasında olmayan ya da beyan edilip hiç kullanılmayan bir değişken;
+- bir talimat katmanına render edilen güvenilmeyen bir girdi;
+- en büyük fixture için rotanın bütçesini aşan render edilmiş token sayısı;
+- yinelenen ya da etiketli eval vakası olmayan bir kural kimliği;
+- template metninde secret'lar, dahili host adları ya da credential'lar;
+- sabitlenmiş bir kimlik yerine hareket eden bir alias'ı adlandıran model bağı.
+
+Lint, editörde çalıştırılacak kadar ucuzdur. Bütçe kontrolü, rotanın [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasındaki bütçesini kullanır; secret kuralı [Context'teki Secret'lar ve Credential'lar](/ai-systems-architecture/tr/security/defenses/secrets-in-context/) sayfasını izler.
+
+Bazı sistemler daha ileri gider ve prompt metninin kendisini bir build çıktısı olarak ele alır. DSPy'da (Khattab ve arkadaşları, ICLR 2024) yazar bir modülün girdi ve çıktı imzasını ve bir metriği beyan eder; bir optimizer da bir eğitim setine karşı talimatlar üretir ve gösterimler seçer. Ekibin sahip olduğu artefakt bu durumda imza, metrik ve veridir; üretilen prompt derlenmiş çıktıdır ve bir binary gibi versiyonlanıp değerlendirilmelidir, çünkü yeni bir modele ya da yeni veriye karşı yeniden derlemek farklı bir program üretir.
+
+## Bir Prompt Değişikliğini Yayına Çıkmadan Önce Test Etmek
+
+Bir prompt değişikliği, maliyete göre sıralanmış dört test katmanından geçer. İlk ikisi model gerektirmez. Lint kaynağı kontrol eder. Render testleri her fixture'ı render eder ve çıktıyı saklanan bir snapshot'la karşılaştırır; böylece reviewer, bir partial ya da boşluk düzenlemesinin yan etkileri dahil, değişen byte'ları birebir görür. Üçüncü katman çıktı üzerindeki sözleşme testleridir: kaydedilmiş ya da yeni üretilmiş çıktılar, çıktı sözleşmesinin hâlâ geçerli olduğunu kanıtlamak için gerçek downstream parser'dan geçirilir; replay ve mock mekaniği [Deterministik Test Katmanı](/ai-systems-architecture/tr/evaluation/testing-foundations/deterministic-tests/) sayfasındadır. Dördüncü katman davranışsal eval'dir: aday ve mevcut versiyon rotanın eval vakaları üzerinde çalışır ve kural bazında ve toplamda yapılan karşılaştırma merge'e karar verir.
+
+```mermaid
+flowchart LR
+    ED["Edit template or binding"] --> L["Lint: schema, trust, budget, secrets"]
+    L --> RS["Render all fixtures, diff snapshots"]
+    RS --> CT["Contract tests: real parser on outputs"]
+    CT --> EV["Paired eval vs current version"]
+    EV --> RV["Review: rendered diff, rule deltas, token delta"]
+    RV --> PB["Publish immutable version and hash"]
+    PB --> RO["Rollout via change management"]
+    L -.->|"fail"| ED
+    CT -.->|"fail"| ED
+    EV -.->|"rule below floor"| ED
+```
+*Tek bir değişiklik için yazım pipeline'ı. Ucuz deterministik aşamalar önce çalışır; böylece pahalı eval çalıştırmaları yalnızca iyi biçimli değişikliklere harcanır.*
+
+Sıra maliyet kadar sinyal açısından da önemlidir: parser'ı bozan bir değişiklik eval'de de kötü skor alırdı, ama eval bunu bir kalite düşüşü olarak raporlar ve sebebi gizlerdi. Review adımı kanıt oluştuktan sonra gelir; böylece reviewer bir ifade değişikliğinin etkisini yalnızca metinden çıkarmaya çalışmak yerine render edilmiş diff'i, kural bazındaki eval farklarını ve istek başına input token değişimini okur. Yayınlama rollout'tan ayrıdır: pipeline değişmez bir versiyon üretir; bu versiyonun trafiğe flag, canary ya da label taşıma yoluyla nasıl ulaştığı [Prompt, Model ve Konfigürasyon için Değişiklik Yönetimi](/ai-systems-architecture/tr/llmops/operations/change-management/) sayfasının konusudur. Suite'lerin eşik ve flake yönetimiyle CI'da kapı olarak nasıl çalıştırıldığı [CI/CD'de Eval](/ai-systems-architecture/tr/evaluation/evals-in-delivery/evals-in-cicd/) sayfasında, vakaların nasıl kurulduğu ise [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında ele alınır. Bu sayfaya ait olan, yazarın ilk karşılaştığı sorudur: suite'im düzenlememin etkisini görebilecek durumda mı?
+
+### Hesaplı Örnek: 400 Vaka 3 Puanlık Bir Regresyonu Görebilir mi?
+
+Örnek olarak, mevcut prompt'u 400 vakalık bir suite'in %92'sini geçen bir destek rotası ve geçme oranını gerçekte %89'a düşüren bir aday düzenleme varsayalım. Soru, suite'in 3 puanlık düşüşü tespit edip edemeyeceğidir.
+
+İki bağımsız skor olarak karşılaştırıldığında edemez. 400 vakada 0,92'lik bir geçme oranının standart hatası, 0,92 çarpı 0,08 bölü 400'ün kareköküdür, yaklaşık 1,36 puan; 0,89 için yaklaşık 1,56 puandır. Farklarının standart hatası, karelerinin toplamının karekökü olarak yaklaşık 2,07 puandır. 3 puanlık düşüş 1,45 standart hataya karşılık gelir; %95 güven için gereken 1,96'nın altındadır. Bir düşüşü %80 güçle tespit etmek için düşüşün kabaca 2,8 standart hata, yani yaklaşık 5,8 puan olması gerekir. Bu büyüklükte bir suite, iki bağımsız skor olarak okunduğunda, çoğu çalıştırmada 3 puanlık bir regresyonu göremez.
+
+```mermaid
+xychart-beta
+    title "Minimum detectable drop, unpaired, base pass rate 92 pct"
+    x-axis "Eval cases" [100, 200, 400, 800, 1600, 3200]
+    y-axis "Drop in points" 0 --> 12
+    line [10.7, 7.6, 5.4, 3.8, 2.7, 1.9]
+```
+*İki prompt versiyonu bağımsız örneklem olarak skorlandığında %95 güven ve %80 güçle tespit edilebilen yaklaşık düşüş. Tespit edilebilir düşüşü yarıya indirmek dört kat vaka gerektirir.*
+
+Suite'i büyütmek hassasiyet kazanmanın pahalı bir yoludur: 5,4 puandan 2,7 puana inmek 400 yerine 1.600 vaka gerektirir. Daha ucuz kaldıraç eşleştirmedir. Her iki versiyon da aynı 400 vaka üzerinde çalışır ve yalnızca sonucu versiyonlar arasında farklı olan vakalar bilgi taşır. 24 vakanın uyumsuz olduğunu varsayalım: 18'i mevcut versiyonda geçip adayda kalıyor, 6'sı tersi. Net fark 12 vaka, yani yine 3 puandır. Uyumsuz çiftler üzerindeki McNemar testi, 18 eksi 6 bölü 24'ün karekökü, yaklaşık 2,45'lik bir istatistik verir ve bu %95 düzeyinde anlamlıdır. Aynı 400 vaka, karşılaştırma eşleştirildiğinde regresyonu tespit eder; çünkü eşleştirilmemiş standart hataya hâkim olan vakalar arası değişkenlik birbirini götürür.
+
+Sonuca güvenmeden önce sampling gürültüsü ölçülmelidir. Mevcut versiyonu kendisine karşı iki kez çalıştırmak kendi uyumsuz vakalarını verir; örneğin 0,2 sıcaklıkta çalıştırmalar arasında yön değiştiren 10 vaka. Bu gürültü tabanıdır; bir adayın uyumsuzluğu buna göre okunmalıdır. Her vakayı üç kez çalıştırıp çoğunluğa göre skorlamak, üç kat maliyetle yön değişimlerini azaltır.
+
+Maliyet, bir düzenlemenin aldığı mühendislik zamanının yanında küçüktür. Çağrı başına ortalama 3.500 input token ve 350 output token ile örnek amaçlı milyon input token başına 3 USD ve milyon output token başına 15 USD fiyat varsayalım. İki versiyon, 400 vaka ve her biri için üç örneklem 2.400 çağrı eder: 8,4 milyon input token 25,20 USD, 840.000 output token 12,60 USD tutar; karşılaştırma başına 37,80 USD. Mevcut versiyonun paket hash'i ve model bağı değişmediğinde saklanan sonuçlarını yeniden kullanmak bunu yaklaşık 18,90 USD'ye indirir. 20 eşzamanlılık ve çağrı başına 5 saniyeyle çalıştırma yaklaşık 10 dakika sürer. Kuralların deterministik olarak kontrol edilemediği yerlerde LLM-judge skorlaması kendi çağrılarını ekler; yukarıdaki örnekte R2 ve R4 kodla kontrol edilebilir ve judge gerektirmez.
+
+:::caution[Üzerinde ayar yapılan suite bir eğitim setine dönüşür]
+Yazarlar suite geçene kadar ifade üzerinde iterasyon yaptığında prompt görevi değil belirli vakaları karşılamaya başlar: suite skoru yükselirken production kalitesi yükselmez. Yazarların iterasyon sırasında göremediği bir held-out dilim tutun, onu yalnızca merge anında skorlayın ve production örnekleriyle yenileyin. Görünür suite ile held-out dilim arasındaki büyüyen fark, prompt'un overfit ettiğinin sinyalidir.
+:::
+
+## Hata Türleri ve Operasyon
+
+Prompt artefaktı hataları değişiklik hatalarıdır: sistem, ekibin sandığından farklı bir programı ya da doğru programı kimsenin değerlendirmediği sonuçlarla sunar.
+
+```mermaid
+timeline
+    title Shared policy partial edited to fix one route
+    Day 1 1000 : Author shortens refund wording in partials/policy.j2
+               : Only the chat route suite runs and passes, PR merged
+    Day 1 1100 : Release ships the partial to all 9 prompts that include it
+    Day 1 to 4 : Email-draft route stops mentioning the verification step
+               : JSON valid, latency normal, no errors
+    Day 5 0900 : Weekly human review flags 4 of 50 sampled drafts
+    Day 5 1500 : Rollback via previous partial version
+               : Dependent-suite gate added for partial edits
+```
+*Örnek amaçlı bir incident. Düzenleme, yazarının test ettiği rota için doğru, partial'ı paylaşan bir başka rota için yanlıştı.*
+
+Zaman çizelgesi çoğu prompt incident'ının biçimini taşır: yerel bir değişiklik, yerel bir test, küresel bir etki ve yavaş bir insan tespiti. Önleme, daha önce gösterilen bağımlılık güdümlü kapıdır. Daha hızlı tespit ise operasyoneldir: her isteğin trace'i paket versiyonunu ve hash'i taşır; böylece kalite dashboard'u prompt versiyonuna göre kırılabilir ve e-posta rotasındaki düşüş saatler içinde partial'ın yayınıyla ilişkilendirilebilir. Span öznitelikleri ve konvansiyonları [LLM Observability Temelleri](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında ele alınır. Kurtarma bir düzenleme değil, bir versiyon taşımadır: önceki değişmez versiyon hâlâ yayındadır; geri alma bir işaretçiyi geri taşımaktır, dakikalar sürer ve kimsenin eski ifadeyi hatırlamasını gerektirmez.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Yama birikimi | Her incident bir kural ekler, hiçbiri çıkarılmaz | Eski kurallara uyum yavaşça düşer; prompt büyür | Kural bazında uyum trendi; versiyon başına kural sayısı ve prompt token'ı | Ablation ile budama; kural başına bir etiketli eval vakası |
+| Sessiz boş değişken | Çağıran yeniden adlandırılmış ya da eksik bir alan geçer | Yanıtlar bir kısıtı yok sayar; hata yok | Render doğrulama hataları; girdi başına boş alan oranı | Tipli girdi şeması; strict undefined; isteği başarısız kılmak |
+| Kopyala-yapıştır ayrışması | Prompt başka bir servise kopyalanır | Düzeltme bir kopyaya iner; rotalar ayrışır | Prompt kaynakları arasında yakın kopya tespiti | Her ikisinin tükettiği tek paket ya da paylaşılan partial |
+| Partial yayılması | Paylaşılan partial bir rota için düzenlenir | Kimsenin test etmediği bir rotada regresyon | Rota bazında paket versiyonuna göre kalite | Bağımlı suite kapısı; prompt bazında partial sabitleme |
+| Sabit prompt altında model kayması | Hareket eden alias güncellenir ya da sabitlenmiş id altında serving değişir | Prompt değişmeden kalite kayması | Mevcut production versiyonunun takvimli eval'i; hash'i değişmemiş skor değişiminde alarm | Sabitlenmiş id'ler; takvimli suite; migration'ı major versiyon olarak ele almak |
+| Çıktı sözleşmesinin bozulması | Düzenleme alan adlarını ya da formatı değiştirir | Parser hataları ya da varsayılanlara sessizce yanlış parse | Parse hata oranı; kayıtlı çıktılar üzerinde sözleşme testleri | Pakette çıktı şeması; tüketici sözleşme testleri; major artış |
+| Review edilmemiş anlık düzenleme | Prompt doğrudan bir konsolda ya da registry UI'ında değiştirilir | Merge kaydı olmayan davranış değişikliği | Depoya karşı diff'lenen registry audit log'u; trace'lerde bilinmeyen hash'ler | Yalnızca pipeline'dan yayınlama; konsol düzenlemeleri taslak oluşturur |
+| Ortamlar arası render kayması | Locale, sıralama ya da boşluk host'a göre farklıdır | Testler geçer ama production farklıdır; cache isabet oranı düşer | Render edilmiş fixture hash'lerinin ortamlar arasında karşılaştırılması | Renderer'da sabit locale ve sıralama; trace'te render hash'i |
+| Suite overfit'i | İfade görünür vakalara karşı iterasyonla ayarlanır | Suite skoru artar, production kalitesi sabit | Görünür ile held-out arasındaki fark | Held-out dilim; production'dan düzenli yenileme |
+
+Model kayması satırı belirli bir operasyonel alışkanlık gerektirir. Prompt değişmediğinde kimse suite'ini çalıştırmaz; bu yüzden provider tarafındaki bir değişiklik ya da hareket eden bir alias, kullanıcılar bildirene kadar fark edilmez. Her prompt'un mevcut production versiyonunu bir takvime göre, yüksek riskli rotalar için günlük, suite'ine karşı çalıştırmak, "model altımızda değişti" ifadesini bir şüpheden tarihli bir ölçüme dönüştürür. Asıl sinyal hash'i değişmemiş skor alarmıdır: hash'i değişmemiş bir pakette skor değişimi ancak modelden, serving altyapısından ya da girdilerden gelebilir.
+
+## Prompt'ların Nerede Yaşadığını ve Ne Kadar Süreç Gerektirdiğini Seçmek
+
+Doğruluk kaynağının konumu, bir prompt'u kimin değiştirebileceğini ve değişikliklerin production'a nasıl ulaştığını belirler. Üç desen yaygındır ve büyük organizasyonlar genellikle birden fazlasını birlikte çalıştırır.
+
+| Desen | Doğruluk kaynağı | Kim düzenler | Yayın yolu | Ne zaman tercih edilir |
+|---|---|---|---|---|
+| Uygulama deposunda prompt'lar | Onları çağıran kodun yanındaki dosyalar | Mühendisler, pull request'lerle | Servisle birlikte deploy edilir | Prompt değişiklikleri kod değişiklikleriyle bağlıysa; mühendis olmayan yazar azsa; katı audit ihtiyacı varsa |
+| Registry'de prompt'lar | Çalışma anında çekilen versiyonlu kayıtlar | Mühendisler ve alan uzmanları, UI ya da API ile | Deploy'dan bağımsız label ya da işaretçi taşıma | Alan uzmanlarının düzenlediği çok sayıda prompt; sık ifade iterasyonu; tenant bazında varyantlar |
+| Derlenmiş prompt'lar | İmzalar, metrikler ve veri; metin üretilir | Optimizer pipeline'ının sahibi olan mühendisler | Yeniden derle, değerlendir, build çıktısı gibi yayınla | Net bir metriği ve eğitim verisi olan görevler; yeniden ayar gerektiren sık model değişiklikleri |
+
+Registry, prompt yayınlarını servis deploy'larından ayırır; değeri de riski de buradadır. Örneğin Langfuse'un prompt yönetimi (Aralık 2026 itibarıyla) her yeni versiyona otomatik bir versiyon numarası atar, label istenmediğinde `production` label'lı versiyonu sunar, en yeni versiyonu gösteren bir `latest` label'ını kendisi tutar ve `production` label'ını önceki bir versiyona geri taşıyarak geri almayı destekler. Bir label'ı taşımak deploy olmadan yapılan bir production değişikliğidir; dolayısıyla yukarıdaki pipeline label taşımalarını da yönetmelidir: bir label yalnızca kapılardan geçmiş bir versiyona taşınabilir ve her taşıma yapanıyla birlikte loglanır. Bir registry'nin versiyonları nasıl sakladığı, cache'lediği ve sunduğu [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) sayfasının konusudur.
+
+Review, bir metin diff'inin sağlamadığı malzemeye ihtiyaç duyar. Bir prompt değişikliğini onaylayan reviewer, temsili fixture'lar için render edilmiş diff'i, gürültü tabanıyla birlikte mevcut versiyona karşı kural bazındaki eval farklarını, istek başına input token'daki ve dolayısıyla maliyetteki değişimi ve kararlı, cache'lenebilir prefix'in değişip değişmediğini görmelidir. Sahiplik yetkiyi izler: politika partial'ının sahibi ve onaylayıcısı politikadan sorumlu ekiptir, görev template'inin sahibi ürün ekibidir; tıpkı bir depodaki code-owner kuralları gibi. Bir talimat katmanındaki düzenleme rotadaki her isteğin davranışını değiştirir; dolayısıyla düzenleme hakları ayrıcalıklı erişimdir: role göre verilir, loglanır ve production konfigürasyonu gibi review edilir. Prompt bir sır değildir, çünkü herhangi bir kullanıcı onu çıkarabilir; credential'ların asla içinde olmamasının sebebi budur. Injection yüzeyi ise prompt'un yazımında değil, render ettiği verilerdedir; bu konular [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında ele alınır. Regüle ortamlarda her istekte kaydedilen paket versiyonu ve hash, belirli bir karara hangi talimatların hükmettiğinin kanıtıdır; [LLM Sistemleri için Model Risk Yönetimi](/ai-systems-architecture/tr/governance/risk-management/model-risk-management/) bir kurumun tam olarak bunu gösterebilmesini ister.
+
+Çıktısı müşteriye ulaşan, aksiyon tetikleyen, bir parser'ı besleyen ya da denetime tabi olan ve birden fazla kişinin düzenlediği bir prompt'u paket, tipli girdiler, çıktı sözleşmesi, kural kimlikleri, eşleştirilmiş eval kapısı ve kontrollü yayınla tam bir artefakt olarak ele alın. Ana yazarlar alan uzmanlarıysa ve iterasyon sıksa registry kullanın, ama yalnızca yayınlamayı pipeline'la sınırlayarak. Görevin güvenilir bir otomatik metriği ve yeterli etiketli verisi varsa ve ekip üretilen metni elle düzenlemediği bir binary olarak ele almaya hazırsa derlenmiş prompt'ları kullanın.
+
+Keşif aşaması için bu mekanizmayı kurmayın. Prompt'u saatte on kez değişen bir prototipin bir pipeline'a değil, bir notebook'a ve bir avuç vakaya ihtiyacı vardır; bir pipeline edinmesi gereken an, [Demodan Production'a](/ai-systems-architecture/tr/foundations/failure-and-fit/demo-to-production/) sayfasında tartışıldığı gibi başka herhangi bir şeyin bağımlılığı haline geldiği andır. Bir registry UI'ının production'ı değerlendirme olmadan düzenlemenin yolu haline gelmesine izin vermeyin; kapısız bir registry, bir AI sistemindeki en sık değişikliği en az kontrol edilen değişikliğe dönüştürür. Kalıtım ve koşullar içeren özel bir prompt dili icat etmeyin; bir template mantığa ihtiyaç duyduğunda mantık test edilmiş renderer koduna aittir. Ve geçen bir suite'i, temsil etmediği trafikte kalitenin kanıtı saymayın; [Online Deneyler](/ai-systems-architecture/tr/evaluation/evals-in-delivery/online-experimentation/) sayfasındaki gibi online karşılaştırma suite'in ölçemediğini ölçer.
+
+Bu konuyla kolayca karıştırılan iki komşu konu vardır. Bir prompt'un sahipleri ve güven seviyeleri olan katmanlara nasıl ayrıldığı [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasının konusudur; bu sayfa her katmanın kaynağının nasıl yazıldığını, paketlendiğini ve test edildiğini ele alır. Yayınlanmış bir versiyonun trafiğe nasıl ulaştığı ise yukarıda bağlantısı verilen değişiklik yönetimidir.
+
+## İleri Okuma
+
+- Daniel Jaroslawicz, Brendan Whiting, Parth Shah, and Karime Maamari, *How Many Instructions Can LLMs Follow at Once?*, arXiv:2507.11538, 2025.
+- Omar Khattab et al., *DSPy: Compiling Declarative Language Model Calls into Self-Improving Pipelines*, ICLR, 2024.
+- Anthropic, *Prompting best practices* and *Model IDs and versioning*, Claude Platform documentation.
+- OpenAI, *GPT-5 prompting guide*, OpenAI Cookbook.
+- Google, *Dotprompt* reference (frontmatter and Picoschema), and Microsoft, *Prompty* specification, project documentation.
