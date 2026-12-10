@@ -1,3 +1,243 @@
 ---
 title: "Structured Output: JSON Schema, Constrained Decoding ve Tool Tabanlı Extraction"
+description: Schema kısıtlı decoding'in token maskeleyerek JSON biçimini nasıl garanti ettiği, neyi garanti edemediği ve schema tasarımının kaliteyi nasıl etkilediği.
+lastUpdated: 2026-12-10
 ---
+
+Structured output, bir modelin yanıtını kodun tüketebileceği hale getiren teknikler kümesidir: yanıt parse edilebilmeli, beyan edilmiş bir schema'ya uymalı ve değerleri downstream parser'ın beklediği tip ve alanlarda taşımalıdır. Buna ulaşmanın dört yolu vardır. Prompt formatı tarif edebilir ve çağıran taraf umut edebilir. Bir provider'ın JSON mode'u, yanıtın herhangi bir biçimde ama sözdizimsel olarak geçerli JSON olmasını garanti edebilir. Schema kısıtlı decoding, yanıtın belirli bir JSON Schema'ya uymasını garanti edebilir; çünkü serving katmanı schema'yı ihlal edecek her token'ı sampler seçim yapmadan önce eler. Son olarak, input schema'sı hedef yapı olan bir tool tanımı bir extraction aracı olarak kullanılabilir: model tool'u "çağırır", çağıran taraf ise hiçbir şey çalıştırmadan argümanları sonuç olarak alır.
+
+Bunlardan biri olmadan, model çıktısının her tüketicisi özel durumlarla dolu bir parser taşır: JSON'ın etrafında code fence'ler, arkasından gelen bir açıklama, çift tırnak yerine tek tırnak, `total_amount` yerine `total` olarak yeniden adlandırılmış bir alan, `"1.250,00"` olarak yazılmış bir sayı. Her hata nadirdir ve production hacminde her nadir hata günlük bir ticket'tır. Tipik ilk çözüm, parse hatasını konuşmaya ekleyerek yapılan bir retry'dır; çoğu zaman işe yarar ve gecikmeyi tam da zaten sorun yaşamış isteklerde iki katına çıkarır.
+
+Temel trade-off, sözdizimsel garantinin gücü ile bu garantinin neye mal olduğu ve neyi gizlediği arasındadır. Constrained decoding "genellikle geçerli"yi "truncate edilmedikçe ya da reddedilmedikçe geçerli"ye çevirir; ama yalnızca serving katmanının derleyebildiği JSON Schema alt kümesi için, yeni schema'larda grammar derleme gecikmesi ve provider'a özgü özelliklere bağımlılık bedeliyle. Daha ince olan nokta, hataları gürültülü bir kanaldan sessiz bir kanala taşımasıdır. Bir tarih alanına `"N/A"` yazıp doğrulamadan kalacak olan model artık bir tarih yazmaya zorlanır. Çıktı parse edilir, dashboard yeşil kalır ve değer uydurulmuştur. Biçim garanti edilir; içerik asla edilmez ve her structured output tasarımı içerik kontrolünün nerede yaşayacağına karar vermek zorundadır.
+
+```mermaid
+flowchart LR
+    P["Prompted format"] --> PJ["Text that may be JSON"]
+    JM["JSON mode"] --> VJ["Valid JSON, any shape"]
+    CS["Strict schema decoding"] --> SJ["Schema-valid JSON"]
+    TE["Strict tool as extractor"] --> SJ
+    PJ --> PARSE["Parse and schema check in code"]
+    VJ --> PARSE
+    SJ --> SEM["Semantic validation in code"]
+    PARSE --> SEM
+    SEM --> APP["Downstream system"]
+```
+*Dört zorlama seviyesi ve her birinden sonra kodun hâlâ kontrol etmesi gerekenler. Yalnızca anlamsal kontrol hiçbir zaman isteğe bağlı değildir.*
+
+Diyagram bir sorumluluk devri olarak okunur. Üretim anındaki garanti ne kadar zayıfsa, kontrolün o kadar büyük kısmı çağıranın koduna geçer: prompt ile istenen çıktı parse ve schema doğrulaması, JSON mode schema doğrulaması gerektirir; iki strict yol ise ikisini de gerektirmez. Dört yol da anlamsal doğrulamada birleşir, çünkü hiçbir decoding yöntemi bir tutarın faturadakiyle eşleştiğini ya da atıf yapılan bir kimliğin var olduğunu kontrol edemez. Bu son kutu [Çıktı Doğrulama ve Onarım Döngüleri](/ai-systems-architecture/tr/reliability/output-reliability/output-validation/) sayfasının konusudur; bu sayfa onun solunda kalan her şeyi kapsar.
+
+## Constrained Decoding: Vocabulary'yi Her Adımda Bir Token Maskelemek
+
+Model her seferinde bir token üretir. Her adımda vocabulary'deki her girdi için bir skor (logit) üretir, sampler skorları olasılıklara çevirir ve bir token çekilir; bu süreç [Bir Sistem Bileşeni Olarak LLM'in Anatomisi](/ai-systems-architecture/tr/foundations/ai-component-model/llm-anatomy/) sayfasında anlatılır. Constrained decoding çekilişten önce tek bir işlem ekler: schema altında geçerli bir çıktıyı sürdüremeyecek her token'ın olasılığı sıfıra çekilir ve kalan olasılıklar yeniden normalize edilir. Modelin ağırlıklarına dokunulmaz; adım adım değişen tek şey, sampler'ın seçebileceği token kümesidir.
+
+Kısıtın, herhangi bir önekten sonra "hangi sonraki token'lar bunu geçerli bir önek olarak tutar?" sorusunu cevaplayabilen bir biçimde ifade edilmesi gerekir. Bu yüzden serving katmanı JSON Schema'yı formal bir grammar'a derler. Sabit key'leri, enum'ları ve basit string pattern'leri olan düz bir schema bir regular expression'a, regular expression da bir sonlu durum makinesine (finite-state machine, FSM) derlenebilir; FSM, mevcut durumu önek hakkında ilgili her şeyi özetleyen bir otomattır. İç içe nesneler, nesne dizileri ve recursive tanımlar (kapsayan bir tanıma geri işaret eden `$ref`) bir bağlamdan bağımsız grammar (context-free grammar, CFG) gerektirir; CFG'yi bir pushdown otomat tanır, yani kaç köşeli ve süslü parantezin hâlâ açık olduğunu hatırlayan bir yığına sahip bir FSM. OpenAI'ın Ağustos 2024'te Structured Outputs'u duyurduğu yazı, schema'yı tam da bu nedenle bağlamdan bağımsız bir grammar'a çevirdiğini belirtir: FSM'ler recursive ve derin iç içe yapıları temsil edemez.
+
+```mermaid
+stateDiagram-v2
+    [*] --> ExpectOpenBrace
+    ExpectOpenBrace --> ExpectKey: open brace
+    ExpectKey --> ExpectColon: key status in quotes
+    ExpectColon --> ExpectValue: colon
+    ExpectValue --> InEnum: opening quote
+    InEnum --> InEnum: prefix of approved or pending
+    InEnum --> ExpectClose: closing quote after full value
+    ExpectClose --> Accept: close brace
+    Accept --> [*]: end of sequence allowed only here
+```
+*`status` alanının `approved` ya da `pending` olması gereken tek alanlı bir schema'nın otomatı. Boşluk geçişleri gösterilmemiştir. Bir token'a ancak tüm karakterleri mevcut durumdan tüketilebiliyorsa izin verilir.*
+
+Otomatı adım adım izlemek, garantiyi ayakta tutan iki özelliği gösterir. Birincisi, her geçiş çıktıyı geçerli bir dokümanın öneki olarak tutan karakterlere karşılık gelir; dolayısıyla hiçbir adımda sampler çıkmaza götüren bir token üretemez. `InEnum` durumunda, `appr` karakterlerinden sonra izin verilen tek devamlar `oved` ve ardından kapanış tırnağının bir önekini oluşturan token'lardır; model en yüksek skoru `approximately`'ye vermiş olsa bile o token maskelenir. İkincisi, end-of-sequence token'ına yalnızca kabul durumunda izin verilir. Bu ikisi birlikte doğruluk argümanını verir: üretim, model end-of-sequence ürettiği için bittiyse çıktı grammar'ın dilinin, yani schema'ya uygun kümenin eksiksiz bir üyesidir. Argümanın iki açık çıkışı vardır ve ikisi de production'da önemlidir. Üretim çıktı token limitine ulaştığı için bitebilir; bu durumda çıktı geçerli bir önektir ama geçerli bir doküman değildir. Provider da bir reddi döndürmek için kısıtlı yolu durdurabilir ve bu ret schema'ya hiç uymayabilir.
+
+### Maskeyi Her Adımda Çalışacak Kadar Ucuz Hale Getirmek
+
+Maske, üretilen her token için, güncel modellerde yüz bin ve üzeri girdi mertebesindeki bir vocabulary üzerinde ve GPU beklerken hesaplanmalıdır. Naif yöntem, yani her adımda her vocabulary girdisini otomata karşı denemek, çok yavaştır ve constrained decoding mühendisliği büyük ölçüde bundan kaçınmakla ilgilidir.
+
+FSM'ler için Willard ve Louf (2023, Outlines kütüphanesinin arkasındaki yöntem), işin derleme zamanına taşınabileceğini gösterdi: her otomat durumu için, karakterleri o durumdan tüketilebilen vocabulary token'larının kümesini önceden hesaplayıp bir index olarak saklamak. Çalışma anında maske bir lookup'tır. Pushdown otomatlarda yığın bunu genel olarak imkânsız kılar, çünkü bir token'a izin verilip verilmeyeceği yığında ne olduğuna bağlı olabilir. XGrammar (Dong ve arkadaşları, 2024) bunun yerine vocabulary'yi böler: geçerliliği yalnızca mevcut grammar konumuna bağlı olan token'lar (bağlamdan bağımsız) önceden hesaplanır, yalnızca küçük kalan kısım (bağlama bağımlı) çalışma anında kalıcı bir yığına karşı kontrol edilir; maske hesaplaması GPU'nun forward pass'iyle örtüştürülür, böylece adım gecikmesine az şey ekler. Yazarlar önceki engine'lere göre 100 kata kadar hızlanma ve serving'de uçtan uca neredeyse sıfır ek yük raporlar. JSONSchemaBench çalışması (Geng ve arkadaşları, 2025), constrained decoding'in kendi düzeneğinde kısıtsız üretimden %50'ye kadar daha hızlı bile olabileceğini raporladı; yaygın açıklama, grammar'ın tek bir devama izin verdiği yerlerde (sabit bir key adı, bir kapanış süslü parantezi) engine'in bu token'ları sampling yapmadan üretebilmesidir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Application
+    participant P as Provider API
+    participant C as Grammar cache
+    participant G as Grammar engine
+    participant M as Model forward pass
+    participant S as Sampler
+    A->>P: request with JSON Schema
+    P->>C: look up compiled grammar by schema hash
+    alt cache miss
+        C->>G: compile schema to grammar and token index
+        Note over C,G: seconds on first use, then cached
+    end
+    loop every output token
+        M->>S: logits for whole vocabulary
+        G->>S: allowed-token mask for current state
+        S->>S: zero masked tokens, renormalize, draw
+        S->>G: advance automaton with chosen token
+    end
+    P-->>A: JSON text plus finish reason
+```
+*Constrained decoding ile istek yolu. Derleme her farklı schema için bir kez, maskeleme her token için bir kez gerçekleşir.*
+
+2. ve 3. adımların düz üretimde bir karşılığı yoktur. Yeni bir schema ile yapılan ilk istek derleme bedelini öder; OpenAI'ın 2024 duyurusu bunu tipik olarak on saniyenin altında, karmaşık schema'lar için yaklaşık bir dakikaya kadar diye tarif etmişti; Anthropic'in dokümantasyonu (Aralık 2026 itibarıyla) ise 180 saniyelik bir timeout ile sınırlar ve son kullanımdan itibaren 24 saat cache'ler. Schema'daki her yapısal değişiklik yeni bir cache key'idir. 4-7. adımlar token başına döngüdür; doğrulukları 7. adımın otomatı tam olarak çekilen token ile ilerletmesine bağlıdır. Constrained decoding'in serving katmanının içinde yaşamasının ve yalnızca bitmiş metni gören bir çağıran tarafından sonradan eklenememesinin sebebi budur.
+
+### Maske Kaliteye Neden Zarar Verebilir
+
+Maskeleme örneklenen dağılımı değiştirir ve bunun iki yan etkisi vardır.
+
+Birincisi zorla uyumdur. Maske, modelin en yüksek skoru verdiği token'ı kaldırabilir; yeniden normalize etme de sonra gelen geçerli token'ı öne çıkarır. Modelin bir tarih alanındaki tercih ettiği devam "faturada vade tarihi görünmüyor" ise, yalnızca tarih string'ine izin veren schema bu tercihi en makul görünen tarihe dönüştürür. Loglarda modelin geçersiz kılındığına dair hiçbir kayıt yoktur. Biçimi garanti eden mekanizma, schema'nın "yok", "bilinmiyor" ya da "bunların hiçbiri" demenin meşru bir yolunu sunmadığı durumda değer üreten mekanizmanın ta kendisidir.
+
+İkincisi token hizalama bozukluğudur. Grammar karakterler üzerinde, model ise sıradan metinden öğrenilmiş subword token'lar üzerinde tanımlıdır ve bu metinde `{"` ya da `":` gibi bir dizi çoğu zaman tek bir token'dır. Karakter karakter kısıtlayan ya da bir grammar sınırına taşan birleşik bir token'ı yasaklayan bir engine, modeli eğitimde nadiren gördüğü token dizilerine zorlayabilir. Beurer-Kellner, Fischer ve Vechev (ICML 2024), hizasız kısıtların görev doğruluğunu belirgin biçimde düşürebildiğini ve subword'e duyarlı kısıtlamanın kaybın çoğundan kaçındığını gösterdi. Hosted provider'lar engine'lerinin bunu nasıl ele aldığını belgelemez; self-hosted engine'lerde bu, backend'lerin aynı schema üzerinde kalite açısından farklılaşmasının sebeplerinden biridir.
+
+Kısıtlı çıktının serbest çıktıdan daha az doğru olup olmadığı tartışmalıdır. Tam ve arkadaşları (EMNLP Industry Track 2024), modelleri JSON gibi formatlarla kısıtlamanın serbest biçimli yanıtlara kıyasla akıl yürütme performansını belirgin biçimde düşürdüğünü ve daha sıkı format kısıtlarının genellikle daha büyük düşüşlere yol açtığını buldu. JSONSchemaBench kendi görevlerinde ters yönde sonuç raporladı: constrained decoding downstream doğruluğu 4 puana kadar iyileştirdi, örneğin Guidance engine'i ile GSM8K'de %80,1'den %83,8'e; ancak bu, engine'ler arasında tekdüze değildi. Bu el kitabının pozisyonu, iki sonucun farklı şeyleri ölçtüğüdür. Kayıplar büyük ölçüde yanıtı, onu üretecek akıl yürütmeden önce ortaya çıkmaya zorlamaktan ve prompt'ta format talimatlarının görev talimatlarıyla yarışmasından gelir; kazanımlar ise serbest üretimin yaptığı format hatalarının ortadan kalkmasından gelir. İki etki de constrained decoding'in kendi özelliği değil, schema'daki ve pipeline'daki tasarım tercihleridir; bir sonraki bölümün schema'yı prompt'un parçası olarak ele almasının sebebi budur.
+
+## Schema Tasarımı Prompt Tasarımıdır
+
+Bir schema aynı anda iki rol oynar: engine'in zorladığı bir grammar'dır ve modelin okuduğu bir metindir, çünkü provider'lar schema'yı (ya da onun bir tarifini) context'e serialize eder. Anthropic'in dokümantasyonu, structured output'un formatı tarif eden bir system prompt eklediğini ve bunun input token'ı maliyeti olduğunu belirtir; provider'lar ayrıca alan açıklamalarını değerleri yönlendirmenin yolu olarak belgeler, bu da ancak model onları okuduğu için işe yarar. Dolayısıyla alan adları, açıklamalar, enum değerleri ve alan sırası yanıt dağılımını herhangi bir talimat kadar şekillendirir.
+
+Alan sırası önemlidir, çünkü decoding soldan sağa ilerler. `"evidence"`'tan önce `"verdict"` üretmek zorunda olan bir model, koşullanacağı hiçbir şey üretilmemişken bir karara bağlanır ve sonra bağlandığı kararı gerekçelendiren kanıtı yazar. Bir kanıt ya da alıntılanmış kaynak alanını başa koymak, kararın modelin az önce yazdığı metne koşullanmasını sağlar. Provider'ların hepsi beyan edilen sırayı korumaz: OpenAI'ın kılavuzu çıktı key'lerinin modelin aldığı schema'nın sırasını izlediğini, Anthropic'in dokümantasyonu ise önce required property'lerin schema sırasıyla, ardından opsiyonel olanların üretildiğini belirtir. Bir sıralama stratejisi hedef provider'ın kuralına karşı kontrol edilmelidir. Anthropic, modelin adım adım akıl yürütmesini isteyen bir property'nin bir reddi tetikleyebileceğini belgeler ve bunun yerine kısa bir açıklama istenmesini önerir; uzun akıl yürütme için daha iyi yer, ayrı bir thinking kanalı olan reasoning modelleridir ve birçok katmanda grammar zorlaması thinking bölümüne değil yalnızca nihai yanıta uygulanır (Anthropic'in dokümantasyonu grammar durumunun bölümler arasında sıfırlandığını belirtir; vLLM structured output'u bir reasoning parser ile birleştirir).
+
+Her alanın "mevcut değil" demenin meşru bir yoluna ihtiyacı vardır. OpenAI'ın strict modunda her property required olarak listelenmelidir ve opsiyonellik null ile bir union olarak ifade edilir, örneğin `"type": ["string", "null"]`. Required olup null olamayan bir alan, kaynak onu içermediğinde bir değer uydurma talimatıdır. Enum'lar da aynı kaçış yoluna ihtiyaç duyar: değerleri tam olarak iş kategorileri olan bir sınıflandırma alanı, dağılım dışındaki her girdiyi bunlardan birine zorlar; açık bir `OTHER` ya da `UNCLASSIFIED` değeri ise aynı girdileri ölçülebilir bir orana dönüştürür.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "due_date_evidence": { "type": "string",
+      "description": "Exact text of the line that states the due date, or empty" },
+    "due_date": { "type": ["string", "null"], "format": "date",
+      "description": "ISO date from that line; null if no due date is printed" },
+    "total": { "type": "string", "description": "Decimal as printed, e.g. 1250.00" },
+    "currency": { "type": "string", "enum": ["EUR", "TRY", "USD", "OTHER"] }
+  },
+  "required": ["due_date_evidence", "due_date", "total", "currency"],
+  "additionalProperties": false
+}
+```
+
+Bu schema'daki dört karar tasarımı taşır. Kanıt alanı desteklediği değerden önce gelir; böylece tarih, model ilgili satırı kopyaladıktan sonra üretilir. Tarih nullable'dır ve açıklama null'ın ne zaman kullanılacağını söyler; bu, modelin "yok" tercihine meşru bir yol verir. Toplam tutar sayı değil string'dir: JSON sayısı olarak ondalık tutarlar ikili kayan nokta sürprizlerine ve locale karışıklığına davetiye çıkarır, string'i dönüştüren parser ise ekibin kontrol ettiği deterministik koddur. Para birimi enum'unda `OTHER` vardır; böylece beklenmedik bir para birimindeki fatura yanlış etiketlenmiş bir tutar yerine sayılan bir istisnaya dönüşür.
+
+Schema dili desteği bir alt kümedir ve alt kümeler farklıdır. Sayısal sınırlar, string uzunluk limitleri ve karmaşık pattern'ler bazı engine'lerde desteklenir, bazılarında reddedilir ya da yok sayılır. 400 hatasına yol açan bir keyword geliştirme aşamasında keşfedilir; sessizce ayıklanan, yani `maxLength: 20`'nin kabul edilip uygulanmadığı bir keyword ise production'da keşfedilir. Engine'in zorlayamadığı kısıtlar schema'ya değil, bir gözden geçirenin geçerli olduklarını varsayacağı yer olmaması için anlamsal doğrulayıcıya aittir.
+
+:::danger[Required ve null olamayan alanlar veri üretir]
+Required olan, null olamayan ve tarih ya da enum gibi bir biçimle kısıtlanmış bir alan "yok" diyemez. Kaynakta değer bulunmadığında constrained decoding bunun yerine en makul geçerli değeri üretir, çıktı her sözdizimsel kontrolden geçer ve uydurulmuş değer kayıt sistemine girer. Çıkarılan her alana bir null ya da `OTHER` yolu verin, açıklamasında ne zaman kullanılacağını söyleyin ve bu yolun hangi oranda kullanıldığını izleyin.
+:::
+
+### Hesaplı Örnek: Gürültülü Hataları Sessiz Hatalarla Takas Etmek
+
+Örnek olarak, günde 200.000 doküman işleyen bir fatura extraction servisi varsayalım. Her çağrı 1.800 input ve 250 output token'ı içerir; model milyon input token'ı başına 3 USD, milyon output token'ı başına 15 USD fiyatlandırılmıştır (örnek amaçlı fiyatlar, Aralık 2026 itibarıyla belirli bir provider'ın liste fiyatı değil). Bir çağrı 1.800 × 3 / 1.000.000 + 250 × 15 / 1.000.000 = 0,0054 + 0,00375 = 0,00915 USD tutar; temel yük günde 1.830 USD'dir.
+
+Prompt ile istenen JSON ve bir doğrulayıcıyla, yanıtların %3'ünün parse ya da schema doğrulamasında kaldığını varsayalım: günde 6.000. Her biri, orijinal input'u, başarısız çıktıyı ve 100 token'lık bir hata mesajını taşıyan tek bir onarım retry'ı alır; yani 2.150 input ve 250 output token'ı: 0,00645 + 0,00375 = 0,0102 USD, tüm retry'lar için günde 61,20 USD. Retry'ların %20'sinin yeniden başarısız olduğunu ve günde 1.200 dokümanı manuel kuyruğa gönderdiğini varsayalım. Onarımın token maliyeti temel yükün yaklaşık %3'üdür; asıl maliyetler 1.200 manuel inceleme ve uç gecikmedir (tail latency). İsteklerin %3'ü iki gidiş-dönüş yaptığı için 99. persentil gecikmesi bir retry gecikmesidir: %1'in üzerindeki her hata oranı onarım yolunu p99'un içine koyar.
+
+Schema kısıtlı decoding'e geçmek, truncation dışındaki sözdizimi ve schema hatalarını ortadan kaldırır. Provider'ın format talimatlarının çağrı başına 150 input token'ı eklediğini varsayalım (örnek amaçlı; provider'lar bu rakamı yayımlamaz): 200.000 × 150 × 3 / 1.000.000 = günde 90 USD, retry'ların maliyetinden fazla. Çağrıların %0,05'inin, günde 100 çağrının, çıktı limitine takıldığını ve daha yüksek bir limitle yeniden denendiğini varsayalım. Format hataları için manuel kuyruk 1.200'den neredeyse sıfıra iner ve p99 tek çağrı gecikmesine döner. Yalnızca token maliyetine bakıldığında geçiş nötrdür; kendini manuel kuyruk ve uç gecikme üzerinden amorti eder.
+
+Şimdi sessiz taraf. Faturaların %8'inin, günde 16.000'inin, hiç vade tarihi basmadığını varsayalım. Prompt tabanlı tasarımın doğrulayıcısı eksik tarih için `null` kabul ediyordu ve model de onu kullanıyordu. Geçiş sırasında ekip, strict modun gerektirdiği gibi her alanı required olarak listeledi ve `due_date`'i null union'ı olmadan düz bir tarih string'i olarak tanımladı. Grammar altında `null` artık meşru değildir ve model bir tarih üretmek zorundadır. Bu dokümanların dörtte birinde uydurma bir tarih ürettiğinde 16.000 × 0,25 = günde 4.000 yanlış vade tarihi eder ve hepsi schema'ya uygundur. Geçiş 1.200 görünür hatayı kaldırdı ve 4.000 görünmez hata yarattı. Alanı, null'ın ne zaman kullanılacağını anlatan bir açıklamayla ve önüne bir kanıt alanı koyarak nullable yapmak, modelin tercih ettiği yanıta meşru bir yol verir; uydurma oranı tarihsiz dokümanların %1'ine düşerse bu günde 160 eder ve bunlar kanıt metninin tarihi içermesini şart koşan bir anlamsal kontrolle yakalanabilir.
+
+Rakamlar örnek amaçlıdır; yapı geneldir. Kazanım prompt tabanlı hata oranıyla, uydurma maliyeti ise kaynağın null olamayan bir alanın istediğini ne sıklıkla içermediğiyle ölçeklenir; ikincisini ortaya çıkaran sinyal, decoding yöntemi değiştiğinde çöken alan başına null oranıdır.
+
+## Tool Tabanlı Extraction ve Provider Farkları
+
+Native schema zorlaması ortaya çıkmadan önce, hosted modellerin çoğundan yapılandırılmış veri almanın güvenilir yolu, input schema'sı istenen yapı olan bir tool tanımlamak ve modeli onu çağırmaya zorlamaktı. Modelin bir tool adı ve JSON argümanlar ürettiği, istemcinin de tool'u çalıştırıp sonucu döndürdüğü tool calling mekaniği [Tool Calling Mekanikleri](/ai-systems-architecture/tr/agents/tools-and-protocols/tool-calling/) sayfasında ele alınır. Extraction yalnızca ilk yarıyı kullanır: çağıran taraf tool choice'u o belirli tool'u zorunlu kılacak şekilde ayarlar, argümanları okur ve hiçbir şey çalıştırmaz.
+
+Desen üç sebeple hâlâ işe yarar. Birçok katman, tool argümanları için de yanıtlarla aynı grammar pipeline'ı üzerinden strict schema zorlaması sunar (Anthropic'te tool tanımında `strict: true`, OpenAI'da strict function tanımları); dolayısıyla garanti aynıdır. Farklı schema'lara sahip bir extraction tool'ları kümesi, modelin hangi yapının geçerli olduğunu seçmesini sağlar; bu, `anyOf` yerine tool choice olarak ifade edilmiş bir discriminated union'dır ve union tiplerini sınırlayan katmanlarda grammar boyutunu küçük tutar. Ayrıca tool call'ları zaten işleyen kod, parse, tracing ve doğrulama yolunu yeniden kullanabilir. Bedelleri; tool tanımı başına input token'ları, zorunlu tool choice ile reasoning özellikleri arasındaki provider'a özgü etkileşimler ve bir extraction'ın bir aksiyon gibi göründüğü trace'lerdir. Native schema kısıtlı yanıtlar mevcutsa, tek yapılı extraction için varsayılan onlardır.
+
+| Yaklaşım | Garanti | Maliyet ve risk | Ne zaman tercih edilir |
+|---|---|---|---|
+| Prompt ile format ve parser | Üretim anında yok; hata oranı ölçülür, çoğu zaman düşük tek haneli yüzde | Onarım döngüsü gecikmesi ve maliyeti; parser özel durumları | Schema desteği olmayan modeller ya da katmanlar; hafif yapılı serbest metin yanıtlar |
+| JSON mode | Geçerli JSON sözdizimi, herhangi bir biçim | Schema yine kodda kontrol edilir; JSON talimatı yoksa bazı modeller token limitine kadar boşluk üretir | Yalnızca eski entegrasyonlar; bir schema yazılabildiği her durumda schema'yı tercih edin |
+| Schema kısıtlı yanıt | Truncate edilmedikçe ya da reddedilmedikçe schema'ya uygun | Yeni schema'larda derleme gecikmesi; schema dili alt kümesi; kaçış yolu yoksa zorla üretilen değerler | Destekleyen katmanlarda koda giden extraction ve sınıflandırma için varsayılan |
+| Extractor olarak strict tool | Tool başına, schema kısıtlı yanıtla aynı | Tool tanımı token'ları; zorunlu tool choice ve reasoning ile etkileşim; trace gürültüsü | Birkaç çıktı yapısı arasında seçim; mevcut bir tool call pipeline'ını yeniden kullanmak |
+| Self-hosted grammar engine | Schema'ya uygun; ayrıca regex, seçim listeleri ve özel grammar'lar | Engine seçimi kapsamı ve kaliteyi etkiler; upgrade'ler size aittir | Self-hosted modeller; JSON olmayan formatlar (SQL alt kümeleri, DSL'ler) |
+
+JSON mode uyarısı OpenAI'ın kılavuzundan (Aralık 2026 itibarıyla) gelir; kılavuz ayrıca context'inde "JSON" kelimesi geçmeyen JSON mode isteklerinin API tarafından reddedildiğini belirtir. Bu, sayfanın ilkesini tek bir vakada gösterir: grammar boşluğa izin verir, maske niyet yaratamaz ve JSON istenmemiş bir model olasılık kütlesini hiçbir şeye bağlanmayan tek meşru token'lara koyar.
+
+### Aralık 2026 İtibarıyla Provider ve Engine Davranışı
+
+İstek biçimi, desteklenen alt küme ve hata davranışı katmandan katmana değişir. Tablo, Aralık 2026'da incelenen resmi dokümantasyonu yansıtır.
+
+| Katman | Nasıl istenir | Alt küme ve desteklenmeyen keyword'lerin ele alınışı | Belgelenmiş limitler ve tuhaflıklar |
+|---|---|---|---|
+| OpenAI API | `text.format` ile type `json_schema` ve `strict: true` (Responses); `response_format` (Chat Completions) | Tüm property'ler required, `additionalProperties: false`, opsiyonellik null union ile; kök bir nesne olmalı; `allOf`, `not`, `if`/`then`/`else` desteklenmez; strict ile desteklenmeyen keyword hata döndürür | En fazla 5.000 property, 10 iç içe seviye, 1.000 enum değeri; schema başına ilk istekte ek gecikme; retlerde `refusal` alanı |
+| Anthropic Claude API | `output_config.format` ile type `json_schema`; tool'larda `strict: true` | `additionalProperties` false olmalı; sayısal sınırlar ve string uzunluğu desteklenmez (400 hatası; SDK'lar bunları açıklamalara taşır); yalnızca basit regex | İstek başına 20 strict tool, 24 opsiyonel parametre, 16 union tipli parametre; grammar son kullanımdan itibaren 24 saat cache'lenir; 180 saniyelik derleme timeout'u; required property'ler önce üretilir; enum büyük/küçük harfi garanti edilmez; `refusal` ya da `max_tokens` `stop_reason`'ı uyumsuz çıktı verebilir |
+| Google Gemini API | MIME type `application/json` ve bir JSON Schema ile response format | `minLength`, `maxLength`, `uniqueItems` gibi zorlanmayan keyword'ler reddedilmek yerine yok sayılır | Çok büyük ya da derin iç içe schema'lar `400 INVALID_ARGUMENT` ile reddedilir; dokümantasyon değerlerin uygulama kodunda doğrulanmasını önerir |
+| vLLM (self-hosted) | `json`, `regex`, `choice`, `grammar` ya da `structural_tag` içeren `structured_outputs` istek alanı | Backend'e bağlı: `auto`, xgrammar, guidance, outlines, lm-format-enforcer arasından seçer | Eski `guided_*` parametreleri v0.12.0'da kaldırıldı; reasoning modelleri bir reasoning parser üzerinden birleştirilir |
+
+Tablodan üç sonuç çıkar. Enum karşılaştırmaları büyük/küçük harfe duyarsız olmalı ve enum'lar yalnızca harf büyüklüğünde farklılaşan değerler içermemelidir, çünkü en az bir katman hatasız bir büyük/küçük harf kaymasını belgeler. Finish reason parse'tan önce kontrol edilmelidir, çünkü retlerin ve token limiti duruşlarının uyumsuz çıktı döndürebildiği OpenAI ve Anthropic'te belgelenmiştir ve diğerlerinde de mümkün varsayılmalıdır. Bir katmanın reddettiği bir keyword'ü bir diğeri yok saydığında, sözdizimi açısından taşınabilir bir schema anlam açısından taşınabilir değildir. Çok provider'lı bir abstraction katmanı bu farkları, [Vendor Lock-in ve Abstraction Katmanı](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) sayfasında anlatıldığı gibi beyan edilmiş yetenekler olarak temsil etmeli ve contract test'leri aynı schema'yı her route üzerinden çalıştırmalıdır.
+
+:::tip[Hassas veriyi schema'nın kendisinin dışında tutun]
+Provider'lar derlenmiş grammar'ları prompt ve yanıtlardan ayrı cache'ler. Anthropic'in dokümantasyonu (Aralık 2026 itibarıyla), zero data retention altında yalnızca JSON schema'nın son kullanımdan itibaren en fazla 24 saat cache'lendiğini ve PHI'nin property adlarında, enum değerlerinde, const değerlerinde ya da pattern'lerde yer almaması gerektiğini belirtir. Schema'ları müşteri verisinden dinamik olarak üretmek, örneğin müşterinin hesap adlarından bir enum oluşturmak, bu veriyi farklı saklama garantilerine sahip bir depoya koyar. Schema'ları kayıtlardan değil, tiplerden kurun.
+:::
+
+## Hata Türleri ve Operasyon
+
+Structured output hataları iki gruba ayrılır. Gürültülü olanlar (truncation, retler, derleme hataları, derleme gecikmesi) çağıranın kontrol edebileceği hatalar ya da finish reason'lar üretir. Sessiz olanlar (uydurulmuş değerler, yanlış etiketlenmiş enum'lar, alan sırasından kaynaklanan kalite kaybı, yok sayılan kısıtlar) geçerli çıktı üretir ve yalnızca içerik ölçülerek bulunur.
+
+```mermaid
+timeline
+    title Required field added without a null path
+    Day 1 1000 : Schema v8 adds required non-null tax_id
+    Day 1 1001 : First requests compile the new grammar
+               : p99 latency rises, upstream timeouts trigger retries
+    Day 1 1020 : Grammar cached, latency back to normal
+    Day 2 to 8 : Parse failures zero, dashboards green
+    Day 9 1400 : Reconciliation finds invented tax IDs on records
+               : from suppliers that print none
+```
+*Örnek amaçlı bir incident. Schema değişikliği gürültülü ve kısa bir gecikme olayı ile sessiz ve uzun bir veri kalitesi olayına yol açtı; standart dashboard'larda yalnızca ilki görünürdü.*
+
+Schema değişiklikleri prompt değişiklikleriyle aynı release disiplinini hak eder. Yeni bir schema yeni bir cache key'idir; dolayısıyla onu tüm trafiğe bir anda açmak, uçuştaki her çağıranın derleme bedelini birlikte ödemesine yol açar ve upstream timeout derleme süresinden kısaysa retry'lar ilk derleme hâlâ sürerken gelir. Trafiği kaydırmadan önce grammar'ı tek bir istekle ısıtmak bu sıçramayı önler. İkinci olay zorla uyumdur, bu kez bir release'in sonucu. `tax_id`'nin null oranı ilk dakikadan itibaren sıfırdır ve alarmın kendisi budur: bazen eksik olduğu dokümanlarda hiç boş gelmeyen yeni bir alan, değer uyduruyordur.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Truncate edilmiş nesne | Çıktı doküman ortasında token limitine ulaşır | Strict bir yoldan gelen yanıtta parse hatası | Schema başına `length` ya da `max_tokens` finish reason oranı | Limiti gözlenen p99 çıktı uzunluğuna göre boyutlandırmak; daha yüksek limitle bir kez yeniden denemek; büyük extraction'ları bölmek |
+| Schema altında ret | Güvenlik reddi grammar'ın önüne geçer | Ret finish reason'ı ya da alanıyla birlikte uyumsuz metin | Route başına ret oranı; parse'tan önce kontrol | Bir fallback'e ya da insan kuyruğuna yönlendirmek; aynı isteği asla döngü içinde yeniden denememek |
+| Zorla uydurma | Required ve null olamayan alan ya da kapalı enum, kaynakta değer yok | Makul değerler, sıfır null, hata yok | Alan başına null ve `OTHER` oranının baseline ile karşılaştırılması; kanıt alanı kontrolleri | Nullable alanlar, kaçış enum değerleri, değerden önce kanıt; etkilenen kayıtları geriye dönük düzeltmek |
+| Derleme gecikmesi sıçraması | Yeni ya da değişmiş schema'ya tüm trafiğin gelmesi | Deploy'da p99 gecikme sıçraması, timeout'lar | Schema hash'i başına ilk istek gecikmesi; gecikme grafiklerinde deploy işaretleri | Trafik kaydırmadan önce grammar'ı ısıtmak; schema'ları kararlı tutmak; istek başına üretilen schema'lardan kaçınmak |
+| Karmaşıklık reddi | Çok fazla opsiyonel ya da union alan, derin iç içelik | "Schema too complex" gibi 400 hataları | Deploy'da hata koduna göre hata oranı | Düzleştirmek, alanları açık varsayılanlarla required yapmak, birkaç çağrıya bölmek |
+| Yok sayılan kısıt | Katman desteklenmeyen keyword'leri sessizce ayıklar | Değerler schema'nın "beyan ettiği" sınırları ihlal eder | Kısıt kontrollerinde anlamsal doğrulayıcı hataları | Desteklenmeyen keyword'leri schema'dan çıkarmak; doğrulayıcıda zorlamak |
+| Yerleşimden kaynaklanan kalite kaybı | Kanıttan önce yanıt alanı; uzun akıl yürütmenin JSON'a zorlanması | Serbest biçimli baseline'dan düşük doğruluk | Eşleştirilmiş eval: aynı set, kısıtlı ve kısıtsız | Kanıt önce sıralama; akıl yürütmeyi bir thinking kanalında ya da ayrı bir çağrıda yapmak |
+
+Truncation, strict bir yolun hâlâ ürettiği tek sözdizimi hatasıdır. Streaming yapan bir istemci limite kadar dokümanın geçerli bir önekini alır; bu, kısmi JSON parser'larını aşamalı render için cazip, nihai finish reason bilinmeden alanlar üzerinde herhangi bir şey aksiyon alırsa da tehlikeli kılar. Streaming mekaniği ve timeout'ları [Timeout, Streaming ve İptal](/ai-systems-architecture/tr/reliability/provider-failures/timeouts-streaming/) sayfasında ele alınır; structured output için kural, bir alanın ancak doküman tamamlandığında ve finish reason normal bir duruş olduğunda kesinleşmesidir.
+
+Bir structured output tasarımının çalıştığını kanıtlayan ölçüm, strict bir yolun yapısı gereği %100'de tuttuğu parse oranı değildir. Her alanın bulunmadığı dokümanları da içeren etiketli bir set üzerinde, production schema'sıyla çalıştırılan ve aynı setin kısıtsız sonucuyla karşılaştırılan alan düzeyinde doğruluktur; böylece kısıtın kalite maliyeti ya da kazancı ölçülmüş bir sayı olur. Veri seti oluşturma [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında ele alınır. Production'da regresyon sinyalleri alan başına null oranları, `OTHER` oranları, enum dağılımı kaymaları, finish reason karışımı ve schema hash'i başına ilk istek gecikmesidir. Bir schema değişikliği, çıktının her tüketicisi için bir sözleşme değişikliğidir ve Distributed Systems Handbook'taki [Şema Evrimi ve Schema Registry](https://gorkemsari.github.io/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasında anlatılan, herhangi bir mesaj schema'sıyla aynı uyumluluk kurallarıyla evrilir: nullable bir alan eklemek uyumludur, bir alanı required yapmak ya da bir enum değerini kaldırmak değildir.
+
+:::caution[Schema'ya uygun çıktı yine de güvenilmez girdidir]
+Bir schema, context'in bir kısmını kontrol eden saldırganın modele ne ürettirebileceğini daraltır: bir enum alanı URL taşıyamaz, bir boolean talimat taşıyamaz. String alanlar açık kanal olarak kalır ve enjekte edilmiş bir talimat içeren doküman, hangi geçerli enum değerinin seçileceğini yine de yönlendirebilir. Her yapılandırılmış yanıtı, [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında anlatıldığı gibi sonraki bileşen için güvenilmez girdi olarak ele alın ve hiçbir alanın model dışındaki bir yetkilendirme kontrolü olmadan bir tool, alıcı ya da sorgu seçmesine izin vermeyin.
+:::
+
+## Bir Zorlama Seviyesi Seçmek
+
+Karar uygulama başına değil, çıktı sözleşmesi başına verilir ve çıktıyı kodun tüketip tüketmediğiyle başlar.
+
+```mermaid
+flowchart TD
+    Q1{"Does code parse this output?"} -->|"no"| FREE["Free text, no schema"]
+    Q1 -->|"yes"| Q2{"Strict schema supported on every route?"}
+    Q2 -->|"yes"| Q3{"Several alternative structures?"}
+    Q3 -->|"no"| RESP["Schema-constrained response"]
+    Q3 -->|"yes"| TOOLS["Strict extraction tools, one per structure"]
+    Q2 -->|"no"| Q4{"Strict tools supported?"}
+    Q4 -->|"yes"| TOOLS
+    Q4 -->|"no"| PROMPT["Prompted JSON, validator, bounded repair"]
+    RESP --> SEMV["Semantic validation and per-field monitoring"]
+    TOOLS --> SEMV
+    PROMPT --> SEMV
+```
+*Zorlama seviyesini seçmek. Her yapılandırılmış yol anlamsal doğrulamada biter; seçim yalnızca sözdizimsel kontrolün yerini değiştirir.*
+
+Diyagramdaki ikinci soru birincil route'la değil, her route'la ilgilidir. Fallback provider'ı ya da self-hosted ikincil modeli olan bir sistem, failover sırasında route'larından herhangi birinin desteklediği en zayıf zorlamayla çalışır; dolayısıyla ya her route strict yolu destekler ya da doğrulayıcı ve onarım yolu zaten var olmalıdır ve strict yol birincil route'un bir optimizasyonudur. Routing ve fallback tasarımı [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) ve [Fallback Zincirleri ve Graceful Degradation](/ai-systems-architecture/tr/reliability/provider-failures/fallback-degradation/) sayfalarında ele alınır.
+
+Extraction, sınıflandırma ve bir parser'ı besleyen her çıktı için, ihtiyaç duyduğunuz schema özelliklerini destekleyen katmanlarda, kaynağın eksik bırakabileceği her şey için nullable alanlar ve kaçış değerleriyle ve kanıt alanlarını destekledikleri değerlerden önce sıralayarak schema kısıtlı yanıtlar kullanın. Model birkaç çıktı yapısı arasında seçim yapmalıysa ya da bir route'ta yanıt yolu yoksa strict extraction tool'ları kullanın. Bir route'ta hiç zorlama yoksa bir doğrulayıcı ve tek, sınırlı bir onarım retry'ı ile prompt tabanlı JSON kullanın ve hata oranını ölçün, çünkü yaklaşık %1'in üzerinde onarım yolu uç gecikmenizi belirler. Hedef format JSON değilse, örneğin hosted JSON Schema desteğinin ifade edemediği kısıtlı bir sorgu dili ya da bir komut sözdizimiyse, self-hosted bir grammar engine kullanın.
+
+Constrained decoding'i anlamsal doğrulamanın yerine koymayın: `total`'ın bir pattern'e uyan bir string olduğunu garanti eder, faturadaki toplam olduğunu asla garanti etmez. Uzun akıl yürütmeyi JSON alanlarına zorlamayın; ona bir thinking kanalı ya da ayrı, kısıtsız bir çağrı verin ve yalnızca nihai yanıtı kısıtlayın. Schema'ları her istekte çalışma anı verisinden üretmeyin; bu, grammar caching'i boşa çıkarır ve hassas değerleri provider tarafındaki bir cache'e koyabilir. Ve tüketicisi düzyazı okuyan bir insan olan yanıtlar için structured output kullanmayın; garanti orada hiçbir şey kazandırmaz, format koşullaması ise akıcılığa mal olabilir.
+
+Bu konuyla sık karıştırılan iki komşu vardır. Değerlerin doğru olduğunu kontrol etmek, başarısız çıktıları onarmak ve ne zaman vazgeçileceğine karar vermek [Çıktı Doğrulama ve Onarım Döngüleri](/ai-systems-architecture/tr/reliability/output-reliability/output-validation/) sayfasının konusudur ve bu sayfanın ürettiğini tüketir. Aynı girdinin çağrılar arasında aynı çıktıyı üretmesini sağlamak [Determinizm Kontrolü: Temperature, Seed ve Caching](/ai-systems-architecture/tr/reliability/output-reliability/determinism/) sayfasının konusudur; schema her yanıtın biçimini kısıtlar, hangi yanıtın çekileceğini değil.
+
+## İleri Okuma
+
+- Brandon T. Willard and Rémi Louf, *Efficient Guided Generation for Large Language Models*, arXiv:2307.09702, 2023.
+- Yixin Dong, Charlie F. Ruan, Yaxing Cai, Ruihang Lai, Ziyi Xu, Yilong Zhao, and Tianqi Chen, *XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models*, arXiv:2411.15100, 2024.
+- Luca Beurer-Kellner, Marc Fischer, and Martin Vechev, *Guiding LLMs The Right Way: Fast, Non-Invasive Constrained Generation*, ICML, 2024.
+- Zhi Rui Tam, Cheng-Kuang Wu, Yi-Lin Tsai, Chieh-Yen Lin, Hung-yi Lee, and Yun-Nung Chen, *Let Me Speak Freely? A Study on the Impact of Format Restrictions on Performance of Large Language Models*, EMNLP Industry Track, 2024.
+- Saibo Geng, Hudson Cooper, Michał Moskal, and colleagues, *JSONSchemaBench: A Rigorous Benchmark of Structured Outputs for Language Models*, arXiv:2501.10868, 2025.
+- OpenAI, *Structured model outputs*, OpenAI API documentation; Anthropic, *Structured outputs*, Claude API documentation.

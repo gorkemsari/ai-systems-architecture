@@ -1,3 +1,243 @@
 ---
 title: "Structured Output: JSON Schema, Constrained Decoding, and Tool-Based Extraction"
+description: How schema-constrained decoding masks tokens to guarantee JSON shape, what it cannot guarantee, and how schema design and tool-based extraction change quality.
+lastUpdated: 2026-12-10
 ---
+
+Structured output is the set of techniques that make a model's response consumable by code: the response must parse, match a declared schema, and carry values in the types and fields a downstream parser expects. There are four ways to get it. The prompt can describe the format and the caller can hope. A provider's JSON mode can guarantee that the response is syntactically valid JSON of any shape. Schema-constrained decoding can guarantee that the response matches a specific JSON Schema, because the serving stack removes every token that would violate the schema before the sampler picks one. And a tool definition whose input schema is the target structure can be used as an extraction device: the model "calls" the tool, and the caller takes the arguments as the result without executing anything.
+
+Without one of these, every consumer of model output carries a parser full of special cases: code fences around the JSON, a trailing explanation after it, a single quote instead of a double quote, a field renamed from `total_amount` to `total`, a number written as `"1.250,00"`. Each failure is rare, and at production volume each rare failure is a daily ticket. The typical first fix is a retry with the parse error appended to the conversation, which works most of the time and doubles latency for exactly the requests that already went wrong.
+
+The core trade-off is between the strength of the syntactic guarantee and what the guarantee costs and hides. Constrained decoding turns "usually valid" into "valid unless truncated or refused", but only for the subset of JSON Schema the serving stack can compile, at the price of grammar compilation latency on new schemas and a dependency on provider-specific features. More subtly, it moves errors from a loud channel to a silent one. A model that would have written `"N/A"` into a date field, and failed validation, is now forced to write a date. The output parses, the dashboard stays green, and the value is invented. The shape is guaranteed; the content never is, and every structured-output design has to decide where the content check lives.
+
+```mermaid
+flowchart LR
+    P["Prompted format"] --> PJ["Text that may be JSON"]
+    JM["JSON mode"] --> VJ["Valid JSON, any shape"]
+    CS["Strict schema decoding"] --> SJ["Schema-valid JSON"]
+    TE["Strict tool as extractor"] --> SJ
+    PJ --> PARSE["Parse and schema check in code"]
+    VJ --> PARSE
+    SJ --> SEM["Semantic validation in code"]
+    PARSE --> SEM
+    SEM --> APP["Downstream system"]
+```
+*Four enforcement levels and what code still has to check after each. Only the semantic check is never optional.*
+
+The diagram reads as a transfer of responsibility. The weaker the generation-time guarantee, the more checking moves into the caller's code: prompted output needs parsing and schema validation, JSON mode needs schema validation, and the two strict paths need neither. All four paths converge on semantic validation, because no decoding method can check that an amount matches the invoice or that a referenced ID exists. That last box is the subject of [Output Validation and Repair Loops](/ai-systems-architecture/en/reliability/output-reliability/output-validation/); this page covers everything to its left.
+
+## Constrained Decoding: Masking the Vocabulary One Token at a Time
+
+A model generates one token at a time. At each step it produces a score (a logit) for every entry in its vocabulary, the sampler turns the scores into probabilities, and one token is drawn, as described in [Anatomy of an LLM as a System Component](/ai-systems-architecture/en/foundations/ai-component-model/llm-anatomy/). Constrained decoding inserts one operation before the draw: every token that cannot continue a valid output under the schema gets its probability set to zero, and the remaining probabilities are renormalized. The model's weights are untouched; only the set of tokens the sampler may choose from changes, step by step.
+
+The constraint has to be expressed in a form that can answer, after any prefix, "which next tokens keep this a valid prefix?". The serving stack therefore compiles the JSON Schema into a formal grammar. A flat schema with fixed keys, enums, and simple string patterns can be compiled into a regular expression, and a regular expression into a finite-state machine (FSM), an automaton whose current state summarizes everything relevant about the prefix. Nested objects, arrays of objects, and recursive definitions (`$ref` pointing back to an enclosing definition) need a context-free grammar (CFG), recognized by a pushdown automaton, which is an FSM with a stack that remembers how many brackets and braces are still open. OpenAI's August 2024 announcement of Structured Outputs states that it converts the schema into a context-free grammar for exactly this reason: FSMs cannot represent recursive and deeply nested structures.
+
+```mermaid
+stateDiagram-v2
+    [*] --> ExpectOpenBrace
+    ExpectOpenBrace --> ExpectKey: open brace
+    ExpectKey --> ExpectColon: key status in quotes
+    ExpectColon --> ExpectValue: colon
+    ExpectValue --> InEnum: opening quote
+    InEnum --> InEnum: prefix of approved or pending
+    InEnum --> ExpectClose: closing quote after full value
+    ExpectClose --> Accept: close brace
+    Accept --> [*]: end of sequence allowed only here
+```
+*The automaton for a one-field schema whose `status` must be `approved` or `pending`. Whitespace transitions are omitted. A token is allowed only if all of its characters can be consumed from the current state.*
+
+Walking through the automaton shows the two properties that make the guarantee hold. First, every transition corresponds to characters that keep the output a prefix of some valid document, so at no step can the sampler emit a token that leads to a dead end. In the `InEnum` state, after the characters `appr`, the only allowed continuations are tokens that spell a prefix of `oved` followed by the closing quote; `approximately` is masked even if the model scored it highest. Second, the end-of-sequence token is allowed only in the accepting state. Together these give the correctness argument: if generation ends because the model emitted end-of-sequence, the output is a complete member of the grammar's language, which is the schema-valid set. The argument has two explicit exits, and both matter in production. Generation can end because it hit the output-token limit, in which case the output is a valid prefix but not a valid document. And the provider can stop the constrained path to return a refusal, which may not match the schema at all.
+
+### Making the Mask Cheap Enough to Run Every Step
+
+The mask must be computed for every generated token, over a vocabulary that in current models has on the order of a hundred thousand or more entries, while the GPU waits. The naive method, trying every vocabulary entry against the automaton at every step, is too slow, and the engineering of constrained decoding is mostly about avoiding it.
+
+For FSMs, Willard and Louf (2023, the method behind the Outlines library) showed that the work can be moved to compile time: for each automaton state, precompute the set of vocabulary tokens whose characters can be consumed from that state, and store it as an index. At run time the mask is a lookup. For pushdown automata the stack makes this impossible in general, because whether a token is allowed can depend on what is on the stack. XGrammar (Dong and colleagues, 2024) splits the vocabulary instead: tokens whose validity depends only on the current grammar position (context-independent) are precomputed, and only the small remainder (context-dependent) is checked at run time against a persistent stack; the mask computation is overlapped with the GPU's forward pass so it adds little to step latency. The authors report up to 100x speedup over earlier engines and near-zero end-to-end overhead in serving. The JSONSchemaBench study (Geng and colleagues, 2025) reported that constrained decoding can even be faster than unconstrained generation, by up to 50% in its setup; the usual explanation is that where the grammar allows only one continuation (a fixed key name, a closing brace), an engine can emit those tokens without sampling.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Application
+    participant P as Provider API
+    participant C as Grammar cache
+    participant G as Grammar engine
+    participant M as Model forward pass
+    participant S as Sampler
+    A->>P: request with JSON Schema
+    P->>C: look up compiled grammar by schema hash
+    alt cache miss
+        C->>G: compile schema to grammar and token index
+        Note over C,G: seconds on first use, then cached
+    end
+    loop every output token
+        M->>S: logits for whole vocabulary
+        G->>S: allowed-token mask for current state
+        S->>S: zero masked tokens, renormalize, draw
+        S->>G: advance automaton with chosen token
+    end
+    P-->>A: JSON text plus finish reason
+```
+*Request path with constrained decoding. Compilation happens once per distinct schema; masking happens once per token.*
+
+Steps 2 and 3 have no counterpart in plain generation. The first request with a new schema pays compilation, which OpenAI's 2024 announcement described as typically under ten seconds and up to about a minute for complex schemas, and which Anthropic's documentation (as of December 2026) bounds with a 180-second timeout and caches for 24 hours from last use. Any structural schema change is a new cache key. Steps 4 to 7 are the per-token loop; their correctness depends on step 7 advancing the automaton with exactly the drawn token, which is why constrained decoding lives inside the serving stack and cannot be bolted on by a caller who sees only finished text.
+
+### Why the Mask Can Hurt Quality
+
+Masking changes the sampled distribution, with two side effects.
+
+The first is forced compliance. The mask can remove the token the model scored highest, and renormalization then promotes whatever valid token scored next. If the model's preferred continuation in a date field was "the invoice does not show a due date", the schema that allows only a date string turns that preference into the most plausible-looking date. Nothing in the logs records that the model was overruled. The mechanism that guarantees shape is the same mechanism that manufactures values when the schema has no legal way to express "absent", "unknown", or "none of these".
+
+The second is token misalignment. A grammar is defined over characters, the model over subword tokens learned from ordinary text, in which a sequence like `{"` or `":` is often a single token. An engine that constrains character by character, or that forbids a merged token because it straddles a grammar boundary, can force the model into token sequences it rarely saw in training. Beurer-Kellner, Fischer, and Vechev (ICML 2024) showed that misaligned constraints can significantly reduce task accuracy and that subword-aware constraining avoids most of the loss. Hosted providers do not document how their engines handle this; with self-hosted engines it is one reason backends differ in quality on the same schema.
+
+Whether constrained output is less accurate than free output is contested. Tam and colleagues (EMNLP Industry Track 2024) found that restricting models to formats such as JSON significantly reduced reasoning performance compared with free-form answers, and that stricter format constraints generally caused larger drops. JSONSchemaBench reported the opposite direction on its tasks: constrained decoding improved downstream accuracy by up to 4 points, for example GSM8K from 80.1% to 83.8% with the Guidance engine, though not uniformly across engines. The position this handbook takes is that the two results measure different things. The losses come mostly from forcing the answer to appear before the reasoning that would produce it, and from format instructions competing with task instructions in the prompt; the gains come from removing format errors that free generation makes. Both effects are design choices in the schema and the pipeline, not properties of constrained decoding as such, which is why the next section treats the schema as part of the prompt.
+
+## Schema Design Is Prompt Design
+
+A schema plays two roles at once: it is a grammar that the engine enforces, and it is text that the model reads, because providers serialize the schema (or a description of it) into the context. Anthropic's documentation states that structured outputs add a system prompt describing the format, which costs input tokens, and providers document field descriptions as the way to steer values, which works only because the model reads them. Field names, descriptions, enum values, and field order therefore shape the answer distribution as much as any instruction does.
+
+Field order matters because decoding is left to right. A model that must emit `"verdict"` before `"evidence"` commits to a verdict with nothing generated to condition on, and then writes evidence that justifies whatever it committed to. Placing an evidence or quoted-source field first lets the verdict be conditioned on text the model has just written. Providers do not all preserve declared order: OpenAI's guide states that output keys follow the order of the schema the model receives, and Anthropic's documentation states that required properties are emitted first, in schema order, followed by optional ones. An ordering strategy has to be checked against the target provider's rule. Anthropic documents that a property asking for the model's step-by-step reasoning can trigger a refusal, and recommends asking for a short explanation instead; reasoning models with a separate thinking channel are the better place for long reasoning, and grammar enforcement on several stacks applies only to the final answer, not to the thinking section (Anthropic's documentation states that grammar state resets between sections; vLLM combines structured outputs with a reasoning parser).
+
+Every field needs a legal way to say "not present". Under OpenAI's strict mode every property must be listed as required, and optionality is expressed as a union with null, for example `"type": ["string", "null"]`. A field that is required and not nullable is an instruction to invent a value whenever the source does not contain one. Enums need the same escape: a classification field whose values are exactly the business categories forces every out-of-distribution input into one of them, while an explicit `OTHER` or `UNCLASSIFIED` value turns the same inputs into a measurable rate.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "due_date_evidence": { "type": "string",
+      "description": "Exact text of the line that states the due date, or empty" },
+    "due_date": { "type": ["string", "null"], "format": "date",
+      "description": "ISO date from that line; null if no due date is printed" },
+    "total": { "type": "string", "description": "Decimal as printed, e.g. 1250.00" },
+    "currency": { "type": "string", "enum": ["EUR", "TRY", "USD", "OTHER"] }
+  },
+  "required": ["due_date_evidence", "due_date", "total", "currency"],
+  "additionalProperties": false
+}
+```
+
+Four decisions in this schema carry the design. The evidence field comes before the value it supports, so the date is generated after the model has copied the relevant line. The date is nullable and the description says when to use null, which gives the model's "absent" preference a legal path. The total is a string, not a number: decimal amounts as JSON numbers invite binary floating-point surprises and locale confusion, and the parser that converts the string is deterministic code the team controls. The currency enum has `OTHER`, so an invoice in an unexpected currency becomes a counted exception instead of a mislabeled amount.
+
+Schema-language support is a subset, and the subsets differ. Numeric bounds, string length limits, and complex patterns are supported by some engines and rejected or ignored by others. A keyword that causes a 400 error is discovered in development; a keyword that is silently stripped, so that `maxLength: 20` is accepted and not enforced, is discovered in production. Constraints the engine cannot enforce belong in the semantic validator, not in the schema, where a reviewer will assume they hold.
+
+:::danger[Required non-null fields manufacture data]
+A field that is required, not nullable, and constrained to a format such as a date or an enum cannot express "absent". When the source lacks the value, constrained decoding produces the most plausible valid value instead, the output passes every syntactic check, and the fabricated value enters the system of record. Give every extracted field a null or `OTHER` path, say in its description when to use it, and monitor the rate at which that path is taken.
+:::
+
+### Worked Example: Trading Loud Failures for Silent Ones
+
+Assume, for illustration, an invoice-extraction service processing 200,000 documents a day. Each call has 1,800 input tokens and 250 output tokens, and the model is priced at 3 USD per million input tokens and 15 USD per million output tokens (illustrative prices, not a specific provider's list price as of December 2026). A call costs 1,800 × 3 / 1,000,000 + 250 × 15 / 1,000,000 = 0.0054 + 0.00375 = 0.00915 USD, so the base load is 1,830 USD a day.
+
+With prompted JSON and a validator, assume 3% of responses fail parsing or schema validation: 6,000 a day. Each gets one repair retry that carries the original input, the failed output, and a 100-token error message, so 2,150 input tokens and 250 output tokens: 0.00645 + 0.00375 = 0.0102 USD, or 61.20 USD a day for all retries. Assume 20% of retries fail again, sending 1,200 documents a day to a manual queue. The token cost of repair is about 3% of the base; the real costs are the 1,200 manual reviews and the tail latency. Because 3% of requests take two round trips, the 99th-percentile latency is a retry latency: any failure rate above 1% puts the repair path inside p99.
+
+Switching to schema-constrained decoding removes syntax and schema failures except truncation. Assume the provider's format instructions add 150 input tokens per call (illustrative; providers do not publish this figure): 200,000 × 150 × 3 / 1,000,000 = 90 USD a day, more than the retries cost. Assume 0.05% of calls hit the output limit, 100 a day, retried with a higher limit. The manual queue for format errors drops from 1,200 to roughly zero, and p99 returns to single-call latency. On token cost alone the switch is neutral; it pays for itself through the queue and the tail.
+
+Now the silent side. Assume 8% of invoices, 16,000 a day, print no due date. The prompted design's validator accepted `null` for a missing date, and the model used it. During migration the team listed every field as required, as strict mode demands, and declared `due_date` as a plain date string without the null union. Under the grammar `null` is no longer legal, and the model must emit some date. If it emits a fabricated date for a quarter of these documents, that is 16,000 × 0.25 = 4,000 wrong due dates a day, every one of them schema-valid. The migration removed 1,200 visible failures and created 4,000 invisible ones. Making the field nullable, with a description of when to use null and an evidence field before it, gives the model's preferred answer a legal path; if fabrication falls to 1% of the no-date documents, that is 160 a day, and those are catchable by a semantic check that requires the evidence text to contain the date.
+
+The numbers are illustrative; the structure is general. The saving scales with the prompted failure rate, the fabrication cost with how often the source lacks what a non-nullable field demands, and the signal that exposes the second is a per-field null rate that collapses when the decoding method changes.
+
+## Tool-Based Extraction and Provider Differences
+
+Before native schema enforcement existed, the reliable way to get structured data from most hosted models was to define a tool whose input schema was the desired structure and force the model to call it. The mechanics of tool calling, in which the model emits a tool name and JSON arguments and the client executes the tool and returns a result, are covered in [Tool Calling Mechanics](/ai-systems-architecture/en/agents/tools-and-protocols/tool-calling/). Extraction uses only the first half: the caller sets tool choice to require that specific tool, reads the arguments, and never executes anything.
+
+The pattern is still useful for three reasons. Several stacks offer strict schema enforcement for tool arguments through the same grammar pipeline as for responses (Anthropic's `strict: true` on a tool definition, OpenAI's strict function definitions), so the guarantee is identical. A set of extraction tools with different schemas lets the model select which structure applies, a discriminated union expressed as a tool choice instead of an `anyOf`, which keeps grammar size down on stacks that limit union types. And code that already handles tool calls can reuse its parsing, tracing, and validation path. The costs are input tokens per tool definition, provider-specific interactions between forced tool choice and reasoning features, and traces in which an extraction looks like an action. Where native schema-constrained responses exist, they are the default for single-structure extraction.
+
+| Approach | Guarantee | Cost and risk | When to prefer |
+|---|---|---|---|
+| Prompted format plus parser | None at generation time; failure rate measured, often low single-digit percent | Repair loop latency and cost; parser special cases | Models or stacks with no schema support; free-text answers with light structure |
+| JSON mode | Valid JSON syntax, any shape | Schema still checked in code; without a JSON instruction some models emit whitespace until the token limit | Legacy integrations only; prefer a schema whenever one can be written |
+| Schema-constrained response | Schema-valid unless truncated or refused | Compile latency on new schemas; schema-language subset; forced values when no escape exists | Default for extraction and classification feeding code on supporting stacks |
+| Strict tool as extractor | Same as schema-constrained, per tool | Tool-definition tokens; interaction with forced tool choice and reasoning; trace noise | Choosing among several output structures; reusing an existing tool-call pipeline |
+| Self-hosted grammar engine | Schema-valid; also regex, choice lists, and custom grammars | Engine choice affects coverage and quality; you own upgrades | Self-hosted models; formats that are not JSON (SQL subsets, DSLs) |
+
+The JSON-mode caveat comes from OpenAI's guide (as of December 2026), which also notes that the API rejects JSON-mode requests whose context does not contain the word "JSON". It shows the principle of this page in one case: the grammar allows whitespace, the mask cannot create intent, and a model not asked for JSON puts its mass on the only legal tokens that commit to nothing.
+
+### Provider and Engine Behavior as of December 2026
+
+The request shape, the supported subset, and the failure behavior differ by stack. The table reflects official documentation consulted in December 2026.
+
+| Stack | How it is requested | Subset and handling of unsupported keywords | Documented limits and quirks |
+|---|---|---|---|
+| OpenAI API | `text.format` with type `json_schema` and `strict: true` (Responses); `response_format` (Chat Completions) | All properties required, `additionalProperties: false`, optional via null union; root must be an object; `allOf`, `not`, `if`/`then`/`else` unsupported; unsupported keyword with strict returns an error | Up to 5,000 properties, 10 nesting levels, 1,000 enum values; first request per schema has extra latency; `refusal` field on refusals |
+| Anthropic Claude API | `output_config.format` with type `json_schema`; `strict: true` on tools | `additionalProperties` must be false; numeric bounds and string length unsupported (400 error; SDKs move them into descriptions); simple regex only | 20 strict tools, 24 optional parameters, 16 union-typed parameters per request; grammar cached 24 hours from last use; 180-second compile timeout; required properties emitted first; enum capitalization not guaranteed; `stop_reason` of `refusal` or `max_tokens` can yield non-conforming output |
+| Google Gemini API | Response format with MIME type `application/json` plus a JSON Schema | Unenforced keywords such as `minLength`, `maxLength`, `uniqueItems` are ignored rather than rejected | Very large or deeply nested schemas rejected with `400 INVALID_ARGUMENT`; documentation advises validating values in application code |
+| vLLM (self-hosted) | `structured_outputs` request field with `json`, `regex`, `choice`, `grammar`, or `structural_tag` | Depends on backend: `auto` selects among xgrammar, guidance, outlines, lm-format-enforcer | Older `guided_*` parameters removed in v0.12.0; reasoning models combined through a reasoning parser |
+
+Three consequences follow from the table. Enum comparisons must be case-insensitive, and enums must not contain values that differ only in case, because at least one stack documents capitalization drift with no error. The finish reason must be checked before parsing, because refusals and token-limit stops are documented to return non-conforming output on OpenAI and Anthropic and should be assumed possible elsewhere. And a schema that is portable in syntax is not portable in meaning when one stack rejects a keyword that another ignores. A multi-provider abstraction layer has to represent these differences as declared capabilities, as described in [Vendor Lock-in and the Abstraction Layer](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/), and its contract tests have to run the same schema through every route.
+
+:::tip[Keep sensitive data out of the schema itself]
+Providers cache compiled grammars separately from prompts and responses. Anthropic's documentation (as of December 2026) states that under zero data retention only the JSON schema is cached, for up to 24 hours since last use, and that PHI must not appear in property names, enum values, const values, or patterns. Generating schemas dynamically from customer data, for example an enum of the customer's account names, puts that data into a store with different retention guarantees. Build schemas from types, not from records.
+:::
+
+## Failure Modes and Operations
+
+Structured-output failures fall into two groups. The loud ones (truncation, refusals, compile errors, compile latency) produce errors or finish reasons that a caller can check. The silent ones (fabricated values, mislabeled enums, quality loss from field order, ignored constraints) produce valid output and are found only by measuring content.
+
+```mermaid
+timeline
+    title Required field added without a null path
+    Day 1 1000 : Schema v8 adds required non-null tax_id
+    Day 1 1001 : First requests compile the new grammar
+               : p99 latency rises, upstream timeouts trigger retries
+    Day 1 1020 : Grammar cached, latency back to normal
+    Day 2 to 8 : Parse failures zero, dashboards green
+    Day 9 1400 : Reconciliation finds invented tax IDs on records
+               : from suppliers that print none
+```
+*An illustrative incident. The schema change caused a loud, short latency event and a quiet, long data-quality event; only the first was visible on standard dashboards.*
+
+Schema changes deserve the same release discipline as prompt changes. A new schema is a new cache key, so deploying it to all traffic at once makes every in-flight caller pay compilation together, and if the upstream timeout is shorter than the compile time, retries arrive while the first compilation is still running. Warming the grammar with one request before shifting traffic avoids the spike. The second event is forced compliance, now caused by a release. The null rate of `tax_id` is zero from the first minute, which is itself the alarm: a new field that is never empty, on documents where it is sometimes missing, is fabricating.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Truncated object | Output reaches the token limit mid-document | Parse error on a response from a strict path | Finish reason `length` or `max_tokens` rate per schema | Size the limit from the observed p99 output length; retry once with a higher limit; split large extractions |
+| Refusal under schema | Safety refusal takes precedence over the grammar | Non-conforming text with a refusal finish reason or field | Refusal rate per route; check before parsing | Route to a fallback or human queue; never retry the identical request in a loop |
+| Forced fabrication | Required non-null field or closed enum, value absent in source | Plausible values, zero nulls, no errors | Null rate and `OTHER` rate per field against baseline; evidence-field checks | Nullable fields, escape enum values, evidence before value; backfill affected records |
+| Compile latency spike | New or changed schema hit by full traffic | p99 latency spike on deploy, timeouts | First-request latency per schema hash; deploy markers on latency charts | Warm the grammar before traffic shift; keep schemas stable; avoid per-request generated schemas |
+| Complexity rejection | Too many optional or union fields, deep nesting | 400 errors such as "schema too complex" | Error rate by error code on deploy | Flatten, make fields required with explicit defaults, split into several calls |
+| Ignored constraint | Stack strips unsupported keywords silently | Values violate bounds the schema "declares" | Semantic validator failures on constraint checks | Remove unsupported keywords from the schema; enforce them in the validator |
+| Quality loss from layout | Answer field before evidence; long reasoning forced into JSON | Lower accuracy than free-form baseline | Paired eval: same set, constrained vs unconstrained | Evidence-first ordering; reasoning in a thinking channel or a separate call |
+
+Truncation is the only syntax failure a strict path still produces. A streaming client receives a valid prefix of the document until the limit, which makes partial JSON parsers attractive for progressive rendering, and dangerous if anything acts on fields before the final finish reason is known. Streaming mechanics and their timeouts are covered in [Timeouts, Streaming, and Cancellation](/ai-systems-architecture/en/reliability/provider-failures/timeouts-streaming/); for structured output the rule is that a field is final only when the document is complete and the finish reason is a normal stop.
+
+The measurement that proves a structured-output design works is not the parse rate, which a strict path holds at 100% by construction. It is field-level accuracy on a labeled set that includes documents where each field is absent, run with the production schema and compared against the same set without constraints, so the quality cost or gain of the constraint is a measured number; dataset construction is covered in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). In production, the regression signals are per-field null rates, `OTHER` rates, enum distribution shifts, finish-reason mix, and first-request latency per schema hash. A schema change is a contract change for every consumer of the output, and it evolves under the same compatibility rules as any message schema, described in the Distributed Systems Handbook's [Schema Evolution and Schema Registry](https://gorkemsari.github.io/distributed-systems/en/communication/async-messaging/schema-evolution-registry/): adding a nullable field is compatible, making a field required or removing an enum value is not.
+
+:::caution[Schema-valid output is still untrusted input]
+A schema narrows what an attacker who controls part of the context can make the model emit: an enum field cannot carry a URL, and a boolean cannot carry an instruction. String fields remain open channels, and a document with an injected instruction can still steer which valid enum value is chosen. Treat every structured response as untrusted input to the next component, as [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/) describes, and never let a field select a tool, a recipient, or a query without an authorization check outside the model.
+:::
+
+## Choosing an Enforcement Level
+
+The decision runs per output contract, not per application, and it starts with whether code consumes the output at all.
+
+```mermaid
+flowchart TD
+    Q1{"Does code parse this output?"} -->|"no"| FREE["Free text, no schema"]
+    Q1 -->|"yes"| Q2{"Strict schema supported on every route?"}
+    Q2 -->|"yes"| Q3{"Several alternative structures?"}
+    Q3 -->|"no"| RESP["Schema-constrained response"]
+    Q3 -->|"yes"| TOOLS["Strict extraction tools, one per structure"]
+    Q2 -->|"no"| Q4{"Strict tools supported?"}
+    Q4 -->|"yes"| TOOLS
+    Q4 -->|"no"| PROMPT["Prompted JSON, validator, bounded repair"]
+    RESP --> SEMV["Semantic validation and per-field monitoring"]
+    TOOLS --> SEMV
+    PROMPT --> SEMV
+```
+*Choosing the enforcement level. Every structured path ends in semantic validation; the choice only moves the syntactic check.*
+
+The second question in the diagram is about every route, not the primary one. A system with a fallback provider or a self-hosted secondary model runs the weakest enforcement any of its routes supports during a failover, so either every route supports the strict path, or the validator and repair path must exist anyway and the strict path is an optimization of the primary. Routing and fallback design are covered in [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/) and [Fallback Chains and Graceful Degradation](/ai-systems-architecture/en/reliability/provider-failures/fallback-degradation/).
+
+Use schema-constrained responses for extraction, classification, and any output that feeds a parser, on stacks that support the schema features you need, with nullable fields and escape values for everything the source may lack, and with evidence fields ordered before the values they support. Use strict extraction tools when the model must choose among several output structures, or when the response path is unavailable on a route. Use prompted JSON with a validator and a single bounded repair retry when a route has no enforcement, and measure its failure rate, because above about 1% the repair path defines your tail latency. Use a self-hosted grammar engine when the target format is not JSON, such as a restricted query language or a command syntax, which hosted JSON Schema support cannot express.
+
+Do not use constrained decoding as a substitute for semantic validation: it guarantees that `total` is a string matching a pattern, never that it is the total on the invoice. Do not force long reasoning into JSON fields; give it a thinking channel or a separate unconstrained call, and constrain only the final answer. Do not generate schemas per request from runtime data, which defeats grammar caching and can place sensitive values into a provider-side cache. And do not use structured output for responses whose consumer is a person reading prose; the guarantee buys nothing there, and the format conditioning can cost fluency.
+
+Two neighbors are commonly confused with this topic. Checking that values are correct, repairing failed outputs, and deciding when to give up is [Output Validation and Repair Loops](/ai-systems-architecture/en/reliability/output-reliability/output-validation/), which consumes what this page produces. Making the same input produce the same output across calls is [Determinism Control: Temperature, Seeds, and Caching](/ai-systems-architecture/en/reliability/output-reliability/determinism/); a schema constrains the shape of every answer, not which answer is drawn.
+
+## Further Reading
+
+- Brandon T. Willard and Rémi Louf, *Efficient Guided Generation for Large Language Models*, arXiv:2307.09702, 2023.
+- Yixin Dong, Charlie F. Ruan, Yaxing Cai, Ruihang Lai, Ziyi Xu, Yilong Zhao, and Tianqi Chen, *XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models*, arXiv:2411.15100, 2024.
+- Luca Beurer-Kellner, Marc Fischer, and Martin Vechev, *Guiding LLMs The Right Way: Fast, Non-Invasive Constrained Generation*, ICML, 2024.
+- Zhi Rui Tam, Cheng-Kuang Wu, Yi-Lin Tsai, Chieh-Yen Lin, Hung-yi Lee, and Yun-Nung Chen, *Let Me Speak Freely? A Study on the Impact of Format Restrictions on Performance of Large Language Models*, EMNLP Industry Track, 2024.
+- Saibo Geng, Hudson Cooper, Michał Moskal, and colleagues, *JSONSchemaBench: A Rigorous Benchmark of Structured Outputs for Language Models*, arXiv:2501.10868, 2025.
+- OpenAI, *Structured model outputs*, OpenAI API documentation; Anthropic, *Structured outputs*, Claude API documentation.
