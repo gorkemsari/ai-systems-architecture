@@ -1,3 +1,287 @@
 ---
 title: "Prompt Caching: Structure, Savings, and Invalidation"
+description: How providers and serving engines reuse the KV state of an exact prompt prefix, what a hit costs and saves, and which changes silently invalidate it.
+lastUpdated: 2026-12-12
 ---
+
+Prompt caching is the reuse of the attention key-value (KV) state that a model computed for the beginning of an earlier request. When a new request starts with exactly the same tokens, the serving system loads the stored state for that prefix instead of recomputing it, and only the remaining tokens go through prefill, the phase in which every input token is processed before the first output token. The saving is real on two axes: providers bill cached input tokens at a fraction of the base input price, and time to first token falls because most of the prefill work is skipped. The output is unchanged, because the stored state is the same state the model would have computed.
+
+The problem it solves is structural. Production prompts are mostly repetition: the same system policy, tool definitions, examples, and reference documents travel with every request of a route, and a conversation resends its whole history on every turn. Without caching, a route with a 20,000-token stable prefix pays to prefill those 20,000 tokens on every call, and an agent loop that makes 30 model calls over a growing transcript pays for the early turns 30 times. With caching, the same traffic can cost a fraction as much in input, as the worked example below shows, but only if the prompt is structured so the repetition is byte-identical and the cache entry is still alive when the next request arrives.
+
+The core trade-off is between reuse and flexibility, with a lifetime dimension that most teams underestimate. A cache matches only an exact prefix, so everything that varies per request must come after everything that does not, and one variable value early in the input makes the rest of it uncacheable. A cache entry lives for minutes to hours, so the saving depends on traffic density per distinct prefix rather than on the design alone: a prefix seen once an hour on a five-minute cache is a write surcharge with no reads. And a cache is a piece of shared state, with the classical questions of invalidation, stampedes, and isolation between the tenants who share it.
+
+This page owns the mechanism, the economics, and the invalidation rules of prefix caching. How the input is layered so the stable parts come first is [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/); what the KV cache is inside a single inference is [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/); returning a stored answer for a similar question, which skips the model entirely, is [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/).
+
+## How a Prefix Cache Matches: Hash Chains, Breakpoints, and Routing
+
+A transformer decoder computes, for every input token, a key vector and a value vector per layer, and each token's vectors depend on that token and on every token before it, never on tokens after it. That causal property is the whole basis of prompt caching. The KV state of the first 10,000 tokens of a request is a function of those 10,000 tokens and the model weights alone, so any later request that starts with the same 10,000 tokens, on the same model, would compute exactly the same state. Storing it and loading it is equivalent to recomputing it.
+
+The same property defines the limits. A cache can only serve a prefix: the state of a passage depends on everything before it, so the same document placed after a different system prompt has different KV vectors and cannot reuse the earlier computation. And any difference at position `i` changes the state of every token after `i`, so a single changed token invalidates the rest of the input from that point, however much of it is identical. Research systems have tried to relax this; *Prompt Cache* (Gim and colleagues, MLSys 2024) precomputes reusable prompt modules at fixed positions declared in a schema. Production APIs, as of December 2026, match exact prefixes only, and that is the model this page designs for.
+
+### The Data Structure: A Chain of Block Hashes
+
+A serving system cannot compare every new request against every stored prefix token by token. It divides the input into fixed-size blocks of tokens and gives each block a hash that covers the block's tokens and the hash of the block before it. The hash of block `n` therefore identifies the entire prefix up to and including block `n`, and finding the longest cached prefix of a new request is a walk along its block hashes until the first one that is not in the cache.
+
+vLLM documents this design for its automatic prefix caching: each block's hash is computed from the parent block's hash, the block's tokens, and extra keys that must also match, such as a LoRA adapter identifier, hashes of multimodal inputs, and an optional per-request cache salt. Only full blocks are cached, so the tail of a prefix that does not fill a block is always recomputed. Blocks with no running request referencing them stay in memory in a least-recently-used free queue and are evicted only when memory is needed for new work. SGLang's RadixAttention (Zheng and colleagues, NeurIPS 2024) keeps the same information in a radix tree whose edges are token sequences, which makes branching prefixes, such as many conversations sharing one system prompt, explicit in the structure.
+
+```mermaid
+flowchart LR
+    B1["Block 1: tools, h1 = H(tokens1)"] --> B2["Block 2: tools, system, h2 = H(h1, tokens2)"]
+    B2 --> B3["Block 3: system, h3 = H(h2, tokens3)"]
+    B3 --> B4A["Block 4: turn 1 of chat A, h4a = H(h3, tokens4a)"]
+    B3 --> B4B["Block 4: turn 1 of chat B, h4b = H(h3, tokens4b)"]
+    B4A --> B5A["Block 5: turn 2 of chat A, h5a = H(h4a, tokens5a)"]
+    X["Edit one token in block 2"] -.->|"new h2, so h3, h4a, h4b, h5a all miss"| B2
+```
+*A prefix cache as a chain of block hashes. Two conversations share blocks 1 to 3 and branch at block 4; an edit in block 2 changes every hash after it.*
+
+The diagram shows both the benefit and the fragility. Chats A and B share the state of the tools and system prompt because their first three block hashes are identical; each pays only for its own turns. The dotted edge shows the invalidation rule as a property of the data structure rather than a policy: editing one token in block 2 produces a different `h2`, and because every later hash includes its parent, nothing after block 2 can be found again. This is why a timestamp at the top of a system prompt costs the entire prompt, not one line.
+
+### Where the Cache Boundary Sits: Breakpoints and Automatic Prefixes
+
+Hosted APIs expose the same mechanism through two control styles. In the explicit style, the caller marks positions in the request where an entry should be written. Anthropic's Messages API, as documented in December 2026, takes a `cache_control` marker on a content block; it allows up to four explicit breakpoints per request, processes the request in the fixed order tools, then system, then messages, and writes an entry only at breakpoints, each entry identified by a cumulative hash of everything before it. A single top-level `cache_control` field enables an automatic mode that moves the breakpoint to the last cacheable block as the conversation grows. On a read, each breakpoint looks back up to 20 block positions for an entry that an earlier request wrote at its own breakpoint; consecutive tool-use blocks and consecutive tool-result blocks count as one position each. Prompts shorter than a model-specific minimum, between 512 and 4,096 tokens depending on the model, are processed without caching and without an error.
+
+In the automatic style, the provider decides. OpenAI's prompt caching guide, as of December 2026, describes caching as enabled by default, with a minimum cacheable prefix of 1,024 visible input tokens for GPT-5.6 and later models, implicit breakpoints at the end of the latest eligible message for those models, and model-dependent intervals for earlier ones. Google's Gemini API applies implicit caching by default to Gemini 2.5 and newer models, with minimums of 2,048 or 4,096 tokens per model, and states that there is no cost-saving guarantee. Gemini also offers explicit caching as a separate resource, described in the next section.
+
+The 20-position lookback has a consequence for agents that is easy to miss. An agent that appends many separate blocks between two requests, for example a user message, several tool calls interleaved with text, and their results, can move the new breakpoint more than 20 positions past the last written entry. The read then finds nothing and the request writes the whole prefix again. Placing an additional breakpoint at a stable earlier position, such as the end of the system prompt, guarantees that at least that part is found.
+
+### Routing: The Cache Lives on a Machine
+
+A KV cache entry is held in accelerator memory, or in a storage tier close to it, on a specific serving machine. A request can only hit the entry if it is routed to a machine that holds it, so a provider's load balancer must route by prefix as well as by load. OpenAI's guide describes this directly: routing considers machine load and a hash of the initial tokens of the prompt, caches live on individual machines, and traffic above about 15 requests per minute for one prefix can overflow to other machines, which then hold no entry. For models before GPT-5.6 the guide describes the `prompt_cache_key` parameter as a routing aid that separates cache reuse between groups of requests, and it advises keeping each group near 15 requests per minute and splitting heavier traffic across keys; for GPT-5.6 and later it describes the key as optional and used for separate cache accounting per customer, user, or workspace.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as Provider router
+    participant M1 as Machine 1 (holds prefix)
+    participant M2 as Machine 2 (cold)
+    C->>R: request 1, prefix P plus question q1
+    R->>R: hash leading tokens, pick machine by prefix and load
+    R->>M1: route
+    M1->>M1: miss, prefill P and q1, store KV for P
+    M1-->>C: response, usage reports cache write for P
+    C->>R: request 2, prefix P plus question q2
+    R->>M1: same prefix hash, same machine
+    M1->>M1: hit, load KV for P, prefill only q2
+    M1-->>C: response, usage reports cache read for P
+    Note over R,M2: Burst above the per-machine share for P
+    C->>R: request 3, prefix P plus question q3
+    R->>M2: overflow to another machine
+    M2->>M2: miss, full prefill, second copy of P
+    M2-->>C: response, usage reports another write
+```
+*Prefix-aware routing on a hosted provider. Steps 2-5 write the entry, steps 7-10 hit it, and steps 12-14 show an overflow that turns a hit into a second write.*
+
+Steps 1 to 5 are a normal miss: the request pays for the full prefill and, on providers that charge for it, a cache write. Steps 6 to 10 are the case the design wants, where only the new question is prefilled. Steps 11 to 14 show why hit rate depends on traffic shape and not only on prompt structure. A burst routes part of the traffic to a machine that does not hold the prefix, and each such request is a miss even though the prompt is byte-identical. On self-hosted fleets the same problem appears across replicas, and the usual fix is to route by a hash of the prefix so that requests sharing a prefix land on the same replica, typically with [consistent hashing](https://gorkemsari.github.io/distributed-systems/en/data-management/data-partitioning/consistent-hashing/) so that adding a replica moves only a fraction of the prefixes; serving-engine routers that do this are compared in [Serving Engines](/ai-systems-architecture/en/inference/production-serving/serving-engines/).
+
+### Why the Output Does Not Change
+
+The correctness argument has two parts. First, by the causal property, the stored KV state of a prefix is the state the model would compute for that prefix in the new request, so the computation that produces the next token sees the same inputs. Anthropic's documentation states that prompt caching has no effect on output content. Second, the match must be exact on every input that affects the state: tokens, model weights, adapter, and any image or document content. Hash chains with extra keys enforce this, and they are why a model snapshot change, a different adapter, or a changed image is always a miss rather than a wrong hit.
+
+Two qualifications apply. Numerical results on accelerators can differ slightly with batch composition and kernel choice, so a cached and an uncached request are not guaranteed to be bit-identical at nonzero temperature or even at zero; that is a property of inference, not of caching, and it is treated in [Determinism Control: Temperature, Seeds, and Caching](/ai-systems-architecture/en/reliability/output-reliability/determinism/). And the guarantee holds only as long as the hash is collision-free in practice. vLLM's documentation lists a default SHA-256-based block hash and faster non-cryptographic options, and warns that a non-cryptographic hash raises the collision risk, which in a multi-tenant deployment can cause undefined behavior or leak private information.
+
+:::danger[Do not use a fast non-cryptographic prefix hash on a shared server]
+A block hash collision maps one tenant's request onto another tenant's KV state. The model then continues from text it was never given, which can surface fragments of the other tenant's prompt in the output. On a self-hosted engine serving more than one tenant or user population, keep a cryptographic block hash and add a per-tenant cache salt, even if a faster hash would shave prefill overhead.
+:::
+
+## What a Cache Hit Costs and Saves
+
+Cache pricing has two parts, and both matter. Reading cached tokens is cheap, and writing them may cost more than an ordinary uncached input. Anthropic's pricing, as of December 2026, bills a five-minute cache write at 1.25 times the base input price, a one-hour write at 2 times, and a cache read at 0.1 times for most models, with lower read multipliers of 0.05 and 0.025 times for some of its newest models. OpenAI's guide lists, for GPT-5.6 and later, cache reads at 0.1 times ordinary input (0.05 times for some models), a default 30-minute retention with writes at 1.25 times, and an optional 12-hour retention with writes at 2.5 times; for earlier models it lists a model-dependent cached-input rate and no write charge. Gemini's explicit caches are billed for storage for as long as their time to live (TTL) runs, in addition to the reduced rate for cached tokens.
+
+The latency saving is the prefill time of the cached tokens minus the time to load their state. How much prefill costs per token, and why time to first token tracks prefilled tokens, is in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/); the point for design is that a hit removes most of the prefill for long prefixes and does nothing for decode, so a request that generates 2,000 output tokens is barely faster with a hit. vLLM's documentation makes the same point about its own cache: it reduces only the time to process the query, not the time to generate new tokens.
+
+There is a third saving that is easy to overlook. Anthropic's rate-limit documentation, as of December 2026, counts only uncached input tokens and cache writes toward the input-tokens-per-minute limit; cache reads do not count. A route with an 80% read share therefore has five times the effective input throughput of the same route uncached. OpenAI's guide states the opposite for its platform: cached input tokens still count toward tokens-per-minute limits. How a gateway should account for both is covered in [Token-Based Rate Limiting and Quotas](/ai-systems-architecture/en/platform/ai-gateway/token-rate-limiting/).
+
+### The Break-Even Condition
+
+With a write multiplier `w` and a read multiplier `r`, a prefix that is written once and then read `n` times within its lifetime costs `w + n * r` units of its uncached price, against `n + 1` units without caching. Caching pays when `n > (w - 1) / (1 - r)`. With `w = 1.25` and `r = 0.1`, that is `n > 0.28`: a single read within the lifetime pays for the write. With `w = 2` for a one-hour entry, `n > 1.11`, so the entry needs two reads to pay off.
+
+The number of reads depends on how requests for the same prefix arrive relative to the TTL. If requests for one prefix arrive at random at an average rate `lambda`, and each hit refreshes the lifetime, a request hits whenever the previous request for that prefix arrived less than one TTL earlier. The hit rate is then `h = 1 - exp(-lambda * T)` for a TTL `T`, and the expected cost of the prefix per request, as a multiple of its uncached price, is `h * r + (1 - h) * w`. Anthropic documents this refresh-on-hit behavior for its five-minute cache, and that the lifetime is measured from the start of the request, so long generations shorten the window. The formula assumes ideal routing and no early eviction; real hit rates are lower, which is why the measured hit rate replaces it as soon as traffic exists.
+
+```mermaid
+xychart-beta
+    title "Prefix cost per request vs. traffic per prefix (uncached = 1.0)"
+    x-axis "Requests per hour for one prefix" [0.5, 1, 2, 3, 6, 12, 30, 60]
+    y-axis "Cost multiple of uncached prefix" 0 --> 1.3
+    line [1.203, 1.158, 1.073, 0.996, 0.798, 0.523, 0.194, 0.108]
+    line [1.252, 0.799, 0.357, 0.195, 0.105, 0.1, 0.1, 0.1]
+```
+*Expected prefix cost under random arrivals with illustrative multipliers: the upper line at low traffic is a five-minute TTL (write 1.25, read 0.1), the lower line a one-hour TTL (write 2, read 0.1). Values above 1.0 cost more than not caching.*
+
+The chart turns a pricing table into a placement rule. Below about three requests per hour per prefix, the five-minute cache costs more than no cache at all, because nearly every request is a write at 1.25 times. The one-hour cache breaks even near 0.75 requests per hour and is close to its floor of 0.1 by six requests per hour, where the five-minute cache still costs 0.8. Above roughly 30 requests per hour both converge on the read price, and the longer TTL's higher write price no longer matters because writes are rare. The rule is that the TTL should be chosen per prefix from its traffic, and that a prefix whose traffic is too thin for any TTL should not carry a breakpoint at all.
+
+### Worked Example: Tenant Prefixes on a Multi-Tenant Assistant
+
+Assume, for illustration, a B2B assistant with a shared platform prefix of 8,000 tokens (policy and tool definitions), followed by a per-tenant prefix of 24,000 tokens (the tenant's policies and product reference), followed by the conversation. There are 300 tenants with skewed traffic over a ten-hour working day: 20 large tenants at 60 requests per hour, 80 medium tenants at 6 per hour, and 200 small tenants at 0.5 per hour. That is 12,000, 4,800, and 1,000 requests a day, 17,800 in total. Assume a base input price of 3 USD per million tokens and the multipliers of the chart: reads at 0.1 times, five-minute writes at 1.25 times, one-hour writes at 2 times. These are illustrative values; real prices and multipliers are model-specific and change.
+
+The platform prefix is easy. All 17,800 requests share it, about 30 per minute, so it is effectively always warm: 8,000 tokens at 0.30 USD per million is 0.0024 USD per request, about 43 USD a day against 427 USD uncached. Its correctness condition is ordering: it must come before anything tenant-specific, as [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/) shows with its own layer-order example.
+
+The tenant prefix is where the decision lives. Uncached, 24,000 tokens cost 0.072 USD per request, and the three tiers cost 864, 345.60, and 72 USD a day, 1,281.60 USD in total. Applying the cost multiples from the chart:
+
+| Policy for the tenant prefix | Large (60/h) | Medium (6/h) | Small (0.5/h) | Total per day |
+|---|---|---|---|---|
+| No tenant breakpoint | 864.00 | 345.60 | 72.00 | 1,281.60 USD |
+| Five-minute TTL for all | 93.09 | 275.62 | 86.62 | 455.33 USD |
+| One-hour TTL for all | 86.40 | 36.19 | 90.17 | 212.76 USD |
+| One-hour for large and medium, none for small | 86.40 | 36.19 | 72.00 | 194.59 USD |
+
+The default five-minute cache cuts the bill by 64%, and almost all of the remaining waste sits in the medium tier, whose requests arrive about ten minutes apart and therefore miss a five-minute entry 61% of the time. Moving those tenants to a one-hour TTL saves another 239 USD a day, more than the large tenants' entire cached cost. The small tenants are the counterintuitive part: at one request every two hours, any breakpoint on their prefix makes them more expensive than sending it uncached, by about 20% for the five-minute TTL and 25% for the one-hour TTL. The cheapest design caches the platform prefix for everyone and the tenant prefix only for tenants whose traffic justifies it, a per-tenant decision that a gateway can make from observed request rates.
+
+The example omits two effects that push in opposite directions. Routing overflow and early eviction lower real hit rates below the formula, which penalizes the five-minute TTL most because its margin is thinnest. Rate limits favor caching beyond the price: on a provider that excludes cache reads from input-token limits, the cached design also needs far less rate-limit capacity.
+
+:::tip[Measure arrivals per prefix, not per route]
+A route-level request rate overstates cacheability whenever the route has many distinct prefixes. Count requests per prefix hash, per tenant or per conversation, and compute the interarrival distribution against the TTL. A route at 1,000 requests per hour spread over 2,000 tenant prefixes is a route with almost no cache hits.
+:::
+
+## Provider and Engine Implementations
+
+The mechanism is the same everywhere; the control surface, lifetime, pricing, and isolation differ enough to change designs. The table summarizes the behavior documented in December 2026; every value in it is version-dependent and must be rechecked when a model changes.
+
+| System | Activation | Minimum and granularity | Lifetime | Pricing model | Isolation | When to prefer |
+|---|---|---|---|---|---|---|
+| Anthropic Messages API | Explicit `cache_control` breakpoints (up to 4) or one automatic top-level marker | 512 to 4,096 tokens by model; entries written only at breakpoints | 5 minutes default, 1 hour optional, refreshed on hit | Write 1.25x (5 min) or 2x (1 h); read 0.1x, lower on some newest models | Organization; also workspace on some platforms | Control over exactly what is cached and for how long |
+| OpenAI (GPT-5.6 and later) | Automatic; optional explicit TTL and key | 1,024 visible tokens; implicit breakpoint at the latest eligible message | 30 minutes default, 12 hours optional | Write 1.25x (30 min) or 2.5x (12 h); read 0.1x (0.05x on some models) | Organization; no reuse across regional processing boundaries | High-volume routes that should cache without code changes |
+| OpenAI (earlier models) | Automatic; `prompt_cache_key` as routing aid | Model-dependent | In-memory about 5-10 minutes idle, up to 1 hour; extended up to 24 hours | No write charge; model-dependent read rate | Organization | Existing integrations on those models |
+| Gemini API, implicit | Automatic on 2.5 and newer | 2,048 or 4,096 tokens by model | Not specified | Reduced rate on hits, no guarantee | Not specified in the caching guide | Large common prefixes sent in bursts |
+| Gemini API, explicit | Cache resource created ahead of use (beta, generateContent API) | Varies by model | Caller-set TTL, default 1 hour | Reduced rate on cached tokens plus storage per hour | Not specified in the caching guide | A large document queried many times within a known window |
+| vLLM, self-hosted | Engine option for automatic prefix caching | Full blocks only | Until evicted by memory pressure (LRU) | Compute and memory, no per-token price | Optional per-request cache salt | Self-hosted fleets with shared prefixes |
+
+Three differences carry design consequences. The first is who places the boundary. With explicit breakpoints, the application must mark the stable boundary and keep it inside the lookback window, which is work, but it also means a request that should not be cached is not cached. With automatic caching, the boundary follows the content, so the prompt's layout is the only control, and a variable value in the prefix silently costs money without any code having asked for caching.
+
+The second is the lifetime model. A refreshed-on-hit TTL makes a busy prefix effectively permanent and a quiet prefix effectively uncached; a resource with a caller-set TTL, like Gemini's explicit cache, makes the lifetime a deliberate decision and adds a storage bill that runs whether or not the cache is read. Gemini's caching guide also notes that its explicit caches can only have their TTL updated, not their content, so a changed document means a new cache object, and that explicit caching is not available for Gemini 4 Argon and later models, which rely on implicit caching. For those models the guide states that, in multi-turn and agent loops, the full previous request is cached only if the new request adds at least 2,050 tokens.
+
+The third is the self-hosted case, where there is no price per cached token and the cache competes for the same GPU memory as the KV state of running requests. A large prefix cache raises hit rates and lowers the number of concurrent sequences a replica can hold. The capacity side of that trade-off is in [GPU Capacity Planning](/ai-systems-architecture/en/inference/production-serving/gpu-capacity-planning/), and cache isolation between tenants of a shared engine is in [Multi-Tenancy and Fairness in Shared Inference](/ai-systems-architecture/en/inference/production-serving/multi-tenancy/).
+
+### Requesting a Cache Explicitly
+
+On an explicit-breakpoint API, the request marks where entries end. The snippet places a one-hour breakpoint after the shared tools and system prompt, where traffic is dense enough to justify the longer lifetime, and a default five-minute breakpoint on the latest user turn, so each conversation also reuses its own history between turns.
+
+```json
+{
+  "model": "MODEL_SNAPSHOT_ID",
+  "tools": ["... tool definitions, serialized deterministically ..."],
+  "system": [
+    { "type": "text", "text": "... platform policy and task instructions ..." },
+    { "type": "text", "text": "... tenant reference block ...",
+      "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+  ],
+  "messages": [
+    { "role": "user", "content": "... earlier turns ..." },
+    { "role": "user", "content": [
+      { "type": "text", "text": "latest question",
+        "cache_control": { "type": "ephemeral" } } ] }
+  ]
+}
+```
+
+What makes the snippet work is not the markers but the bytes before them. The tool list must be serialized in a fixed order with fixed key order, the system blocks must contain nothing that varies per request, and the model identifier must be a pinned snapshot so that the cache is not split by an alias moving. The usage object of the response then reports the split: Anthropic returns `cache_creation_input_tokens`, `cache_read_input_tokens`, and `input_tokens` (only the tokens after the last breakpoint), and their sum is the total input. OpenAI reports `cached_tokens` under the input token details, and for GPT-5.6 and later also a cache-write count. Logging these per request is the basis of every measurement in the operations section.
+
+Two further controls matter for bursty workloads. Anthropic's documentation states that a cache entry becomes available only after the first response begins, so parallel requests sent at the same moment all miss and all write. It documents a pre-warming request with `max_tokens` set to 0, which writes the entry at the breakpoint and returns no content. For its batch API it states that hits are best-effort because batch requests run concurrently and in any order, and suggests a one-hour entry written by a single request before the batch.
+
+## What Invalidates a Cached Prefix
+
+Every invalidation is a change to some byte, or some parameter, that precedes the boundary. Some are obvious, like editing the system prompt. Most production invalidations are accidental, and the dangerous ones change on every request, so the hit rate drops to zero while every response remains correct and nothing alerts.
+
+| Change | Effect | Typical source | Prevention |
+|---|---|---|---|
+| Per-request value in the prefix | Every request misses from that position | Timestamp, request ID, user name, or session data rendered into the system prompt | Move variable values into a data block after the cached boundary |
+| Nondeterministic serialization | Prefix differs between hosts or requests | JSON key order, set iteration order, locale-dependent number formats | Canonical serializer; render-hash test in CI |
+| Tool list change or reorder | Everything from the tools onward misses | Dynamic tool discovery, MCP server listing order, feature flags per user | Sort tools by a stable key; group per-user tools after shared ones |
+| Prompt release or A/B variant | Each variant needs its own entries | Rollout of a new prompt version, many concurrent experiments | Few concurrent variants; expect a write spike at rollout |
+| Model or snapshot change | All entries miss | Model upgrade, alias moving, per-turn model routing | Pinned snapshots; sticky routing per conversation |
+| Request parameters that enter the prefix | Part or all of the prefix misses | On Anthropic, tool choice, thinking settings, images added or removed, toggling web search or citations | Fix these per route; change them only between conversations |
+| History rewritten from the front | Everything after the rewrite misses | Per-turn sliding windows, summarization, clearing old tool results | Stepped windows and batched compaction |
+
+The parameter row is provider-specific and worth reading in the provider's own invalidation table. Anthropic documents, for example, that changing the tool definitions invalidates the tools, system, and message caches; that toggling web search, citations, or the speed setting invalidates the system and message caches; that changing `tool_choice` or adding or removing images invalidates the message cache; and that thinking-parameter changes always invalidate the message cache. OpenAI lists the structured-output format among the settings that affect the prefix. None of these change what the prompt says, so they are invisible in a diff of prompt templates.
+
+The history row connects this page to conversation management. Dropping the oldest turn on every new turn shifts every later token, so the cached boundary falls back to the end of the pinned prefix on every request. [Managing Conversation Context](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/) works through the cost of that effect and the stepped-window design that avoids it. The model row connects to routing: switching models between turns discards a conversation's accumulated cache, one reason [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/) recommends sticky routing per conversation.
+
+Intentional invalidation is an ordinary [cache invalidation](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) problem with one simplification: entries cannot be stale. A prefix cache is content-addressed, so changing the content changes the key, and the old entry is never served for the new content; it simply expires. The operational question is therefore never correctness but cost: a release that changes the first line of a prompt used by every tenant turns the next minutes of traffic into writes. Putting the most volatile stable content last, such as a frequently edited reference document after the policy that rarely changes, limits each change to the tail. OpenAI's guide also notes that manual cache clearing is not available, which is acceptable precisely because a content-addressed cache never needs it for correctness.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Writing: first request with this prefix
+    Writing --> Live: first response begins, entry visible
+    Writing --> Writing: concurrent requests also miss and write
+    Live --> Live: hit refreshes lifetime
+    Live --> Expired: no hit within TTL
+    Live --> Evicted: memory pressure on the machine
+    Live --> Unreachable: request routed to another machine
+    Unreachable --> Live: routing returns to holder
+    Expired --> Absent
+    Evicted --> Absent
+```
+*Lifecycle of one cache entry as the client experiences it. Only the Live state produces savings; every other state turns a byte-identical request into a full-price write.*
+
+The diagram separates the four ways a correct prompt still misses. `Writing` is the window between the first request and the moment its entry becomes visible, during which every concurrent request is also a write; it is the prompt-cache form of a [cache stampede](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-stampede/), and pre-warming plays the role that request coalescing plays in a classical cache. `Expired` is the traffic-density problem of the previous section. `Evicted` happens before the TTL when a provider or engine reclaims memory; providers describe their lifetimes as minimums or typical values rather than guarantees. `Unreachable` is the routing overflow of the sequence diagram. A team that sees a low hit rate must find out which of the four it is, because each has a different fix.
+
+## Failure Modes, Operations, and Isolation
+
+Prompt caching fails quietly. A broken cache never produces a wrong answer; it produces a correct answer at several times the expected input cost, a slower time to first token, and on some providers a higher consumption of rate-limit capacity. The detection signals therefore come from usage accounting rather than from quality evals.
+
+```mermaid
+timeline
+    title Tool order regression after a dependency upgrade
+    Day 1 1000 : Gateway release upgrades the tool registry client
+               : Registry now returns tools in hash-map order
+    Day 1 1005 : Cached share of input falls from 0.86 to 0.04
+               : Every request writes 18000 tokens of tools and system
+    Day 1 1020 : Cache writes count toward input-token rate limit
+               : 429 responses begin on the busiest route
+    Day 1 1040 : Client retries amplify load, p95 latency doubles
+    Day 1 1130 : On-call sees cost-per-request alert, not an error alert
+    Day 1 1215 : Tools sorted by name in renderer, hotfix deployed
+               : Cached share recovers within one TTL
+```
+*An illustrative incident timeline. A change that alters no prompt text breaks caching, and the first user-visible symptom is rate limiting rather than cost.*
+
+The incident is invented, but each link in it follows from documented behavior. A registry that returns tools in iteration order produces a different serialization on different hosts or requests, so the first block of every prompt differs and nothing after it can be found. Every request becomes a write, and on a provider whose input-token limits count writes but not reads, the route's rate-limit consumption rises by the same factor as its input bill. The 429 responses then trigger retries, which add load in the way described in [Retry Storms and Metastable Failures](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). The useful lesson is the detection gap: the cost alert fired after the availability symptom, because cost is usually aggregated hourly and nobody alerts on cache ratios.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Prefix bust | Variable value or nondeterministic serialization before the boundary | Cost per request up several times, no quality change | Cached share of input per route; prefix-hash cardinality per route | Move variable data after the boundary; canonical serializer; CI render-hash test |
+| Write storm on fan-out | Many parallel requests sharing a new prefix | Burst of writes, one per parallel request | Writes per new prefix hash above 1 | Pre-warm with one request, wait for it, then fan out |
+| TTL starvation | Traffic per prefix below the TTL break-even | Writes nearly equal requests on some tenants or conversations | Hit rate by prefix traffic tier; interarrival versus TTL | Longer TTL for medium tiers; no breakpoint for thin tiers |
+| Lookback miss | Agent appends more than the lookback window between requests | Periodic full writes in long agent runs | Write tokens per call versus new tokens per call | Extra breakpoint at a stable earlier position |
+| Routing dilution | Bursts or many replicas without prefix-aware routing | Hit rate falls as traffic rises | Hit rate versus requests per minute per prefix | Prefix-hash routing on self-hosted fleets; cache key partitioning on providers that use one |
+| Rollout write spike | New prompt version or model snapshot | Short cost and rate-limit spike after each deploy | Write tokens per minute aligned with deploy markers | Ramp rollouts; pre-warm major prefixes; budget the spike |
+| Rate-limit cliff | Cache breaks on a provider that exempts reads from limits | 429s with unchanged request volume | Uncached input tokens per minute versus limit | Alert on cached share; keep headroom for a cold cache |
+
+The measurement model rests on four per-request fields that the gateway should record from the provider's usage object: tokens read from cache, tokens written to cache, uncached tokens, and the hash of the rendered prefix up to each boundary. From those, the route's dashboards are the cached share of input (reads divided by total input), the write ratio (writes divided by requests, ideally far below one per request), the effective input price per request, and time to first token split by hit and miss. The span attributes that carry these fields through a trace are covered in [LLM Observability Fundamentals: Traces, Tokens, and Cost](/ai-systems-architecture/en/llmops/observability/llm-observability/).
+
+Two tests prevent most regressions before production. A render test renders fixed fixtures on every build and compares the hash of each cacheable prefix with the previous release, so an accidental change to the stable part of the prompt fails the build unless it is declared, the practice [Prompt Authoring](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-authoring/) describes for rendered prompts. A replay test sends a recorded sequence of requests against a staging key and asserts that the second request with each prefix reports a cache read. The expected hit rate for a route can be computed from its prefix traffic with the formula above, and a measured rate far below the computed one points to routing or eviction rather than to the prompt.
+
+:::caution[A cache ratio that reads as healthy can still hide a bust]
+A route-level cached share averages over prefixes. If the shared platform prefix is cached but every tenant prefix after it is broken, the route still shows a respectable cached share while the larger tenant prefixes are written on every request. Break the metric down by boundary: cached tokens per breakpoint, or per prefix layer from the call manifest.
+:::
+
+### Isolation, Side Channels, and Data Retention
+
+A prompt cache is shared state, and shared state can leak through timing. A request whose prefix is cached returns its first token faster than one whose prefix is not. If two parties share a cache, one of them can send a guessed prefix and learn from the latency whether someone else recently sent the same one. Gu and colleagues, *Auditing Prompt Caching in Language Model APIs* (ICML 2025), built statistical tests for this and reported global cache sharing across users in seven API providers at the time of their audit, including OpenAI, and showed that caching behavior can also leak architectural information about a model. Their audit predates some of the provider changes documented in late 2026.
+
+As of December 2026, the providers' own documentation describes narrower sharing. Anthropic states that caches are never shared between organizations and are also isolated by workspace on some of its platforms; OpenAI states that caches are not shared across organizations or reused across regional processing boundaries, and for GPT-5.6 and later describes `prompt_cache_key` as a way to separate cache accounting and prevent cache-hit probing across users. vLLM offers a per-request `cache_salt` that is folded into the first block's hash, so only requests with the same salt can share cached blocks, and its documentation names timing attacks as the reason.
+
+Inside one organization, the application is the shared party. Every tenant of a multi-tenant product shares the organization's cache, so a tenant who can control a prefix and measure latency could, in principle, test whether another tenant's content is in the cache. The attack confirms a guess rather than extracting text, because a hit requires the attacker to already send the exact tokens, but a confirmed guess about a confidential document title, a customer name in a system prompt, or the presence of a contract clause can be a disclosure. The mitigations are structural: put tenant-specific content only after a tenant boundary, partition the cache per tenant where the provider or engine supports it, and keep the shared prefix free of anything tenant-specific. The broader isolation model for shared inference is in [Multi-Tenancy and Fairness in Shared Inference](/ai-systems-architecture/en/inference/production-serving/multi-tenancy/).
+
+Retention is the governance question. Anthropic's documentation states that prompt caching is eligible for zero data retention, that KV representations and hashes of cached content are held in memory only and not stored at rest, and that entries are deleted promptly after their lifetime. OpenAI's guide states that its prompt caching features are compatible with zero data retention and that KV tensors may be stored as encrypted application state in GPU-local storage for up to 24 hours. Gemini's explicit cache is a stored resource with a caller-chosen TTL, which makes it data at rest for that period. For regulated data, the questions to answer are where the cache is held, for how long, and whether that matches the processing location and retention the data-processing agreement promises, the same analysis [Hosted vs. Self-Hosted](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) applies to inference itself. A deletion request for a user's data is not blocked by a prompt cache that expires in minutes, but a cache resource with a long TTL must be deleted explicitly.
+
+## When to Design for the Cache, and When Not To
+
+Design every route with a long stable prefix for caching, whether or not caching is switched on today. The layout that caching needs, stable content first in a deterministic serialization and variable content after it, costs nothing on a provider without caching and is also the layout that position effects and authority rules favor. The cost of getting it wrong later is a refactoring of every prompt template.
+
+Enable explicit caching, or rely on automatic caching, for prefixes above the provider's minimum whose traffic per prefix exceeds the break-even rate for the chosen TTL: system prompts and tool definitions shared by a route, per-tenant reference content for tenants with steady traffic, long documents queried repeatedly within minutes, and conversation and agent histories between turns. Use the longer TTL for prefixes with requests minutes apart, as the medium tier of the worked example shows, and pre-warm before any parallel fan-out over a new prefix.
+
+Do not add a breakpoint for prefixes whose traffic is below break-even, such as one-off document analyses, rare tenants, or batch items that each carry a unique document; the write surcharge makes those requests more expensive than not caching. Do not choose a prompt layout for cache savings when it conflicts with correctness: tenant data does not move into a shared prefix to raise hit rates, and an entitlement-filtered prefix is not replaced by a shared one, as [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/) warns. Do not count on caching for latency in routes dominated by output length, since a hit shortens only prefill. And do not treat a provider's hit rate or lifetime as a contract: lifetimes are minimums or typical values, routing can dilute hits, and capacity plans must survive a cold cache.
+
+Several adjacent mechanisms are commonly confused with prompt caching. A semantic cache returns a stored response for a similar question and skips the model entirely, with the risk of a wrong answer; prompt caching always runs the model and cannot change the answer. Caching model responses to identical requests for reproducibility is a determinism tool, covered in [Determinism Control](/ai-systems-architecture/en/reliability/output-reliability/determinism/). The KV cache inside one generation, which stores the state of tokens already generated during decode, is the same data structure used within a single request rather than across requests. And the wider question of where caching fits among routing, batching, and trimming as cost levers is in [Cost Optimization Techniques](/ai-systems-architecture/en/economics/optimization/cost-optimization/), with the price components themselves in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/).
+
+## Further Reading
+
+- In Gim, Guojun Chen, Seung-seob Lee, Nikhil Sarda, Anurag Khandelwal, and Lin Zhong, *Prompt Cache: Modular Attention Reuse for Low-Latency Inference*, MLSys, 2024.
+- Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, and colleagues, *SGLang: Efficient Execution of Structured Language Model Programs*, NeurIPS, 2024.
+- Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, and colleagues, *Efficient Memory Management for Large Language Model Serving with PagedAttention*, SOSP, 2023.
+- Chenchen Gu, Xiang Lisa Li, Rohith Kuditipudi, Percy Liang, and Tatsunori Hashimoto, *Auditing Prompt Caching in Language Model APIs*, ICML, 2025.
+- Anthropic, *Prompt caching* and *Rate limits*, Claude API documentation.
+- OpenAI, *Prompt caching*, OpenAI API documentation.

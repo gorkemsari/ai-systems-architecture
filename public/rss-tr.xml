@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Fri, 11 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sat, 12 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Prompt Caching: Yapı, Kazanım ve Geçersizleşme</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/</link>
+      <guid isPermaLink="false">context-engineering/production-prompting/prompt-caching#2026-12-12</guid>
+      <pubDate>Sat, 12 Dec 2026 06:00:00 +0000</pubDate>
+      <description>Provider ve serving engine&#x27;lerin aynı prompt prefix&#x27;inin KV durumunu nasıl yeniden kullandığı, bir isabetin maliyeti ve cache&#x27;i sessizce bozan değişiklikler.</description>
+    </item>
     <item>
       <title>Konuşma Context&#x27;ini Yönetmek: Summarization, Truncation, Sliding Window</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/</link>

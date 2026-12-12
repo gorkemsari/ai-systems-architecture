@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 32 / 188 done.
+Progress: 33 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -41,7 +41,7 @@ Progress: 32 / 188 done.
 | 029 | done | topic | standard | `context-engineering/production-prompting/prompt-authoring` | Prompt Authoring: Prompts as Software Artifacts | 2026-12-09, 4474 words |
 | 030 | done | topic | standard | `context-engineering/production-prompting/structured-output` | Structured Output: JSON Schema, Constrained Decoding, and Tool-Based Extraction | 2026-12-10, 4493 words |
 | 031 | done | topic | standard | `context-engineering/production-prompting/conversation-context` | Managing Conversation Context: Summarization, Truncation, Sliding Windows | 2026-12-11, 4489 words |
-| 032 | todo | topic | - | `context-engineering/production-prompting/prompt-caching` | Prompt Caching: Structure, Savings, and Invalidation |  |
+| 032 | done | topic | deep | `context-engineering/production-prompting/prompt-caching` | Prompt Caching: Structure, Savings, and Invalidation | 2026-12-12, 5914 words |
 | 033 | todo | chapter-overview | - | `context-engineering/production-prompting` | Reliable Prompting in Production |  |
 | 034 | todo | part-overview | - | `context-engineering` | Context Engineering |  |
 | 035 | todo | topic | - | `retrieval/rag-architecture/rag-patterns` | RAG Architecture Patterns: From Naive to Agentic and Graph RAG |  |

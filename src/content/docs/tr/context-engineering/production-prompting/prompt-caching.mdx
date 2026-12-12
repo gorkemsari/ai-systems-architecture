@@ -1,3 +1,287 @@
 ---
 title: "Prompt Caching: Yapı, Kazanım ve Geçersizleşme"
+description: Provider ve serving engine'lerin aynı prompt prefix'inin KV durumunu nasıl yeniden kullandığı, bir isabetin maliyeti ve cache'i sessizce bozan değişiklikler.
+lastUpdated: 2026-12-12
 ---
+
+Prompt caching, bir modelin daha önceki bir isteğin başlangıcı için hesapladığı attention key-value (KV) durumunun yeniden kullanılmasıdır. Yeni bir istek birebir aynı token'larla başladığında serving sistemi o prefix'in durumunu yeniden hesaplamak yerine saklanan kopyasını yükler ve yalnızca kalan token'lar prefill'den, yani ilk output token'ından önce her input token'ının işlendiği aşamadan geçer. Kazanım iki eksende gerçektir: provider'lar cache'lenmiş input token'larını temel input fiyatının küçük bir kesriyle faturalar ve prefill işinin çoğu atlandığı için ilk token süresi kısalır. Output değişmez, çünkü saklanan durum, modelin zaten hesaplayacağı durumun aynısıdır.
+
+Çözdüğü problem yapısaldır. Production prompt'larının büyük kısmı tekrardır: aynı sistem politikası, tool tanımları, örnekler ve referans dokümanlar bir route'un her isteğiyle birlikte gider; bir konuşma da her turda geçmişinin tamamını yeniden gönderir. Cache olmadan, 20.000 token'lık kararlı bir prefix'e sahip bir route her çağrıda bu 20.000 token'ı prefill etmenin bedelini öder; büyüyen bir transcript üzerinde 30 model çağrısı yapan bir agent döngüsü de ilk turların bedelini 30 kez öder. Cache ile aynı trafiğin input maliyeti, aşağıdaki hesaplanmış örneğin gösterdiği gibi, bunun küçük bir kesrine inebilir; ama yalnızca prompt, tekrarlanan kısım byte düzeyinde aynı olacak şekilde kurulmuşsa ve bir sonraki istek geldiğinde cache girdisi hâlâ yaşıyorsa.
+
+Temel trade-off, yeniden kullanım ile esneklik arasındadır; buna ekiplerin çoğunun hafife aldığı bir ömür boyutu eklenir. Bir cache yalnızca birebir aynı prefix'i eşleştirir; dolayısıyla istek başına değişen her şeyin, değişmeyen her şeyden sonra gelmesi gerekir ve başlardaki tek bir değişken değer input'un geri kalanını cache'lenemez hale getirir. Bir cache girdisi dakikalar ile saatler arasında yaşar; dolayısıyla kazanım yalnızca tasarıma değil, her ayrı prefix başına düşen trafik yoğunluğuna bağlıdır: beş dakikalık bir cache'te saatte bir görülen bir prefix, hiç okuma olmadan ödenen bir yazma ek ücretinden ibarettir. Ve bir cache paylaşılan bir durumdur; geçersizleştirme, stampede ve onu paylaşan tenant'lar arasındaki izolasyon gibi klasik soruları beraberinde getirir.
+
+Bu sayfa prefix caching'in mekanizmasını, ekonomisini ve geçersizleşme kurallarını ele alır. Input'un kararlı kısımlar önce gelecek şekilde nasıl katmanlandığı [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasının, tek bir inference içinde KV cache'in ne olduğu [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasının, benzer bir soru için saklanmış bir yanıtı döndürüp modeli tamamen atlamak ise [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasının konusudur.
+
+## Bir Prefix Cache Nasıl Eşleşir: Hash Zincirleri, Breakpoint'ler ve Routing
+
+Bir transformer decoder her input token'ı için her katmanda bir key vektörü ve bir value vektörü hesaplar; her token'ın vektörleri o token'a ve ondan önceki her token'a bağlıdır, sonraki token'lara asla bağlı değildir. Prompt caching'in bütün temeli bu nedensel (causal) özelliktir. Bir isteğin ilk 10.000 token'ının KV durumu yalnızca bu 10.000 token'ın ve model ağırlıklarının bir fonksiyonudur; dolayısıyla aynı modelde aynı 10.000 token'la başlayan sonraki her istek birebir aynı durumu hesaplayacaktır. Onu saklamak ve yüklemek, yeniden hesaplamakla eşdeğerdir.
+
+Aynı özellik sınırları da belirler. Bir cache yalnızca bir prefix'e hizmet edebilir: bir pasajın durumu ondan önceki her şeye bağlıdır, bu yüzden farklı bir sistem prompt'undan sonra yerleştirilen aynı dokümanın KV vektörleri farklıdır ve önceki hesaplamayı yeniden kullanamaz. Ve `i` konumundaki herhangi bir fark, `i`'den sonraki her token'ın durumunu değiştirir; dolayısıyla tek bir değişmiş token, ne kadarı aynı olursa olsun input'un o noktadan sonraki kısmını geçersiz kılar. Araştırma sistemleri bunu gevşetmeyi denedi; *Prompt Cache* (Gim ve arkadaşları, MLSys 2024), bir şemada tanımlanmış sabit konumlardaki yeniden kullanılabilir prompt modüllerini önceden hesaplar. Production API'leri ise Aralık 2026 itibarıyla yalnızca birebir aynı prefix'leri eşleştirir ve bu sayfa o modele göre tasarım yapar.
+
+### Veri Yapısı: Blok Hash'lerinden Bir Zincir
+
+Bir serving sistemi her yeni isteği saklanan her prefix'le token token karşılaştıramaz. Input'u sabit boyutlu token bloklarına böler ve her bloğa, bloğun token'larını ve bir önceki bloğun hash'ini kapsayan bir hash verir. Böylece `n`. bloğun hash'i, `n`. blok dahil olmak üzere oraya kadarki prefix'in tamamını tanımlar ve yeni bir isteğin cache'teki en uzun prefix'ini bulmak, blok hash'leri boyunca cache'te olmayan ilk hash'e kadar yürümekten ibarettir.
+
+vLLM, automatic prefix caching için bu tasarımı dokümante eder: her bloğun hash'i, üst bloğun hash'inden, bloğun token'larından ve eşleşmesi gereken ek anahtarlardan (bir LoRA adapter kimliği, multimodal input'ların hash'leri ve isteğe bağlı istek bazlı bir cache salt) hesaplanır. Yalnızca dolu bloklar cache'lenir, bu yüzden bir prefix'in bir bloğu doldurmayan kuyruğu her zaman yeniden hesaplanır. Hiçbir çalışan isteğin referans vermediği bloklar, least-recently-used (LRU) sıralı bir boş kuyrukta bellekte kalır ve ancak yeni iş için bellek gerektiğinde çıkarılır. SGLang'in RadixAttention'ı (Zheng ve arkadaşları, NeurIPS 2024) aynı bilgiyi kenarları token dizileri olan bir radix ağacında tutar; bu da tek bir sistem prompt'unu paylaşan birçok konuşma gibi dallanan prefix'leri yapının içinde açık hale getirir.
+
+```mermaid
+flowchart LR
+    B1["Block 1: tools, h1 = H(tokens1)"] --> B2["Block 2: tools, system, h2 = H(h1, tokens2)"]
+    B2 --> B3["Block 3: system, h3 = H(h2, tokens3)"]
+    B3 --> B4A["Block 4: turn 1 of chat A, h4a = H(h3, tokens4a)"]
+    B3 --> B4B["Block 4: turn 1 of chat B, h4b = H(h3, tokens4b)"]
+    B4A --> B5A["Block 5: turn 2 of chat A, h5a = H(h4a, tokens5a)"]
+    X["Edit one token in block 2"] -.->|"new h2, so h3, h4a, h4b, h5a all miss"| B2
+```
+*Blok hash'lerinden oluşan bir zincir olarak prefix cache. İki konuşma 1-3 numaralı blokları paylaşır ve 4. blokta ayrılır; 2. bloktaki bir düzenleme ondan sonraki her hash'i değiştirir.*
+
+Diyagram hem kazanımı hem de kırılganlığı gösterir. A ve B sohbetleri, ilk üç blok hash'leri aynı olduğu için tool'ların ve sistem prompt'unun durumunu paylaşır; her biri yalnızca kendi turlarının bedelini öder. Noktalı kenar, geçersizleşme kuralını bir politika olarak değil, veri yapısının bir özelliği olarak gösterir: 2. blokta tek bir token'ı düzenlemek farklı bir `h2` üretir ve sonraki her hash kendi üst hash'ini içerdiği için 2. bloktan sonraki hiçbir şey yeniden bulunamaz. Sistem prompt'unun en üstündeki bir zaman damgasının tek bir satıra değil, prompt'un tamamına mal olmasının sebebi budur.
+
+### Cache Sınırı Nerede Durur: Breakpoint'ler ve Otomatik Prefix'ler
+
+Barındırılan (hosted) API'ler aynı mekanizmayı iki kontrol biçimiyle sunar. Açık (explicit) biçimde çağıran taraf, istekte bir girdinin yazılması gereken konumları işaretler. Anthropic'in Messages API'si, Aralık 2026 dokümantasyonuna göre, bir content bloğu üzerinde `cache_control` işaretçisi alır; istek başına en fazla dört açık breakpoint'e izin verir, isteği sabit bir sırayla (önce tools, sonra system, sonra messages) işler ve yalnızca breakpoint'lerde girdi yazar; her girdi kendinden önceki her şeyin kümülatif bir hash'iyle tanımlanır. Üst düzeydeki tek bir `cache_control` alanı, konuşma büyüdükçe breakpoint'i cache'lenebilir son bloğa taşıyan otomatik bir modu etkinleştirir. Okuma sırasında her breakpoint, daha önceki bir isteğin kendi breakpoint'inde yazdığı bir girdiyi bulmak için en fazla 20 blok konumu geriye bakar; ardışık tool-use blokları ve ardışık tool-result blokları birer konum sayılır. Modele göre 512 ile 4.096 token arasında değişen bir minimumun altındaki prompt'lar cache'lenmeden ve hata döndürülmeden işlenir.
+
+Otomatik biçimde karar provider'ındır. OpenAI'ın prompt caching kılavuzu, Aralık 2026 itibarıyla, caching'i varsayılan olarak etkin; GPT-5.6 ve sonraki modeller için cache'lenebilir minimum prefix'i 1.024 görünür input token'ı; bu modellerde örtük breakpoint'i uygun son mesajın sonunda, önceki modellerde ise modele bağlı aralıklarda olarak tanımlar. Google'ın Gemini API'si örtük (implicit) caching'i Gemini 2.5 ve sonraki modellerde varsayılan olarak uygular, minimumu modele göre 2.048 ya da 4.096 token'dır ve bir maliyet tasarrufu garantisi olmadığını belirtir. Gemini ayrıca bir sonraki bölümde anlatılan, ayrı bir kaynak olarak açık caching de sunar.
+
+20 konumluk geriye bakma penceresinin agent'lar için gözden kaçması kolay bir sonucu vardır. İki istek arasında çok sayıda ayrı blok ekleyen bir agent, örneğin bir kullanıcı mesajı, metinle iç içe geçmiş birkaç tool call ve bunların sonuçları, yeni breakpoint'i en son yazılan girdinin 20 konumdan fazla ötesine taşıyabilir. Okuma bu durumda hiçbir şey bulamaz ve istek prefix'in tamamını yeniden yazar. Sistem prompt'unun sonu gibi kararlı, daha erken bir konuma ek bir breakpoint koymak, en azından o kısmın bulunmasını garanti eder.
+
+### Routing: Cache Bir Makinede Yaşar
+
+Bir KV cache girdisi, belirli bir serving makinesinde accelerator belleğinde ya da ona yakın bir depolama katmanında tutulur. Bir istek girdiye ancak onu tutan bir makineye yönlendirilirse isabet edebilir; bu yüzden bir provider'ın load balancer'ı yalnızca yüke göre değil, prefix'e göre de yönlendirmek zorundadır. OpenAI'ın kılavuzu bunu doğrudan anlatır: routing makine yükünü ve prompt'un baştaki token'larının bir hash'ini dikkate alır, cache'ler tek tek makinelerde yaşar ve tek bir prefix için dakikada yaklaşık 15 isteğin üzerindeki trafik, hiçbir girdi tutmayan başka makinelere taşabilir. GPT-5.6 öncesi modeller için kılavuz `prompt_cache_key` parametresini istek grupları arasında cache yeniden kullanımını ayıran bir routing yardımcısı olarak tanımlar, her grubu dakikada 15 istek civarında tutmayı ve daha ağır trafiği key'lere bölmeyi önerir; GPT-5.6 ve sonrası için ise key'i isteğe bağlı ve müşteri, kullanıcı ya da workspace başına ayrı cache muhasebesi için kullanılan bir alan olarak tanımlar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as Provider router
+    participant M1 as Machine 1 (holds prefix)
+    participant M2 as Machine 2 (cold)
+    C->>R: request 1, prefix P plus question q1
+    R->>R: hash leading tokens, pick machine by prefix and load
+    R->>M1: route
+    M1->>M1: miss, prefill P and q1, store KV for P
+    M1-->>C: response, usage reports cache write for P
+    C->>R: request 2, prefix P plus question q2
+    R->>M1: same prefix hash, same machine
+    M1->>M1: hit, load KV for P, prefill only q2
+    M1-->>C: response, usage reports cache read for P
+    Note over R,M2: Burst above the per-machine share for P
+    C->>R: request 3, prefix P plus question q3
+    R->>M2: overflow to another machine
+    M2->>M2: miss, full prefill, second copy of P
+    M2-->>C: response, usage reports another write
+```
+*Barındırılan bir provider'da prefix farkındalıklı routing. 2-5. adımlar girdiyi yazar, 7-10. adımlar ona isabet eder, 12-14. adımlar bir isabeti ikinci bir yazmaya çeviren taşmayı gösterir.*
+
+1-5. adımlar olağan bir ıskalamadır (miss): istek tam prefill'in ve bunu ücretlendiren provider'larda bir cache yazmanın bedelini öder. 6-10. adımlar tasarımın istediği durumdur; yalnızca yeni soru prefill edilir. 11-14. adımlar isabet oranının neden yalnızca prompt yapısına değil, trafiğin biçimine de bağlı olduğunu gösterir. Bir ani yükselme (burst) trafiğin bir kısmını prefix'i tutmayan bir makineye yönlendirir ve prompt byte düzeyinde aynı olsa bile bu isteklerin her biri bir ıskalamadır. Self-hosted filolarda aynı problem replica'lar arasında ortaya çıkar; olağan çözüm, aynı prefix'i paylaşan isteklerin aynı replica'ya düşmesi için prefix'in hash'ine göre yönlendirmektir; bu genellikle bir replica eklendiğinde prefix'lerin yalnızca bir kısmının yer değiştirmesi için [consistent hashing](https://gorkemsari.github.io/distributed-systems/tr/data-management/data-partitioning/consistent-hashing/) ile yapılır. Bunu yapan serving engine router'ları [Serving Engine'leri](/ai-systems-architecture/tr/inference/production-serving/serving-engines/) sayfasında karşılaştırılır.
+
+### Output Neden Değişmez
+
+Doğruluk argümanının iki parçası vardır. Birincisi, nedensel özellik gereği bir prefix'in saklanan KV durumu, modelin yeni istekte o prefix için hesaplayacağı durumun ta kendisidir; dolayısıyla bir sonraki token'ı üreten hesaplama aynı girdileri görür. Anthropic'in dokümantasyonu prompt caching'in output içeriği üzerinde hiçbir etkisi olmadığını belirtir. İkincisi, eşleşme durumu etkileyen her girdide birebir olmalıdır: token'lar, model ağırlıkları, adapter ve her türlü görsel ya da doküman içeriği. Ek anahtarlı hash zincirleri bunu zorunlu kılar ve bir model snapshot değişikliğinin, farklı bir adapter'ın ya da değişmiş bir görselin neden yanlış bir isabet değil, her zaman bir ıskalama olduğunu açıklar.
+
+İki çekince geçerlidir. Accelerator'lardaki sayısal sonuçlar batch bileşimine ve kernel seçimine göre hafifçe farklılaşabilir; bu yüzden cache'lenmiş ve cache'lenmemiş bir isteğin sıfırdan farklı bir temperature'da, hatta sıfırda bile bit düzeyinde aynı olacağı garanti edilmez. Bu caching'in değil, inference'ın bir özelliğidir ve [Determinizm Kontrolü: Temperature, Seed ve Caching](/ai-systems-architecture/tr/reliability/output-reliability/determinism/) sayfasında ele alınır. Ve garanti yalnızca hash pratikte çakışmasız olduğu sürece geçerlidir. vLLM'in dokümantasyonu SHA-256 tabanlı varsayılan bir blok hash'i ve daha hızlı, kriptografik olmayan seçenekler listeler; kriptografik olmayan bir hash'in çakışma riskini artırdığı ve bunun multi-tenant bir kurulumda tanımsız davranışa ya da özel bilgilerin sızmasına yol açabileceği konusunda uyarır.
+
+:::danger[Paylaşılan bir sunucuda hızlı ama kriptografik olmayan bir prefix hash'i kullanmayın]
+Bir blok hash çakışması, bir tenant'ın isteğini başka bir tenant'ın KV durumuna eşler. Model bu durumda kendisine hiç verilmemiş bir metinden devam eder ve bu, diğer tenant'ın prompt'undan parçaları output'a taşıyabilir. Birden fazla tenant'a ya da kullanıcı kitlesine hizmet eden self-hosted bir engine'de, daha hızlı bir hash prefill yükünü biraz azaltacak olsa bile kriptografik bir blok hash'i kullanın ve tenant başına bir cache salt ekleyin.
+:::
+
+## Bir Cache İsabetinin Maliyeti ve Kazandırdığı
+
+Cache fiyatlandırmasının iki parçası vardır ve ikisi de önemlidir. Cache'lenmiş token'ları okumak ucuzdur, onları yazmak ise sıradan bir cache'lenmemiş input'tan daha pahalı olabilir. Anthropic'in fiyatlandırması, Aralık 2026 itibarıyla, beş dakikalık bir cache yazmayı temel input fiyatının 1,25 katı, bir saatlik yazmayı 2 katı, cache okumayı ise çoğu model için 0,1 katı olarak faturalar; en yeni modellerinin bazılarında okuma çarpanı 0,05 ve 0,025'tir. OpenAI'ın kılavuzu GPT-5.6 ve sonrası için cache okumayı sıradan input'un 0,1 katı (bazı modellerde 0,05 katı), varsayılan 30 dakikalık saklamayı 1,25 kat yazma ücretiyle ve isteğe bağlı 12 saatlik saklamayı 2,5 kat yazma ücretiyle listeler; önceki modeller için modele bağlı bir cache'lenmiş input fiyatı listeler ve yazma ücreti yoktur. Gemini'nin açık cache'leri, cache'lenmiş token'lar için indirimli fiyata ek olarak, time to live (TTL) süresi boyunca depolama için de faturalanır.
+
+Latency kazanımı, cache'lenmiş token'ların prefill süresinden onların durumunu yükleme süresinin çıkarılmasıdır. Token başına prefill'in maliyeti ve ilk token süresinin neden prefill edilen token'ları izlediği [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasındadır; tasarım için önemli olan, bir isabetin uzun prefix'lerde prefill'in çoğunu kaldırması ve decode için hiçbir şey yapmamasıdır. Dolayısıyla 2.000 output token'ı üreten bir istek bir isabetle neredeyse hiç hızlanmaz. vLLM'in dokümantasyonu kendi cache'i için aynı noktayı vurgular: cache sorgunun işlenme süresini kısaltır, yeni token'ların üretilme süresini kısaltmaz.
+
+Gözden kaçması kolay üçüncü bir kazanım daha vardır. Anthropic'in rate limit dokümantasyonu, Aralık 2026 itibarıyla, dakikadaki input token limitine yalnızca cache'lenmemiş input token'larını ve cache yazmalarını sayar; cache okumaları sayılmaz. Okuma payı %80 olan bir route'un efektif input throughput'u, aynı route'un cache'siz halinin beş katıdır. OpenAI'ın kılavuzu kendi platformu için tersini belirtir: cache'lenmiş input token'ları dakikadaki token limitlerine sayılmaya devam eder. Bir gateway'in ikisini nasıl hesaba katması gerektiği [Token Tabanlı Rate Limiting ve Quota](/ai-systems-architecture/tr/platform/ai-gateway/token-rate-limiting/) sayfasında ele alınır.
+
+### Başabaş Koşulu
+
+Yazma çarpanı `w` ve okuma çarpanı `r` olduğunda, bir kez yazılıp ömrü içinde `n` kez okunan bir prefix, cache'siz fiyatının `w + n * r` birimine mal olur; cache olmadan ise `n + 1` birim tutar. Caching, `n > (w - 1) / (1 - r)` olduğunda kârlıdır. `w = 1.25` ve `r = 0.1` ile bu `n > 0.28` demektir: ömür içinde tek bir okuma yazmanın bedelini öder. Bir saatlik girdi için `w = 2` ile `n > 1.11` olur; girdinin kendini amorti etmesi için iki okuma gerekir.
+
+Okuma sayısı, aynı prefix için isteklerin TTL'e göre nasıl geldiğine bağlıdır. Bir prefix için istekler ortalama `lambda` hızıyla rastgele geliyorsa ve her isabet ömrü yeniliyorsa, bir istek, o prefix için önceki istek bir TTL'den daha kısa süre önce geldiğinde isabet eder. Bu durumda `T` TTL'i için isabet oranı `h = 1 - exp(-lambda * T)` olur ve prefix'in istek başına beklenen maliyeti, cache'siz fiyatının katı olarak `h * r + (1 - h) * w` olur. Anthropic beş dakikalık cache'i için isabette yenilenme davranışını ve ömrün yanıtın sonundan değil isteğin başından ölçüldüğünü dokümante eder; dolayısıyla uzun üretimler pencereyi kısaltır. Formül ideal routing ve erken çıkarma olmadığını varsayar; gerçek isabet oranları daha düşüktür ve bu yüzden trafik oluşur oluşmaz formülün yerini ölçülen isabet oranı alır.
+
+```mermaid
+xychart-beta
+    title "Prefix cost per request vs. traffic per prefix (uncached = 1.0)"
+    x-axis "Requests per hour for one prefix" [0.5, 1, 2, 3, 6, 12, 30, 60]
+    y-axis "Cost multiple of uncached prefix" 0 --> 1.3
+    line [1.203, 1.158, 1.073, 0.996, 0.798, 0.523, 0.194, 0.108]
+    line [1.252, 0.799, 0.357, 0.195, 0.105, 0.1, 0.1, 0.1]
+```
+*Rastgele gelişler altında, örnek çarpanlarla beklenen prefix maliyeti: düşük trafikte üstte kalan çizgi beş dakikalık TTL (yazma 1,25, okuma 0,1), alttaki çizgi bir saatlik TTL'dir (yazma 2, okuma 0,1). 1,0'ın üzerindeki değerler cache kullanmamaktan daha pahalıdır.*
+
+Grafik bir fiyat tablosunu bir yerleştirme kuralına dönüştürür. Prefix başına saatte yaklaşık üç isteğin altında beş dakikalık cache, hiç cache kullanmamaktan daha pahalıdır, çünkü neredeyse her istek 1,25 kat fiyatlı bir yazmadır. Bir saatlik cache saatte yaklaşık 0,75 istekte başabaş noktasına gelir ve saatte altı istekte 0,1'lik tabanına yaklaşır; beş dakikalık cache ise orada hâlâ 0,8'e mal olur. Saatte kabaca 30 isteğin üzerinde iki çizgi de okuma fiyatına yakınsar ve yazmalar seyrekleştiği için uzun TTL'in yüksek yazma fiyatı artık önemli değildir. Kural şudur: TTL her prefix için kendi trafiğine göre seçilmeli ve trafiği hiçbir TTL için yeterli olmayan bir prefix'e hiç breakpoint konmamalıdır.
+
+### Hesaplanmış Örnek: Multi-Tenant Bir Asistanda Tenant Prefix'leri
+
+Örnek olarak, 8.000 token'lık paylaşılan bir platform prefix'ine (politika ve tool tanımları), ardından 24.000 token'lık tenant başına bir prefix'e (tenant'ın politikaları ve ürün referansı) ve ardından konuşmaya sahip bir B2B asistan varsayalım. On saatlik bir iş günü boyunca çarpık trafiğe sahip 300 tenant vardır: saatte 60 istekle 20 büyük tenant, saatte 6 istekle 80 orta tenant ve saatte 0,5 istekle 200 küçük tenant. Bu günde 12.000, 4.800 ve 1.000 istek, toplam 17.800 istek eder. Milyon token başına 3 USD temel input fiyatı ve grafikteki çarpanları varsayalım: okuma 0,1 kat, beş dakikalık yazma 1,25 kat, bir saatlik yazma 2 kat. Bunlar örnek değerlerdir; gerçek fiyatlar ve çarpanlar modele özgüdür ve değişir.
+
+Platform prefix'i kolaydır. 17.800 isteğin tamamı onu paylaşır, dakikada yaklaşık 30 istek; bu yüzden pratikte her zaman sıcaktır: milyon token başına 0,30 USD'den 8.000 token istek başına 0,0024 USD, cache'siz 427 USD'ye karşılık günde yaklaşık 43 USD eder. Doğruluk koşulu sıralamadır: tenant'a özgü her şeyden önce gelmelidir; [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) bunu kendi katman sırası örneğiyle gösterir.
+
+Karar tenant prefix'indedir. Cache'siz durumda 24.000 token istek başına 0,072 USD tutar ve üç kademe günde 864, 345,60 ve 72 USD, toplamda 1.281,60 USD'ye mal olur. Grafikteki maliyet katları uygulandığında:
+
+| Tenant prefix'i için politika | Büyük (60/sa) | Orta (6/sa) | Küçük (0,5/sa) | Günlük toplam |
+|---|---|---|---|---|
+| Tenant breakpoint'i yok | 864,00 | 345,60 | 72,00 | 1.281,60 USD |
+| Hepsine beş dakikalık TTL | 93,09 | 275,62 | 86,62 | 455,33 USD |
+| Hepsine bir saatlik TTL | 86,40 | 36,19 | 90,17 | 212,76 USD |
+| Büyük ve orta için bir saat, küçük için yok | 86,40 | 36,19 | 72,00 | 194,59 USD |
+
+Varsayılan beş dakikalık cache faturayı %64 düşürür ve kalan israfın neredeyse tamamı, istekleri yaklaşık on dakika arayla gelen ve bu yüzden beş dakikalık bir girdiyi %61 oranında ıskalayan orta kademededir. Bu tenant'ları bir saatlik TTL'e taşımak günde 239 USD daha kazandırır; bu, büyük tenant'ların cache'lenmiş maliyetinin tamamından fazladır. Küçük tenant'lar sezgiye aykırı kısımdır: iki saatte bir istekle, prefix'lerine konan herhangi bir breakpoint onları cache'siz göndermekten daha pahalı hale getirir; beş dakikalık TTL'de yaklaşık %20, bir saatlik TTL'de %25. En ucuz tasarım, platform prefix'ini herkes için, tenant prefix'ini ise yalnızca trafiği bunu haklı çıkaran tenant'lar için cache'ler; bu, bir gateway'in gözlenen istek hızlarından verebileceği tenant başına bir karardır.
+
+Örnek, zıt yönlere iten iki etkiyi dışarıda bırakır. Routing taşması ve erken çıkarma gerçek isabet oranlarını formülün altına çeker ve marjı en ince olan beş dakikalık TTL'i en çok cezalandırır. Rate limit'ler ise caching'i fiyatın ötesinde destekler: cache okumalarını input token limitlerinin dışında tutan bir provider'da cache'li tasarım çok daha az rate limit kapasitesine de ihtiyaç duyar.
+
+:::tip[Gelişleri route başına değil, prefix başına ölçün]
+Route düzeyindeki istek hızı, route'ta çok sayıda farklı prefix varsa cache'lenebilirliği olduğundan yüksek gösterir. İstekleri tenant ya da konuşma başına prefix hash'ine göre sayın ve gelişler arası süre dağılımını TTL ile karşılaştırın. 2.000 tenant prefix'ine dağılmış saatte 1.000 isteklik bir route, neredeyse hiç cache isabeti olmayan bir route'tur.
+:::
+
+## Provider ve Engine Gerçeklemeleri
+
+Mekanizma her yerde aynıdır; kontrol yüzeyi, ömür, fiyatlandırma ve izolasyon ise tasarımları değiştirecek kadar farklıdır. Tablo, Aralık 2026'da dokümante edilen davranışı özetler; içindeki her değer sürüme bağlıdır ve bir model değiştiğinde yeniden kontrol edilmelidir.
+
+| Sistem | Etkinleştirme | Minimum ve granülerlik | Ömür | Fiyatlandırma modeli | İzolasyon | Ne zaman tercih edilir |
+|---|---|---|---|---|---|---|
+| Anthropic Messages API | Açık `cache_control` breakpoint'leri (en fazla 4) ya da tek bir otomatik üst düzey işaretçi | Modele göre 512 ile 4.096 token; girdiler yalnızca breakpoint'lerde yazılır | Varsayılan 5 dakika, isteğe bağlı 1 saat, isabette yenilenir | Yazma 1,25x (5 dk) ya da 2x (1 sa); okuma 0,1x, en yeni bazı modellerde daha düşük | Organizasyon; bazı platformlarda ayrıca workspace | Neyin ne kadar süre cache'leneceği üzerinde kontrol |
+| OpenAI (GPT-5.6 ve sonrası) | Otomatik; isteğe bağlı açık TTL ve key | 1.024 görünür token; uygun son mesajda örtük breakpoint | Varsayılan 30 dakika, isteğe bağlı 12 saat | Yazma 1,25x (30 dk) ya da 2,5x (12 sa); okuma 0,1x (bazı modellerde 0,05x) | Organizasyon; bölgesel işleme sınırları arasında yeniden kullanım yok | Kod değişikliği olmadan cache'lenmesi gereken yüksek hacimli route'lar |
+| OpenAI (önceki modeller) | Otomatik; routing yardımcısı olarak `prompt_cache_key` | Modele bağlı | Bellekte yaklaşık 5-10 dakika boşta, en fazla 1 saat; uzatılmış saklamada en fazla 24 saat | Yazma ücreti yok; modele bağlı okuma fiyatı | Organizasyon | Bu modeller üzerindeki mevcut entegrasyonlar |
+| Gemini API, örtük | 2.5 ve sonrasında otomatik | Modele göre 2.048 ya da 4.096 token | Belirtilmemiş | İsabette indirimli fiyat, garanti yok | Caching kılavuzunda belirtilmemiş | Kısa aralıklarla gönderilen büyük ortak prefix'ler |
+| Gemini API, açık | Kullanımdan önce oluşturulan cache kaynağı (beta, generateContent API) | Modele göre değişir | Çağıranın belirlediği TTL, varsayılan 1 saat | Cache'lenmiş token'larda indirimli fiyat artı saatlik depolama | Caching kılavuzunda belirtilmemiş | Bilinen bir zaman penceresinde birçok kez sorgulanan büyük bir doküman |
+| vLLM, self-hosted | Automatic prefix caching için engine seçeneği | Yalnızca dolu bloklar | Bellek baskısıyla çıkarılana kadar (LRU) | Hesaplama ve bellek, token başına fiyat yok | İsteğe bağlı istek bazlı cache salt | Prefix paylaşan self-hosted filolar |
+
+Üç farkın tasarım sonuçları vardır. Birincisi sınırı kimin koyduğudur. Açık breakpoint'lerde uygulamanın kararlı sınırı işaretlemesi ve onu geriye bakma penceresinin içinde tutması gerekir; bu bir iştir, ama cache'lenmemesi gereken bir isteğin cache'lenmemesi anlamına da gelir. Otomatik caching'de sınır içeriği izler; dolayısıyla tek kontrol prompt'un yerleşimidir ve prefix'teki değişken bir değer, hiçbir kod caching istememişken sessizce para kaybettirir.
+
+İkincisi ömür modelidir. İsabette yenilenen bir TTL, yoğun bir prefix'i pratikte kalıcı, sakin bir prefix'i ise pratikte cache'siz hale getirir; Gemini'nin açık cache'i gibi çağıranın TTL belirlediği bir kaynak ise ömrü bilinçli bir karar haline getirir ve cache okunsa da okunmasa da işleyen bir depolama faturası ekler. Gemini'nin caching kılavuzu ayrıca açık cache'lerin içeriğinin değil yalnızca TTL'inin güncellenebildiğini, dolayısıyla değişen bir dokümanın yeni bir cache nesnesi anlamına geldiğini ve açık caching'in örtük caching'e dayanan Gemini 4 Argon ve sonraki modellerde mevcut olmadığını belirtir. Kılavuz bu modeller için, çok turlu ve agent döngülerinde önceki isteğin tamamının ancak yeni istek en az 2.050 token eklerse cache'lendiğini söyler.
+
+Üçüncüsü self-hosted durumdur: cache'lenmiş token başına bir fiyat yoktur ve cache, çalışan isteklerin KV durumuyla aynı GPU belleği için rekabet eder. Büyük bir prefix cache isabet oranlarını artırır ve bir replica'nın aynı anda tutabileceği dizi sayısını düşürür. Bu trade-off'un kapasite tarafı [GPU Kapasite Planlaması](/ai-systems-architecture/tr/inference/production-serving/gpu-capacity-planning/) sayfasında, paylaşılan bir engine'in tenant'ları arasındaki cache izolasyonu ise [Paylaşılan Inference'ta Multi-Tenancy ve Adalet](/ai-systems-architecture/tr/inference/production-serving/multi-tenancy/) sayfasındadır.
+
+### Cache'i Açıkça İstemek
+
+Açık breakpoint'li bir API'de istek, girdilerin nerede bittiğini işaretler. Aşağıdaki örnek, daha uzun ömrü haklı çıkaracak kadar yoğun trafiğin olduğu paylaşılan tool'lar ve sistem prompt'undan sonra bir saatlik bir breakpoint, en son kullanıcı turuna ise varsayılan beş dakikalık bir breakpoint koyar; böylece her konuşma turlar arasında kendi geçmişini de yeniden kullanır.
+
+```json
+{
+  "model": "MODEL_SNAPSHOT_ID",
+  "tools": ["... tool definitions, serialized deterministically ..."],
+  "system": [
+    { "type": "text", "text": "... platform policy and task instructions ..." },
+    { "type": "text", "text": "... tenant reference block ...",
+      "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+  ],
+  "messages": [
+    { "role": "user", "content": "... earlier turns ..." },
+    { "role": "user", "content": [
+      { "type": "text", "text": "latest question",
+        "cache_control": { "type": "ephemeral" } } ] }
+  ]
+}
+```
+
+Örneği çalıştıran şey işaretçiler değil, onlardan önceki byte'lardır. Tool listesi sabit bir sırayla ve sabit key sırasıyla serialize edilmeli, sistem blokları istek başına değişen hiçbir şey içermemeli ve model kimliği, cache bir alias'ın kaymasıyla bölünmesin diye sabitlenmiş (pinned) bir snapshot olmalıdır. Yanıtın usage nesnesi bu durumda ayrımı raporlar: Anthropic `cache_creation_input_tokens`, `cache_read_input_tokens` ve `input_tokens` (yalnızca son breakpoint'ten sonraki token'lar) döndürür ve bunların toplamı toplam input'tur. OpenAI `cached_tokens` değerini input token ayrıntıları altında, GPT-5.6 ve sonrası için ayrıca bir cache yazma sayısıyla birlikte raporlar. Bunları istek başına loglamak, operasyon bölümündeki her ölçümün temelidir.
+
+Ani yükselmeli iş yükleri için iki kontrol daha önemlidir. Anthropic'in dokümantasyonu bir cache girdisinin ancak ilk yanıt başladıktan sonra kullanılabilir olduğunu belirtir; dolayısıyla aynı anda gönderilen paralel isteklerin hepsi ıskalar ve hepsi yazar. Dokümantasyon, `max_tokens` değeri 0 olan ve girdiyi breakpoint'te yazıp içerik döndürmeyen bir ön ısıtma (pre-warming) isteğini tarif eder. Batch API'si için ise batch istekleri eşzamanlı ve herhangi bir sırayla çalıştığından isabetlerin en iyi çaba (best-effort) esaslı olduğunu belirtir ve batch'ten önce tek bir istekle yazılmış bir saatlik bir girdi önerir.
+
+## Cache'lenmiş Bir Prefix'i Ne Geçersiz Kılar
+
+Her geçersizleşme, sınırdan önce gelen bir byte'ta ya da bir parametrede yapılan bir değişikliktir. Sistem prompt'unu düzenlemek gibi bazıları barizdir. Production'daki geçersizleşmelerin çoğu ise kazaradır ve tehlikeli olanlar her istekte değişir; böylece her yanıt doğru kalırken isabet oranı sıfıra düşer ve hiçbir şey alarm vermez.
+
+| Değişiklik | Etkisi | Tipik kaynak | Önleme |
+|---|---|---|---|
+| Prefix'te istek bazlı değer | Her istek o konumdan itibaren ıskalar | Sistem prompt'una yazılan zaman damgası, istek kimliği, kullanıcı adı ya da oturum verisi | Değişken değerleri cache sınırından sonraki bir veri bloğuna taşıyın |
+| Deterministik olmayan serialization | Prefix host'lar ya da istekler arasında farklılaşır | JSON key sırası, küme iterasyon sırası, locale'e bağlı sayı biçimleri | Kanonik serializer; CI'da render hash testi |
+| Tool listesinde değişiklik ya da yeniden sıralama | Tool'lardan itibaren her şey ıskalar | Dinamik tool keşfi, MCP sunucusunun listeleme sırası, kullanıcı başına feature flag'ler | Tool'ları kararlı bir anahtara göre sıralayın; kullanıcıya özel tool'ları paylaşılanlardan sonra gruplayın |
+| Prompt sürümü ya da A/B varyantı | Her varyant kendi girdilerine ihtiyaç duyar | Yeni bir prompt sürümünün rollout'u, eşzamanlı çok sayıda deney | Az sayıda eşzamanlı varyant; rollout'ta bir yazma sıçraması bekleyin |
+| Model ya da snapshot değişikliği | Bütün girdiler ıskalar | Model yükseltmesi, kayan alias, tur başına model routing | Sabitlenmiş snapshot'lar; konuşma başına sticky routing |
+| Prefix'e giren istek parametreleri | Prefix'in bir kısmı ya da tamamı ıskalar | Anthropic'te tool choice, thinking ayarları, görsel ekleme ya da çıkarma, web search ya da citations'ı açıp kapama | Bunları route başına sabitleyin; yalnızca konuşmalar arasında değiştirin |
+| Baştan yeniden yazılan geçmiş | Yeniden yazmadan sonraki her şey ıskalar | Tur başına sliding window'lar, summarization, eski tool sonuçlarını temizleme | Kademeli pencereler ve toplu compaction |
+
+Parametre satırı provider'a özgüdür ve provider'ın kendi geçersizleşme tablosunda okunmaya değer. Anthropic örneğin şunları dokümante eder: tool tanımlarını değiştirmek tools, system ve message cache'lerini geçersiz kılar; web search, citations ya da hız ayarını açıp kapamak system ve message cache'lerini geçersiz kılar; `tool_choice` değerini değiştirmek ya da görsel ekleyip çıkarmak message cache'ini geçersiz kılar; thinking parametresi değişiklikleri message cache'ini her zaman geçersiz kılar. OpenAI, structured output biçimini prefix'i etkileyen ayarlar arasında listeler. Bunların hiçbiri prompt'un söylediğini değiştirmez; bu yüzden prompt şablonlarının bir diff'inde görünmezler.
+
+Geçmiş satırı bu sayfayı konuşma yönetimine bağlar. Her yeni turda en eski turu düşürmek sonraki her token'ı kaydırır; böylece cache'lenmiş sınır her istekte sabitlenmiş prefix'in sonuna geri düşer. [Konuşma Context'ini Yönetmek](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/) sayfası bu etkinin maliyetini ve ondan kaçınan kademeli pencere tasarımını ayrıntılı olarak işler. Model satırı routing'e bağlanır: turlar arasında model değiştirmek bir konuşmanın biriktirdiği cache'i çöpe atar; [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) sayfasının konuşma başına sticky routing önermesinin bir sebebi budur.
+
+Kasıtlı geçersizleştirme, tek bir basitleştirmeyle sıradan bir [önbellek geçersizleştirme](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) problemidir: girdiler bayat olamaz. Bir prefix cache içerik adreslidir; içeriği değiştirmek anahtarı değiştirir ve eski girdi yeni içerik için asla sunulmaz, yalnızca süresi dolar. Bu yüzden operasyonel soru hiçbir zaman doğruluk değil, maliyettir: her tenant'ın kullandığı bir prompt'un ilk satırını değiştiren bir sürüm, trafiğin sonraki dakikalarını yazmalara çevirir. Sık düzenlenen bir referans dokümanı gibi kararlı içeriğin en oynak kısmını, nadiren değişen politikanın arkasına koymak her değişikliği kuyrukla sınırlar. OpenAI'ın kılavuzu ayrıca elle cache temizlemenin mümkün olmadığını belirtir; bu kabul edilebilirdir, çünkü içerik adresli bir cache doğruluk için buna hiçbir zaman ihtiyaç duymaz.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Writing: first request with this prefix
+    Writing --> Live: first response begins, entry visible
+    Writing --> Writing: concurrent requests also miss and write
+    Live --> Live: hit refreshes lifetime
+    Live --> Expired: no hit within TTL
+    Live --> Evicted: memory pressure on the machine
+    Live --> Unreachable: request routed to another machine
+    Unreachable --> Live: routing returns to holder
+    Expired --> Absent
+    Evicted --> Absent
+```
+*İstemcinin deneyimlediği haliyle tek bir cache girdisinin yaşam döngüsü. Yalnızca Live durumu kazanım üretir; diğer her durum byte düzeyinde aynı bir isteği tam fiyatlı bir yazmaya çevirir.*
+
+Diyagram, doğru bir prompt'un yine de ıskalamasının dört yolunu ayırır. `Writing`, ilk istek ile girdisinin görünür olduğu an arasındaki penceredir; bu sırada her eşzamanlı istek de bir yazmadır. Bu, [cache stampede](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) olgusunun prompt cache'teki biçimidir ve ön ısıtma, klasik bir cache'te istek birleştirmenin (request coalescing) oynadığı rolü üstlenir. `Expired`, önceki bölümdeki trafik yoğunluğu problemidir. `Evicted`, bir provider ya da engine belleği geri aldığında TTL dolmadan gerçekleşir; provider'lar ömürlerini garanti olarak değil, minimum ya da tipik değerler olarak tanımlar. `Unreachable` ise sequence diyagramındaki routing taşmasıdır. Düşük bir isabet oranı gören bir ekip bunun dördünden hangisi olduğunu bulmak zorundadır, çünkü her birinin çözümü farklıdır.
+
+## Hata Türleri, Operasyon ve İzolasyon
+
+Prompt caching sessizce bozulur. Bozuk bir cache asla yanlış bir yanıt üretmez; beklenen input maliyetinin birkaç katına, daha yavaş bir ilk token süresiyle ve bazı provider'larda daha yüksek rate limit kapasitesi tüketimiyle doğru bir yanıt üretir. Bu yüzden tespit sinyalleri kalite eval'lerinden değil, kullanım muhasebesinden gelir.
+
+```mermaid
+timeline
+    title Tool order regression after a dependency upgrade
+    Day 1 1000 : Gateway release upgrades the tool registry client
+               : Registry now returns tools in hash-map order
+    Day 1 1005 : Cached share of input falls from 0.86 to 0.04
+               : Every request writes 18000 tokens of tools and system
+    Day 1 1020 : Cache writes count toward input-token rate limit
+               : 429 responses begin on the busiest route
+    Day 1 1040 : Client retries amplify load, p95 latency doubles
+    Day 1 1130 : On-call sees cost-per-request alert, not an error alert
+    Day 1 1215 : Tools sorted by name in renderer, hotfix deployed
+               : Cached share recovers within one TTL
+```
+*Örnek bir olay zaman çizelgesi. Prompt metnini hiç değiştirmeyen bir değişiklik caching'i bozar ve kullanıcının gördüğü ilk belirti maliyet değil, rate limiting olur.*
+
+Olay kurgudur, ama zincirdeki her halka dokümante edilmiş davranıştan çıkar. Tool'ları iterasyon sırasıyla döndüren bir registry, farklı host'larda ya da isteklerde farklı bir serialization üretir; böylece her prompt'un ilk bloğu farklılaşır ve ondan sonraki hiçbir şey bulunamaz. Her istek bir yazmaya dönüşür ve yazmaları sayıp okumaları saymayan input token limitlerine sahip bir provider'da route'un rate limit tüketimi, input faturasıyla aynı oranda artar. 429 yanıtları ardından retry'ları tetikler; bunlar [Retry Fırtınaları ve Metastabil Hatalar](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatıldığı şekilde yük ekler. Asıl ders tespit boşluğudur: maliyet alarmı erişilebilirlik belirtisinden sonra çaldı, çünkü maliyet genellikle saatlik toplanır ve kimse cache oranları için alarm kurmaz.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Prefix kırılması | Sınırdan önce değişken değer ya da deterministik olmayan serialization | İstek başına maliyet birkaç kat artar, kalite değişmez | Route başına input'un cache'lenmiş payı; route başına prefix hash kardinalitesi | Değişken veriyi sınırın arkasına taşıyın; kanonik serializer; CI'da render hash testi |
+| Fan-out'ta yazma fırtınası | Yeni bir prefix'i paylaşan çok sayıda paralel istek | Her paralel istek için bir yazma patlaması | Yeni prefix hash'i başına 1'in üzerinde yazma | Tek istekle ön ısıtma yapın, bekleyin, sonra fan-out edin |
+| TTL açlığı | Prefix başına trafik TTL başabaşının altında | Bazı tenant ya da konuşmalarda yazmalar isteklere neredeyse eşit | Prefix trafik kademesine göre isabet oranı; gelişler arası süre ile TTL karşılaştırması | Orta kademeler için daha uzun TTL; ince kademeler için breakpoint yok |
+| Geriye bakma ıskalaması | Agent istekler arasında geriye bakma penceresinden fazlasını ekler | Uzun agent çalıştırmalarında periyodik tam yazmalar | Çağrı başına yazma token'ları ile çağrı başına yeni token'ların karşılaştırması | Kararlı, daha erken bir konumda ek breakpoint |
+| Routing seyrelmesi | Ani yükselmeler ya da prefix farkındalıklı routing olmadan çok sayıda replica | Trafik arttıkça isabet oranı düşer | Prefix başına dakikadaki isteklere göre isabet oranı | Self-hosted filolarda prefix hash'ine göre routing; bunu kullanan provider'larda cache key bölümlemesi |
+| Rollout yazma sıçraması | Yeni prompt sürümü ya da model snapshot'ı | Her deploy'dan sonra kısa bir maliyet ve rate limit sıçraması | Deploy işaretleriyle hizalanmış dakikadaki yazma token'ları | Rollout'ları kademelendirin; büyük prefix'leri önceden ısıtın; sıçramayı bütçeleyin |
+| Rate limit uçurumu | Okumaları limitlerden muaf tutan bir provider'da cache bozulur | İstek hacmi değişmeden 429'lar | Dakikadaki cache'lenmemiş input token'ları ile limitin karşılaştırması | Cache'lenmiş pay için alarm kurun; soğuk bir cache için pay bırakın |
+
+Ölçüm modeli, gateway'in provider'ın usage nesnesinden kaydetmesi gereken istek başına dört alana dayanır: cache'ten okunan token'lar, cache'e yazılan token'lar, cache'lenmemiş token'lar ve her sınıra kadar render edilmiş prefix'in hash'i. Bunlardan route'un dashboard'ları çıkar: input'un cache'lenmiş payı (okumaların toplam input'a bölümü), yazma oranı (yazmaların isteklere bölümü; ideal olarak istek başına birin çok altında), istek başına efektif input fiyatı ve isabet ile ıskalamaya göre ayrılmış ilk token süresi. Bu alanları bir trace boyunca taşıyan span attribute'ları [LLM Observability Temelleri: Trace, Token ve Maliyet](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında ele alınır.
+
+İki test, regresyonların çoğunu production'dan önce engeller. Render testi her build'de sabit fixture'ları render eder ve cache'lenebilir her prefix'in hash'ini önceki sürümle karşılaştırır; böylece prompt'un kararlı kısmında yapılan kazara bir değişiklik, açıkça beyan edilmedikçe build'i kırar. Bu, [Prompt Yazımı](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-authoring/) sayfasının render edilmiş prompt'lar için tarif ettiği pratiktir. Replay testi kaydedilmiş bir istek dizisini bir staging key'ine gönderir ve her prefix'le gelen ikinci isteğin bir cache okuması raporladığını doğrular. Bir route için beklenen isabet oranı, prefix trafiğinden yukarıdaki formülle hesaplanabilir; hesaplanandan çok düşük ölçülen bir oran prompt'a değil, routing'e ya da çıkarmaya işaret eder.
+
+:::caution[Sağlıklı görünen bir cache oranı yine de bir kırılmayı gizleyebilir]
+Route düzeyindeki cache'lenmiş pay prefix'ler üzerinden ortalama alır. Paylaşılan platform prefix'i cache'lenmişken ondan sonraki her tenant prefix'i bozuksa, daha büyük tenant prefix'leri her istekte yazılırken route yine de makul bir cache'lenmiş pay gösterir. Metriği sınırlara göre ayırın: breakpoint başına ya da call manifest'teki prefix katmanı başına cache'lenmiş token'lar.
+:::
+
+### İzolasyon, Yan Kanallar ve Veri Saklama
+
+Bir prompt cache paylaşılan bir durumdur ve paylaşılan durum zamanlama üzerinden sızabilir. Prefix'i cache'lenmiş bir istek ilk token'ını, prefix'i cache'lenmemiş bir istekten daha hızlı döndürür. İki taraf bir cache'i paylaşıyorsa, biri tahmin ettiği bir prefix'i gönderip latency'den başka birinin yakın zamanda aynısını gönderip göndermediğini öğrenebilir. Gu ve arkadaşları, *Auditing Prompt Caching in Language Model APIs* (ICML 2025), bunun için istatistiksel testler kurdu ve denetimlerinin yapıldığı dönemde OpenAI dahil yedi API provider'ında kullanıcılar arasında global cache paylaşımı raporladı; caching davranışının bir model hakkında mimari bilgi de sızdırabildiğini gösterdi. Denetimleri, 2026 sonunda dokümante edilen bazı provider değişikliklerinden öncesine aittir.
+
+Aralık 2026 itibarıyla provider'ların kendi dokümantasyonu daha dar bir paylaşım tarif eder. Anthropic cache'lerin organizasyonlar arasında asla paylaşılmadığını ve bazı platformlarında workspace bazında da izole edildiğini belirtir; OpenAI cache'lerin organizasyonlar arasında paylaşılmadığını ya da bölgesel işleme sınırları arasında yeniden kullanılmadığını belirtir ve GPT-5.6 ve sonrası için `prompt_cache_key` değerini cache muhasebesini ayırmanın ve kullanıcılar arasında cache isabeti yoklamasını (probing) önlemenin bir yolu olarak tanımlar. vLLM, ilk bloğun hash'ine katılan istek bazlı bir `cache_salt` sunar; böylece yalnızca aynı salt'a sahip istekler cache'lenmiş blokları paylaşabilir ve dokümantasyonu bunun sebebi olarak zamanlama saldırılarını gösterir.
+
+Tek bir organizasyonun içinde paylaşan taraf uygulamanın kendisidir. Multi-tenant bir ürünün her tenant'ı organizasyonun cache'ini paylaşır; dolayısıyla bir prefix'i kontrol edip latency ölçebilen bir tenant, ilkesel olarak başka bir tenant'ın içeriğinin cache'te olup olmadığını test edebilir. Saldırı metin çıkarmaz, bir tahmini doğrular, çünkü isabet için saldırganın zaten birebir aynı token'ları göndermesi gerekir; ama gizli bir dokümanın başlığı, bir sistem prompt'undaki müşteri adı ya da bir sözleşme maddesinin varlığı hakkında doğrulanmış bir tahmin bir ifşa olabilir. Azaltmalar yapısaldır: tenant'a özgü içeriği yalnızca bir tenant sınırından sonra koyun, provider ya da engine destekliyorsa cache'i tenant başına bölümleyin ve paylaşılan prefix'i tenant'a özgü her şeyden arındırın. Paylaşılan inference için daha geniş izolasyon modeli [Paylaşılan Inference'ta Multi-Tenancy ve Adalet](/ai-systems-architecture/tr/inference/production-serving/multi-tenancy/) sayfasındadır.
+
+Saklama, yönetişim sorusudur. Anthropic'in dokümantasyonu prompt caching'in sıfır veri saklama (zero data retention) için uygun olduğunu, cache'lenmiş içeriğin KV temsillerinin ve hash'lerinin yalnızca bellekte tutulduğunu ve kalıcı depolamaya yazılmadığını, girdilerin ömürleri dolduktan sonra kısa sürede silindiğini belirtir. OpenAI'ın kılavuzu prompt caching özelliklerinin sıfır veri saklamayla uyumlu olduğunu ve KV tensörlerinin en fazla 24 saat boyunca GPU'ya yerel depolamada şifrelenmiş uygulama durumu olarak saklanabileceğini belirtir. Gemini'nin açık cache'i çağıranın seçtiği bir TTL'e sahip saklanan bir kaynaktır; bu da onu o süre boyunca kalıcı depolanan veri (data at rest) yapar. Düzenlemeye tabi veriler için yanıtlanması gereken sorular, cache'in nerede ve ne kadar süre tutulduğu ve bunun veri işleme sözleşmesinin vaat ettiği işleme konumu ve saklama süresiyle örtüşüp örtüşmediğidir; bu, [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) sayfasının inference'ın kendisine uyguladığı analizin aynısıdır. Bir kullanıcının verisi için silme talebi dakikalar içinde süresi dolan bir prompt cache tarafından engellenmez, ama uzun TTL'li bir cache kaynağı açıkça silinmelidir.
+
+## Cache İçin Ne Zaman Tasarlanmalı, Ne Zaman Tasarlanmamalı
+
+Uzun ve kararlı bir prefix'e sahip her route'u, caching bugün açık olsun ya da olmasın, caching için tasarlayın. Caching'in ihtiyaç duyduğu yerleşim, yani deterministik bir serialization içinde önce kararlı içerik ve ondan sonra değişken içerik, caching olmayan bir provider'da hiçbir şeye mal olmaz ve aynı zamanda konum etkilerinin ve yetki kurallarının da tercih ettiği yerleşimdir. Bunu sonradan düzeltmenin bedeli her prompt şablonunun yeniden düzenlenmesidir.
+
+Provider'ın minimumunun üzerindeki ve prefix başına trafiği seçilen TTL'in başabaş hızını aşan prefix'ler için açık caching'i etkinleştirin ya da otomatik caching'e güvenin: bir route'un paylaştığı sistem prompt'ları ve tool tanımları, düzenli trafiği olan tenant'lar için tenant başına referans içeriği, dakikalar içinde tekrar tekrar sorgulanan uzun dokümanlar ve turlar arasında konuşma ve agent geçmişleri. Hesaplanmış örnekteki orta kademenin gösterdiği gibi, istekleri dakikalarca arayla gelen prefix'ler için daha uzun TTL'i kullanın ve yeni bir prefix üzerinde herhangi bir paralel fan-out'tan önce ön ısıtma yapın.
+
+Trafiği başabaşın altında kalan prefix'lere, örneğin tek seferlik doküman analizlerine, nadir tenant'lara ya da her biri benzersiz bir doküman taşıyan batch öğelerine breakpoint eklemeyin; yazma ek ücreti bu istekleri cache kullanmamaktan daha pahalı hale getirir. Doğrulukla çeliştiğinde bir prompt yerleşimini cache kazanımı için seçmeyin: tenant verisi isabet oranlarını artırmak için paylaşılan bir prefix'e taşınmaz ve yetkiye göre filtrelenmiş bir prefix, [Long Context ve Retrieval](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasının uyardığı gibi paylaşılan bir prefix'le değiştirilmez. Output uzunluğunun baskın olduğu route'larda latency için caching'e güvenmeyin, çünkü bir isabet yalnızca prefill'i kısaltır. Ve bir provider'ın isabet oranını ya da ömrünü bir sözleşme olarak görmeyin: ömürler minimum ya da tipik değerlerdir, routing isabetleri seyreltebilir ve kapasite planları soğuk bir cache'e dayanabilmelidir.
+
+Bazı komşu mekanizmalar prompt caching ile sık karıştırılır. Semantic cache benzer bir soru için saklanmış bir yanıt döndürür ve modeli tamamen atlar; yanlış yanıt riski taşır. Prompt caching ise modeli her zaman çalıştırır ve yanıtı değiştiremez. Tekrar üretilebilirlik için aynı isteklere verilen model yanıtlarını cache'lemek bir determinizm aracıdır ve [Determinizm Kontrolü](/ai-systems-architecture/tr/reliability/output-reliability/determinism/) sayfasında ele alınır. Tek bir üretim içindeki, decode sırasında zaten üretilmiş token'ların durumunu saklayan KV cache, istekler arasında değil tek bir istek içinde kullanılan aynı veri yapısıdır. Caching'in routing, batching ve kırpma arasında bir maliyet kaldıracı olarak nereye oturduğu sorusu ise [Maliyet Optimizasyon Teknikleri](/ai-systems-architecture/tr/economics/optimization/cost-optimization/) sayfasında, fiyat bileşenlerinin kendisi ise [Token Ekonomisi](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/) sayfasındadır.
+
+## İleri Okuma
+
+- In Gim, Guojun Chen, Seung-seob Lee, Nikhil Sarda, Anurag Khandelwal, and Lin Zhong, *Prompt Cache: Modular Attention Reuse for Low-Latency Inference*, MLSys, 2024.
+- Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, and colleagues, *SGLang: Efficient Execution of Structured Language Model Programs*, NeurIPS, 2024.
+- Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, and colleagues, *Efficient Memory Management for Large Language Model Serving with PagedAttention*, SOSP, 2023.
+- Chenchen Gu, Xiang Lisa Li, Rohith Kuditipudi, Percy Liang, and Tatsunori Hashimoto, *Auditing Prompt Caching in Language Model APIs*, ICML, 2025.
+- Anthropic, *Prompt caching* and *Rate limits*, Claude API documentation.
+- OpenAI, *Prompt caching*, OpenAI API documentation.
