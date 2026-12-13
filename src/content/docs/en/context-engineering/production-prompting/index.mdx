@@ -1,3 +1,91 @@
 ---
 title: Reliable Prompting in Production
+description: How a designed prompt becomes an operated artifact with a versioned package, a schema-bound output, a bounded conversation history, and a cached prefix.
+lastUpdated: 2026-12-13
 ---
+
+A prompt that works in a notebook and one that works in production differ less in wording than in what surrounds them. In production the prompt is executed millions of times, edited by several people, consumed by parsers, extended turn after turn, and billed per token. This chapter covers the four disciplines that turn the input designed in [Context Design](/ai-systems-architecture/en/context-engineering/context-design/) into an operated artifact: authoring the prompt as versioned and tested source, binding its output to a schema that code can rely on, projecting an unbounded conversation into a bounded window, and structuring the input so that its repeated part is computed once and reused.
+
+The tension that runs through the chapter is between change and stability. Prompts, schemas, and histories must change constantly: authors fix wording after every incident, schemas gain fields, conversations grow, and models are replaced. Every one of those changes alters the bytes the model receives, and the model's behavior, its parser contract, and its cost are all functions of those bytes. A one-word edit can shift answers on a route nobody tested, a schema change can force the model to invent values, a sliding window can cost more than the full history, and a timestamp in the system prompt can turn every cache read into a write. The chapter's answer is the same on all four pages: decide deliberately which bytes are allowed to move, keep everything else byte-identical, and measure the effect of every change that does move them.
+
+A second pattern repeats across the chapter: each mechanism that removes a loud failure can create a silent one. Typed rendering replaces a template error with the risk of an empty variable that renders without complaint. Constrained decoding removes parse errors and can manufacture values. Summarization removes overflow errors and loses facts without a trace. Caching changes no answer, so a broken cache shows up only on the bill. Each page therefore names the metric that exposes its silent failure. Provider features, limits, and prices in the topic pages are dated examples verified in December 2026; the methods hold as of December 2026.
+
+## How the Four Topics Depend on One Another
+
+Prompt authoring defines the artifact the other three pages operate on. Structured output fills one field of that artifact, the output contract. Conversation context decides what the artifact renders into on every turn of a session. Prompt caching depends on all three, because a prefix can be reused only if authoring renders it deterministically, the schema that precedes it stays stable, and the conversation policy does not rewrite its beginning on every turn.
+
+```mermaid
+flowchart LR
+    CD["Context design: budget, layers, examples"] --> PA
+    PA["Prompt authoring"] -->|"output contract field"| SO
+    PA -->|"deterministic rendering"| PC
+    PA -->|"pinned layers and budget fit"| CC
+    SO["Structured output"] -->|"schema in the prefix"| PC
+    SO -->|"ledger schema"| CC
+    CC["Conversation context"] -->|"stepped window keeps the prefix"| PC
+    PC["Prompt caching"]
+    SO --> OV["Output validation"]
+    PA --> CM["Change management and CI evals"]
+    CC --> MEM["Agent state and memory"]
+    PC --> COST["Token economics"]
+```
+*Dependencies between the chapter's four topics and the pages they hand work to. Edge labels name what one page provides to another.*
+
+Prompt authoring is at the root because its package is the unit that the other pages constrain, project, and cache. Structured output feeds caching in a way that is easy to miss: providers serialize the schema into the input, so a schema change moves bytes near the front of the request, and on several stacks it is also a new grammar cache key with its own compile latency. Conversation context hands caching its most expensive case, a history that grows on every turn, and the two pages agree on one rule from opposite directions: a window that drops one old turn per new turn invalidates the cached prefix every time.
+
+## The Topics
+
+[Prompt Authoring: Prompts as Software Artifacts](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-authoring/) answers how a prompt is packaged, written, rendered, and tested so that every change has a known effect. It treats the template, typed inputs, model binding, output contract, and eval suite reference as one immutable version, gives rules stable identifiers so adherence can be reported per rule, makes rendering deterministic and fail-closed, and shows how paired evaluation lets a modest suite detect a small regression. It matters because prompt changes are the most frequent change in an AI system, and without this discipline they are also the least controlled.
+
+[Structured Output: JSON Schema, Constrained Decoding, and Tool-Based Extraction](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/) answers how a model's response is made consumable by code and what that guarantee leaves open. It explains how a schema is compiled into a grammar that masks invalid tokens at every step, why the guarantee covers shape and never content, how schema design steers values, and how providers differ in the subset they enforce. It matters because the same mask that removes parse errors can force a plausible value into a field the source left empty, and that value passes every syntactic check.
+
+[Managing Conversation Context: Summarization, Truncation, Sliding Windows](/ai-systems-architecture/en/context-engineering/production-prompting/conversation-context/) answers which projection of an unbounded conversation goes into each bounded request. It treats the transcript as an append-only log, states the invariants a valid projection must keep, compares truncation, stepped windows, tool-result clearing, rolling summaries, and provider compaction, and keeps binding facts in a pinned ledger. It matters because a conversation that silently loses the user's original constraint produces fluent, confident answers that violate it.
+
+[Prompt Caching: Structure, Savings, and Invalidation](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/) answers when the repeated part of an input can be reused instead of recomputed, and what that is worth. It explains prefix matching, breakpoints, and cache-aware routing, derives the break-even condition from cache prices and the arrival rate per prefix, lists what invalidates a prefix, and covers isolation in a shared cache. It matters because the saving is large only when the prompt is structured for it, and the most common invalidation leaves every answer correct and every dashboard green.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| Prompt Authoring | How is a prompt versioned, written, rendered, and tested so that each change has a measured effect? | Several people edit a prompt; a prompt edit caused a regression; a shared fragment is included by many routes; choosing between prompts in the repository and a registry |
+| Structured Output | How is model output bound to a schema, and what does that guarantee leave unchecked? | A parser needs special cases; adding or changing an output schema; extracted fields contain plausible but wrong values; supporting a second provider |
+| Managing Conversation Context | Which part of a growing conversation goes into each request, and what is lost? | Sessions run long; users repeat facts they already stated; an agent run grows over many steps; cost per turn rises with session length |
+| Prompt Caching | When is a repeated prefix reused, what does a hit save, and what silently breaks it? | Input cost dominates; time to first token matters on long prompts; the cached share of input drops after a release; sharing a deployment across tenants |
+
+## One Request, Four Controls
+
+Seen from a single request, the four pages are four controls applied in sequence, and each control writes one field of the record that explains the request afterwards.
+
+```mermaid
+flowchart TD
+    REQ["Turn n arrives: route, tenant, message"] --> PKG["Resolve prompt package version and hash"]
+    PKG --> REN["Render typed inputs, fail on missing values"]
+    LOG["Transcript log and facts ledger"] --> PROJ["Project history: pinned, summary, stepped window"]
+    REN --> ASM["Assemble: stable prefix first, volatile last"]
+    PROJ --> ASM
+    ASM --> CALL["Model call with cache boundary and output schema"]
+    CALL --> FIN{"Finish reason normal?"}
+    FIN -->|"yes"| SEM["Parse, then semantic validation"]
+    FIN -->|"no: length or refusal"| FB["Bounded retry or fallback"]
+    CALL --> REC["Trace: package hash, schema hash, watermark, cached tokens"]
+    REC --> MON["Per-rule adherence, null rates, retention probes, cached share"]
+```
+*The chapter as one request path. The trace record at the bottom carries one identifier from each page, which is what makes a silent regression attributable to a single change.*
+
+The first conclusion the pages share is that a deterministic input is a precondition for everything else. Authoring needs byte-identical rendering so that CI tests represent production, caching needs it so that a prefix matches, and conversation context needs it so that replaying a transcript through a new policy is a fair comparison. Locale-dependent formats, unordered collections, and per-request values near the front break all three at once.
+
+The second is that every interface the prompt exposes is a contract with its own compatibility rules. The input variables are a schema shared with callers, the output schema is a contract shared with parsers, and the facts ledger is a structured record that later turns rely on. All three evolve under the rules the Distributed Systems Handbook gives for [Schema Evolution and Schema Registry](https://gorkemsari.github.io/distributed-systems/en/communication/async-messaging/schema-evolution-registry/): adding an optional, nullable field is compatible; renaming, removing, or making a field required is not. What the AI setting adds is a third axis without a classical equivalent, behavior, which changes when the wording or the model changes while both interfaces stay identical.
+
+The third is that the silent failures are found only by content metrics. Parse rate, error rate, and latency stay normal while per-rule adherence falls after a partial edit, a field's null rate collapses to zero after a schema migration, retention probes show an early constraint lost after summarization, or the cached share drops for one prefix layer. Operating the chapter means putting all four metrics on one dashboard, cut by package version, as [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/) describes.
+
+The fourth is that each control is also a security and governance decision. Edit rights to an instruction layer are privileged access, and the package hash on each request is the audit evidence of which instructions governed a decision. A schema-valid response is still untrusted input to the next component. A summary can launder an injected instruction into conversation state attributed to the user, and it is derived personal data that an erasure request must reach. A shared prompt cache is shared state that can leak through timing across tenants. The threats are covered in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/) and the lifecycle obligations in [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/).
+
+## Suggested Reading Order
+
+Read the pages in sidebar order. Prompt authoring comes first because the package, the rendering rules, and the paired eval gate it defines are referenced by the other three pages without being re-explained. Structured output comes second because it completes the package with its output contract and introduces the schema design rules the conversation page reuses for its facts ledger. Conversation context comes third because its policies assume a fixed prefix and output contract. Prompt caching comes last because its savings and its invalidations depend on decisions all three earlier pages make: what is rendered first, which schema precedes the boundary, and how the history grows.
+
+Two shortcuts are reasonable. A reader chasing an unexplained rise in input cost after a release can start at the caching page's invalidation table. A reader whose extracted records contain plausible values the source does not support can start at the structured-output page's worked example on forced fabrication.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes [Context Design](/ai-systems-architecture/en/context-engineering/context-design/), whose effective budget, layer model, and call manifest each page here builds on, and [Anatomy of an LLM as a System Component](/ai-systems-architecture/en/foundations/ai-component-model/llm-anatomy/) for tokens, sampling, and the stateless request. From Model Strategy, [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) explains why the model binding is part of the prompt package. In the companion handbook, [Artifact Management: OCI Registry and Helm Charts](https://gorkemsari.github.io/distributed-systems/en/deployment/gitops-cicd/artifact-management/) is the build-once, never-overwrite discipline the prompt package follows, [Event Sourcing: The Event Chain Instead of State](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/) is the model for treating the transcript as a log and the request as a projection, and [Cache Invalidation: TTL, Event-Based, and Versioned Keys](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) is the general analysis behind prefix invalidation.
+
+A published prompt version reaches traffic through [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/), its eval gate runs as described in [Evals in CI/CD](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/) against cases built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and it is stored and served by the [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/). Schema-valid output is checked for correct content and repaired in [Output Validation and Repair Loops](/ai-systems-architecture/en/reliability/output-reliability/output-validation/), and the tool-call mechanics behind tool-based extraction are in [Tool Calling Mechanics](/ai-systems-architecture/en/agents/tools-and-protocols/tool-calling/). Memory that outlives a session, which no window policy provides, is in [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/). The prefill work that a cache hit skips is explained in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/), returning a stored answer instead of calling the model is the different mechanism in [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/), and the price components that every page's worked example uses are in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/). The part continues at its overview, [Context Engineering](/ai-systems-architecture/en/context-engineering/), and the next part begins with [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/), where the evidence that fills the window is retrieved.

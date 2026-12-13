@@ -1,3 +1,91 @@
 ---
 title: Production'da Güvenilir Prompting
+description: Tasarlanmış bir prompt'un versiyonlu paket, şemaya bağlı çıktı, sınırlı konuşma geçmişi ve cache'lenen prefix ile işletilen bir artefakta dönüşmesi.
+lastUpdated: 2026-12-13
 ---
+
+Notebook'ta çalışan bir prompt ile production'da çalışan bir prompt arasındaki fark, metnin kendisinden çok etrafındaki yapıdadır. Production'da prompt milyonlarca kez çalıştırılır, birkaç kişi tarafından düzenlenir, parser'lar tarafından tüketilir, tur tur uzar ve token başına faturalanır. Bu bölüm, [Context Tasarımı](/ai-systems-architecture/tr/context-engineering/context-design/) bölümünde tasarlanan input'u işletilen bir artefakta dönüştüren dört disiplini ele alır: prompt'u versiyonlanan ve test edilen bir kaynak kod olarak yazmak, çıktısını kodun güvenebileceği bir şemaya bağlamak, sınırsız bir konuşmayı sınırlı bir window'a izdüşürmek (projection) ve input'u, tekrar eden kısmı bir kez hesaplanıp yeniden kullanılacak şekilde yapılandırmak.
+
+Bölüm boyunca süren gerilim, değişim ile kararlılık arasındadır. Prompt'lar, şemalar ve geçmişler sürekli değişmek zorundadır: yazarlar her olaydan sonra metni düzeltir, şemalara alan eklenir, konuşmalar uzar ve modeller değiştirilir. Bu değişikliklerin her biri modelin aldığı byte'ları değiştirir; modelin davranışı, parser sözleşmesi ve maliyeti ise bu byte'ların birer fonksiyonudur. Tek kelimelik bir düzenleme kimsenin test etmediği bir route'ta cevapları kaydırabilir, bir şema değişikliği modeli değer uydurmaya zorlayabilir, bir sliding window tam geçmişten daha pahalıya gelebilir ve system prompt'taki bir zaman damgası her cache okumasını bir yazmaya çevirebilir. Bölümün dört sayfasındaki cevap aynıdır: hangi byte'ların hareket etmesine izin verildiğine bilinçli olarak karar ver, geri kalan her şeyi byte düzeyinde aynı tut ve hareket ettiren her değişikliğin etkisini ölç.
+
+Bölümde ikinci bir örüntü de tekrar eder: gürültülü bir hatayı ortadan kaldıran her mekanizma sessiz bir hata yaratabilir. Tipli render, şablon hatasının yerine hiçbir uyarı vermeden render edilen boş bir değişken riskini koyar. Constrained decoding parse hatalarını kaldırır ama değer üretebilir. Summarization taşma hatalarını kaldırır ama olguları iz bırakmadan kaybeder. Caching hiçbir cevabı değiştirmez; bu yüzden bozuk bir cache yalnızca faturada görünür. Bu nedenle her sayfa, kendi sessiz hatasını ortaya çıkaran metriği adlandırır. Konu sayfalarındaki sağlayıcı özellikleri, limitler ve fiyatlar Aralık 2026'da doğrulanmış tarihli örneklerdir; yöntemler Aralık 2026 itibarıyla geçerlidir.
+
+## Dört Konu Birbirine Nasıl Bağlıdır
+
+Prompt yazımı, diğer üç sayfanın üzerinde çalıştığı artefaktı tanımlar. Structured output bu artefaktın bir alanını, yani çıktı sözleşmesini doldurur. Konuşma context'i, artefaktın bir oturumun her turunda neye render edileceğine karar verir. Prompt caching ise üçüne de bağlıdır: bir prefix ancak yazım onu deterministik olarak render ediyorsa, önündeki şema kararlı kalıyorsa ve konuşma politikası her turda prefix'in başını yeniden yazmıyorsa yeniden kullanılabilir.
+
+```mermaid
+flowchart LR
+    CD["Context design: budget, layers, examples"] --> PA
+    PA["Prompt authoring"] -->|"output contract field"| SO
+    PA -->|"deterministic rendering"| PC
+    PA -->|"pinned layers and budget fit"| CC
+    SO["Structured output"] -->|"schema in the prefix"| PC
+    SO -->|"ledger schema"| CC
+    CC["Conversation context"] -->|"stepped window keeps the prefix"| PC
+    PC["Prompt caching"]
+    SO --> OV["Output validation"]
+    PA --> CM["Change management and CI evals"]
+    CC --> MEM["Agent state and memory"]
+    PC --> COST["Token economics"]
+```
+*Bölümün dört konusu arasındaki bağımlılıklar ve işi devrettikleri sayfalar. Kenar etiketleri bir sayfanın diğerine ne sağladığını adlandırır.*
+
+Prompt yazımı köktedir, çünkü onun paketi diğer sayfaların kısıtladığı, izdüşürdüğü ve cache'lediği birimdir. Structured output caching'i gözden kaçması kolay bir yoldan besler: sağlayıcılar şemayı input'a serileştirir, dolayısıyla bir şema değişikliği isteğin başına yakın byte'ları değiştirir ve birçok stack'te kendi derleme latency'si olan yeni bir grammar cache anahtarı da demektir. Konuşma context'i caching'e en pahalı durumunu, yani her turda büyüyen bir geçmişi devreder ve iki sayfa zıt yönlerden aynı kurala varır: her yeni turda bir eski turu düşüren bir window, cache'lenmiş prefix'i her seferinde geçersiz kılar.
+
+## Konular
+
+[Prompt Yazımı: Yazılım Artefaktı Olarak Prompt'lar](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-authoring/), bir prompt'un her değişikliğin etkisi bilinecek şekilde nasıl paketlendiğini, yazıldığını, render edildiğini ve test edildiğini yanıtlar. Şablonu, tipli input'ları, model bağlamasını, çıktı sözleşmesini ve eval suite referansını tek bir değişmez (immutable) versiyon olarak ele alır; kurallara, uyumun kural bazında raporlanabilmesi için kalıcı kimlikler verir; render'ı deterministik ve hata durumunda kapanan (fail-closed) hâle getirir ve eşleştirilmiş (paired) değerlendirmenin mütevazı bir suite'in küçük bir gerilemeyi yakalamasını nasıl sağladığını gösterir. Önemlidir, çünkü prompt değişiklikleri bir AI sistemindeki en sık değişikliktir ve bu disiplin olmadan aynı zamanda en az denetlenen değişikliktir.
+
+[Structured Output: JSON Schema, Constrained Decoding ve Tool Tabanlı Extraction](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/), bir modelin cevabının kod tarafından nasıl tüketilebilir hâle getirildiğini ve bu garantinin neyi açık bıraktığını yanıtlar. Bir şemanın, her adımda geçersiz token'ları maskeleyen bir grammar'a nasıl derlendiğini, garantinin neden biçimi kapsayıp içeriği asla kapsamadığını, şema tasarımının değerleri nasıl yönlendirdiğini ve sağlayıcıların uyguladıkları alt kümede nasıl ayrıştığını açıklar. Önemlidir, çünkü parse hatalarını kaldıran aynı maske, kaynağın boş bıraktığı bir alana makul görünen bir değer yerleştirebilir ve bu değer her sözdizimsel kontrolden geçer.
+
+[Konuşma Context'ini Yönetmek: Summarization, Truncation, Sliding Window](/ai-systems-architecture/tr/context-engineering/production-prompting/conversation-context/), sınırsız bir konuşmanın hangi izdüşümünün her sınırlı isteğe gireceğini yanıtlar. Transcript'i yalnızca sona eklenen (append-only) bir log olarak ele alır, geçerli bir izdüşümün koruması gereken değişmezleri (invariant) ortaya koyar; truncation'ı, kademeli (stepped) window'ları, tool sonucu temizlemeyi, kayan özetleri (rolling summary) ve sağlayıcı tarafı compaction'ı karşılaştırır ve bağlayıcı olguları pinned bir defterde (ledger) tutar. Önemlidir, çünkü kullanıcının ilk koyduğu kısıtı sessizce kaybeden bir konuşma, o kısıtı ihlal eden akıcı ve kendinden emin cevaplar üretir.
+
+[Prompt Caching: Yapı, Kazanım ve Geçersizleşme](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/), bir input'un tekrar eden kısmının ne zaman yeniden hesaplanmak yerine yeniden kullanılabileceğini ve bunun neye değdiğini yanıtlar. Prefix eşleştirmeyi, breakpoint'leri ve cache farkındalıklı yönlendirmeyi açıklar; başabaş koşulunu cache fiyatlarından ve prefix başına geliş hızından türetir, bir prefix'i neyin geçersiz kıldığını listeler ve paylaşılan bir cache'te izolasyonu ele alır. Önemlidir, çünkü kazanım yalnızca prompt buna göre yapılandırıldığında büyüktür ve en yaygın geçersizleşme her cevabı doğru, her dashboard'u yeşil bırakır.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Prompt Yazımı | Bir prompt, her değişikliğin etkisi ölçülecek şekilde nasıl versiyonlanır, yazılır, render edilir ve test edilir? | Bir prompt'u birden fazla kişi düzenliyor; bir prompt düzenlemesi gerilemeye yol açtı; paylaşılan bir parça birçok route tarafından kullanılıyor; prompt'ları repository'de mi registry'de mi tutacağınıza karar veriyorsunuz |
+| Structured Output | Model çıktısı bir şemaya nasıl bağlanır ve bu garanti neyi kontrolsüz bırakır? | Parser özel durumlarla doluyor; bir çıktı şeması ekleniyor ya da değişiyor; çıkarılan alanlarda makul ama yanlış değerler var; ikinci bir sağlayıcı destekleniyor |
+| Konuşma Context'ini Yönetmek | Büyüyen bir konuşmanın hangi kısmı her isteğe girer ve ne kaybedilir? | Oturumlar uzun sürüyor; kullanıcılar daha önce söyledikleri olguları tekrarlıyor; bir agent çalışması birçok adım boyunca büyüyor; tur başına maliyet oturum uzunluğuyla artıyor |
+| Prompt Caching | Tekrar eden bir prefix ne zaman yeniden kullanılır, bir hit ne kazandırır ve onu sessizce ne bozar? | Input maliyeti baskın; uzun prompt'larda ilk token'a kadar geçen süre önemli; bir sürümden sonra cache'lenmiş input payı düştü; bir deployment tenant'lar arasında paylaşılıyor |
+
+## Tek İstek, Dört Denetim
+
+Tek bir istek açısından bakıldığında dört sayfa, sırayla uygulanan dört denetimdir ve her denetim, isteği sonradan açıklayan kaydın bir alanını yazar.
+
+```mermaid
+flowchart TD
+    REQ["Turn n arrives: route, tenant, message"] --> PKG["Resolve prompt package version and hash"]
+    PKG --> REN["Render typed inputs, fail on missing values"]
+    LOG["Transcript log and facts ledger"] --> PROJ["Project history: pinned, summary, stepped window"]
+    REN --> ASM["Assemble: stable prefix first, volatile last"]
+    PROJ --> ASM
+    ASM --> CALL["Model call with cache boundary and output schema"]
+    CALL --> FIN{"Finish reason normal?"}
+    FIN -->|"yes"| SEM["Parse, then semantic validation"]
+    FIN -->|"no: length or refusal"| FB["Bounded retry or fallback"]
+    CALL --> REC["Trace: package hash, schema hash, watermark, cached tokens"]
+    REC --> MON["Per-rule adherence, null rates, retention probes, cached share"]
+```
+*Bölüm tek bir istek yolu olarak. Alttaki trace kaydı her sayfadan bir tanımlayıcı taşır; sessiz bir gerilemeyi tek bir değişikliğe bağlanabilir kılan da budur.*
+
+Sayfaların paylaştığı ilk sonuç, deterministik bir input'un diğer her şeyin ön koşulu olduğudur. Yazım, CI testlerinin production'ı temsil etmesi için byte düzeyinde aynı render'a ihtiyaç duyar; caching, bir prefix'in eşleşmesi için; konuşma context'i ise bir transcript'i yeni bir politikadan geçirerek yeniden oynatmanın adil bir karşılaştırma olması için. Yerel ayara (locale) bağlı biçimler, sırasız koleksiyonlar ve input'un başına yakın istek başına değerler üçünü birden bozar.
+
+İkincisi, prompt'un dışa açtığı her arayüzün kendi uyumluluk kuralları olan bir sözleşme olmasıdır. Input değişkenleri çağıranlarla paylaşılan bir şemadır, çıktı şeması parser'larla paylaşılan bir sözleşmedir ve olgu defteri sonraki turların dayandığı yapılandırılmış bir kayıttır. Üçü de Dağıtık Sistemler El Kitabı'nın [Şema Evrimi ve Schema Registry: Avro, Protobuf ve Uyumluluk Modları](https://gorkemsari.github.io/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasında verdiği kurallarla evrilir: opsiyonel ve null olabilen bir alan eklemek uyumludur; bir alanı yeniden adlandırmak, kaldırmak ya da zorunlu yapmak uyumlu değildir. AI ortamının eklediği şey, klasik bir karşılığı olmayan üçüncü bir eksendir: davranış. Davranış, her iki arayüz aynı kalırken metin ya da model değiştiğinde değişir.
+
+Üçüncüsü, sessiz hataların yalnızca içerik metrikleriyle bulunabilmesidir. Bir partial düzenlemesinden sonra kural bazında uyum düşerken, bir şema migration'ından sonra bir alanın null oranı sıfıra çökerken, retention probe'ları summarization'dan sonra erken bir kısıtın kaybolduğunu gösterirken ya da bir prefix katmanında cache'lenmiş pay düşerken parse oranı, hata oranı ve latency normal kalır. Bölümü işletmek, dört metriği [LLM Observability Temelleri: Trace, Token ve Maliyet](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasının anlattığı gibi paket versiyonuna göre kırılmış tek bir dashboard'a koymak demektir.
+
+Dördüncüsü, her denetimin aynı zamanda bir güvenlik ve yönetişim kararı olmasıdır. Bir talimat katmanını düzenleme yetkisi ayrıcalıklı erişimdir ve her istekteki paket hash'i, bir kararı hangi talimatların yönettiğinin denetim kanıtıdır. Şemaya uygun bir cevap, bir sonraki bileşen için hâlâ güvenilmeyen input'tur. Bir özet, enjekte edilmiş bir talimatı kullanıcıya atfedilmiş konuşma durumuna aklayabilir ve aynı zamanda bir silme talebinin ulaşması gereken türetilmiş kişisel veridir. Paylaşılan bir prompt cache'i, tenant'lar arasında zamanlama üzerinden sızabilen paylaşılan bir durumdur. Tehditler [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında, yaşam döngüsü yükümlülükleri ise [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasında ele alınır.
+
+## Önerilen Okuma Sırası
+
+Sayfaları sidebar sırasıyla okuyun. Prompt yazımı ilk sıradadır, çünkü tanımladığı paket, render kuralları ve eşleştirilmiş eval kapısı diğer üç sayfada yeniden açıklanmadan referans verilir. Structured output ikinci sıradadır, çünkü paketi çıktı sözleşmesiyle tamamlar ve konuşma sayfasının olgu defteri için yeniden kullandığı şema tasarımı kurallarını ortaya koyar. Konuşma context'i üçüncüdür, çünkü politikaları sabit bir prefix ve çıktı sözleşmesi varsayar. Prompt caching en sondadır, çünkü kazanımları ve geçersizleşmeleri önceki üç sayfanın verdiği kararlara bağlıdır: önce neyin render edildiği, sınırdan önce hangi şemanın geldiği ve geçmişin nasıl büyüdüğü.
+
+İki kısayol makuldür. Bir sürümden sonra açıklanamayan bir input maliyeti artışının peşindeki okur, caching sayfasının geçersizleşme tablosundan başlayabilir. Çıkarılan kayıtlarında kaynağın desteklemediği makul değerler bulunan okur, structured output sayfasının zorla uydurma (forced fabrication) üzerine çalışılmış örneğinden başlayabilir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm, buradaki her sayfanın üzerine kurulduğu etkin bütçe, katman modeli ve çağrı manifest'iyle [Context Tasarımı](/ai-systems-architecture/tr/context-engineering/context-design/) bölümünü ve token'lar, sampling ve durumsuz (stateless) istek için [Bir Sistem Bileşeni Olarak LLM'in Anatomisi: Token, Context, Sampling](/ai-systems-architecture/tr/foundations/ai-component-model/llm-anatomy/) sayfasını varsayar. Model Stratejisi bölümünden [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/), model bağlamasının neden prompt paketinin parçası olduğunu açıklar. Yardımcı el kitabında [Artifact Yönetimi: OCI Registry ve Helm Charts](https://gorkemsari.github.io/distributed-systems/tr/deployment/gitops-cicd/artifact-management/), prompt paketinin izlediği "bir kez derle, asla üzerine yazma" disiplinidir; [Event Sourcing: Durum Yerine Olay Zinciri](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-sourcing/), transcript'i bir log, isteği bir izdüşüm olarak ele almanın modelidir; [Önbellek Geçersizleştirme: TTL, Olay Tabanlı ve Versiyonlu Anahtarlar](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) ise prefix geçersizleşmesinin arkasındaki genel analizdir.
+
+Yayımlanmış bir prompt versiyonu trafiğe [Prompt, Model ve Konfigürasyon için Değişiklik Yönetimi](/ai-systems-architecture/tr/llmops/operations/change-management/) üzerinden ulaşır; eval kapısı [CI/CD'de Eval: Regression Suite'leri ve Quality Gate'ler](/ai-systems-architecture/tr/evaluation/evals-in-delivery/evals-in-cicd/) sayfasında anlatıldığı gibi, [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasındaki gibi kurulan vakalara karşı çalışır ve versiyon [Prompt ve Model Registry](/ai-systems-architecture/tr/platform/internal-platform/prompt-model-registry/) tarafından saklanıp sunulur. Şemaya uygun çıktının içeriğinin doğruluğu [Çıktı Doğrulama ve Onarım Döngüleri](/ai-systems-architecture/tr/reliability/output-reliability/output-validation/) sayfasında kontrol edilir ve onarılır; tool tabanlı extraction'ın arkasındaki tool call mekaniği [Tool Calling Mekanikleri](/ai-systems-architecture/tr/agents/tools-and-protocols/tool-calling/) sayfasındadır. Hiçbir window politikasının sağlamadığı, oturumu aşan memory [Agent State ve Memory Yönetimi](/ai-systems-architecture/tr/agents/agent-patterns/state-and-memory/) sayfasındadır. Bir cache hit'in atladığı prefill işi [Prefill, Decode ve KV Cache](/ai-systems-architecture/tr/inference/fundamentals/prefill-decode-kv-cache/) sayfasında açıklanır; modeli çağırmak yerine saklanmış bir cevabı döndürmek ise [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasındaki farklı mekanizmadır; her sayfanın çalışılmış örneğinin kullandığı fiyat bileşenleri [Token Ekonomisi: Fiyatlandırma, Reasoning Token'ları ve Gizli Maliyetler](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/) sayfasındadır. Bu kısmın tamamına genel bakış [Context Engineering](/ai-systems-architecture/tr/context-engineering/) sayfasındadır; bir sonraki kısım ise window'u dolduran kanıtın retrieve edildiği [RAG Mimari Desenleri: Naive'den Agentic ve Graph RAG'e](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) ile başlar.
