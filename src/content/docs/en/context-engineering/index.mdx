@@ -1,3 +1,85 @@
 ---
 title: Context Engineering
+description: How the tokens a model receives on each call are budgeted, layered, selected, versioned, schema-bound, projected from a conversation, and cached.
+lastUpdated: 2026-12-14
 ---
+
+Context engineering is the design and operation of everything a model receives on a single call. By the time a model has been selected and pinned, its weights are fixed; what varies from request to request is the token sequence in its context window: platform policy and task instructions, tool definitions, an output schema, examples, retrieved or uploaded evidence, the projected history of a conversation, and the user's message. This part treats that sequence in two ways. It is the output of a build step with explicit rules about what may enter, how much of it, in which layer and order, and with what authority. It is also a versioned artifact that is tested, released, traced, and billed like any other production component. Where the evidence comes from is not covered here; finding and ranking it is the subject of the next part.
+
+The tension that runs through the part is between adding and controlling. Every token added to the input raises the probability that what the task needs is present. The same token is billed on every call, lengthens prefill and therefore time to first token, competes for the model's attention with everything else in the window, and, when it comes from an untrusted source, is a place where an instruction can hide, because the window has no privilege separation. The tension repeats over time: prompts, schemas, and histories have to change constantly, and every change alters the bytes on which behavior, the parser contract, and cost all depend. The part's answer, reached independently on nearly every page, is to build the smallest input that measurably contains what the task needs, arrange it so that its stable part comes first and does not move, and make every change to it a deliberate, recorded, and evaluated release.
+
+The part sits third in the handbook for two reasons. It follows Model Strategy because an input is tuned to one pinned model configuration: the effective budget, the response to examples, the schema subset a provider enforces, and the minimum cacheable prefix are all properties of a specific model and are re-measured when it changes. Model Strategy's adaptation framework also names the context as the cheapest lever for closing a quality gap, and this part is how that lever is used. It precedes retrieval, agents, and evaluation because each of them consumes what is defined here: retrieval fills an evidence budget and a data layer, agents grow a context over many steps under the conversation policies, and evaluation gates the prompt package. Provider features, limits, and prices appear in the topic pages only as dated examples verified in December 2026; the methods and invariants defined here hold for LLM-based systems as of December 2026.
+
+## Where the Part Sits in the Handbook
+
+The part has two chapters. The first designs the input: its size, its layers, its examples, and whether a corpus is read whole. The second operates it: it versions the design, binds the output to a contract, bounds a growing history, and reuses the repeated prefix.
+
+```mermaid
+flowchart LR
+    F["I Foundations: tokens, window, stateless call"] --> CD
+    MS["II Model strategy: pinned model, context as first lever"] --> CD
+    DS["DS Handbook: shedding, schemas, invalidation, logs"] -.-> PP
+    CD["3.1 Context design"] -->|"budget, layers, manifest"| PP["3.2 Reliable prompting in production"]
+    CD -->|"evidence budget and data layer"| RET["IV Retrieval"]
+    CD -->|"untrusted data in the window"| SEC["VII Security"]
+    PP -->|"history projection"| AG["V Agents"]
+    PP -->|"prompt package and eval gate"| EV["VI Evaluation"]
+    PP -->|"schema-valid, content-unchecked output"| REL["VIII Reliability"]
+    PP -->|"cached prefix"| INF["IX Inference serving"]
+    PP -->|"versions and traces"| OPS["X Platform and XI LLMOps"]
+    PP -->|"cached and uncached tokens"| ECO["XII Cost economics"]
+```
+*The part's two chapters, the knowledge they assume, and the parts that build on each. Edge labels name what is handed on; the dotted edge marks general primitives taken from the companion handbook.*
+
+The edges leaving the design chapter carry decisions about content. Retrieval inherits a budget it must fit and a layer it must write into: evidence is data, it sits after the stable prefix, and it cannot raise its own authority. Security inherits the fact that every retrieved page, uploaded file, and tool result enters the same token sequence as the platform's policy, so the layer model reduces the injection risk but cannot bound it. The edges leaving the production chapter carry artifacts and signals. Agents reuse the conversation policies for runs that grow over dozens of tool calls; evaluation gates every prompt package version; reliability receives output that is guaranteed to parse and not guaranteed to be true; inference serving executes the prefix reuse that caching relies on; the platform stores and serves versions; and cost economics prices cached and uncached tokens separately.
+
+## The Chapters
+
+[Context Design](/ai-systems-architecture/en/context-engineering/context-design/) answers what should enter a model's window and how it should be arranged. It separates the three prices of a token (money, prefill latency, and attention), sets a route's effective budget from a measurement on the route's own task instead of the advertised window, and describes the assembler that fills priority classes, protects pinned content, and records a manifest of every call. It then divides the input into layers with owners, authority levels, and channels, treats examples as a curated dataset, and decides whether a corpus is placed in the window whole or retrieved per query. It matters because the characteristic context failure produces no error: the paragraph the answer needed was in the input, and the answer missed it, or a tenant setting outranked the platform's policy because both were concatenated into one string.
+
+[Reliable Prompting in Production](/ai-systems-architecture/en/context-engineering/production-prompting/) answers how that design survives millions of executions, many editors, downstream parsers, long sessions, and a per-token bill. It packages a prompt as an immutable version with typed inputs, a model binding, an output contract, and an eval suite reference; compiles the output contract into a grammar that constrains decoding; projects an unbounded conversation into a bounded request through windows, summaries, and a pinned facts ledger; and structures the input so that its repeated prefix is computed once and reused. It matters because each of these mechanisms removes a loud failure and can introduce a silent one, and the chapter names the metric that exposes each of them.
+
+| Chapter | Question it answers | Open it when |
+|---|---|---|
+| Context Design | What enters the window, how much of it, in which layer and order, and is a corpus read whole or retrieved? | Answers miss evidence that was in the input; input size or cost per call keeps growing; adding tenant customization or untrusted content; a corpus "fits in the window" |
+| Reliable Prompting in Production | How is the input versioned, bound to an output contract, bounded over a conversation, and cached? | A prompt edit caused a regression; a parser needs special cases; sessions run long and lose constraints; input cost rises after a release |
+
+## One Input, Designed and Operated
+
+Read across both chapters, the part describes one artifact: the rendered input of a single call. The design chapter decides which content classes it contains and in what order; the production chapter decides which of its bytes may change, how often, and what each change costs. The layout below is the one both chapters arrive at.
+
+```mermaid
+block-beta
+  columns 1
+  A["Tool definitions and output schema: stable, trusted"]
+  B["Platform policy and task instructions: stable, trusted"]
+  C["Static examples: stable"]
+  D["Cache boundary: everything above is reused across calls"]
+  E["Facts ledger and conversation summary: change per compaction"]
+  F["Recent turns: change every turn"]
+  G["Retrieved evidence and tool results: untrusted, per request"]
+  H["Restated constraints and the user question: last"]
+```
+*The rendered input as both chapters lay it out, ordered from the least to the most volatile content. The cache boundary separates bytes that must stay identical across calls from bytes that are expected to change.*
+
+The first idea the layout encodes is that one ordering serves three different purposes at once. Prompt caching rewards a prefix that is byte-identical across calls, so tools, schema, policy, instructions, and static examples go first. Position effects reward placing the question last, directly after the evidence it is answered from. And the end of the input, where untrusted content tends to land and where recency is strongest, is where trusted constraints are restated, so that an instruction hidden in a retrieved page is not the last thing the model reads. A change that breaks this order, such as a timestamp in the system prompt or a sliding window that drops one old turn per new turn, costs money on every call and changes no answer, which is why it survives for weeks.
+
+The second is that the useful size of the window, the value of an example, and the saving of a cache are measured, not read from documentation. The effective budget comes from a length-and-position sweep on the route's task, example counts saturate at a point found by ablation, and a cache pays only above a break-even arrival rate per prefix. All three are tied to one model, so each topic page places its own re-measurement inside the migration gate described in Model Strategy.
+
+The third is that the input has to be reconstructable after the fact. The design chapter's manifest records tokens per content class, what was dropped, and which examples and corpus path were used; the production chapter adds the package version and hash, the output schema hash, the conversation watermark, and the number of cached tokens. Together they form one trace record that attributes a wrong answer to missing evidence, a changed layer, a misleading example, a lost constraint, or a fallback, and that answers an auditor's question of what the model was shown when it produced a disputed output.
+
+The fourth is that every control in the part is also a security and data-governance decision, and that none of them is sufficient alone. The budget is a data-minimization control; edit rights to an instruction layer are privileged access; an example pool and a shared long-context prefix are poisoning targets with wide reach; a summary can turn an injected instruction into conversation state attributed to the user and is derived personal data that an erasure request must reach; and a shared prompt cache is shared state that can leak through timing. The controls inside the window reduce these risks, and the decisive ones sit in authorization, tool permissions, and output validation, which later parts own.
+
+## Reading the Part
+
+Read the chapters in order, and the topics in sidebar order within each. Context design comes first because the effective budget, the assembler, the layer model, and the manifest it defines are used throughout the production chapter without being re-explained.
+
+Four entry points serve readers who arrive with a specific problem. A reader whose answers ignore evidence that was clearly retrieved should start with [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), whose worked example shows why more chunks can lower accuracy. A reader told that a new model's large window makes retrieval unnecessary should start with [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/). A reader whose extracted records contain plausible values the source does not support should start with [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/). A reader chasing a rise in input cost after a release should start with the invalidation table in [Prompt Caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/).
+
+## Prerequisites and Where the Ideas Are Applied
+
+Inside the handbook, the part assumes [Anatomy of an LLM as a System Component](/ai-systems-architecture/en/foundations/ai-component-model/llm-anatomy/) for tokens, sampling, the stateless request, and the window as a hard limit. From [Model Strategy & Selection](/ai-systems-architecture/en/model-strategy/), [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) decides whether a gap is closed in the context at all, [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) explains why the model binding is part of every prompt version, and [Reasoning Models and Test-Time Compute](/ai-systems-architecture/en/model-strategy/model-landscape/reasoning-models/) explains the hidden tokens an output reserve must cover. From the companion handbook, four pages carry the general primitives the part applies to inputs: [Load Shedding: Which Requests to Drop and How](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/load-shedding/) for dropping the lowest-priority content first, [Schema Evolution and Schema Registry](https://gorkemsari.github.io/distributed-systems/en/communication/async-messaging/schema-evolution-registry/) for the compatibility rules of input variables, output schemas, and the facts ledger, [Event Sourcing: The Event Chain Instead of State](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/) for treating a transcript as a log and a request as a projection, and [Cache Invalidation: TTL, Event-Based, and Versioned Keys](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) for ordering content from stable to volatile.
+
+The next part, [Retrieval & Knowledge Architecture](/ai-systems-architecture/en/retrieval/), produces the evidence that fills the budget defined here, starting with [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/), and the ranking that decides which chunks earn a place is in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/). [Tool Use & Agent Architecture](/ai-systems-architecture/en/agents/) applies the conversation policies to multi-step runs and adds memory that outlives a session in [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/). [Evaluation & Quality Engineering](/ai-systems-architecture/en/evaluation/) builds the cases every sweep, ablation, and prompt gate runs against, in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/) and [Evals in CI/CD](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/).
+
+The threats to the window are analyzed in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/) and [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/), and schema-valid output is checked for correct content in [Output Validation and Repair Loops](/ai-systems-architecture/en/reliability/output-reliability/output-validation/). The prefill work that a long input costs and a cache hit skips is explained in [Prefill, Decode, and the KV Cache](/ai-systems-architecture/en/inference/fundamentals/prefill-decode-kv-cache/). Prompt versions are stored and served by the [Prompt and Model Registry](/ai-systems-architecture/en/platform/internal-platform/prompt-model-registry/) and released through [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/), and the per-version content metrics that expose silent regressions are in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/). The input's cost is priced in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/), and the derived data it creates, summaries, ledgers, and caches, is covered by [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/).
