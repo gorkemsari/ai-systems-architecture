@@ -1,3 +1,288 @@
 ---
 title: "RAG Architecture Patterns: From Naive to Agentic and Graph RAG"
+description: How single-pass, corrective, self-reflective, agentic, and graph-based RAG pipelines work, what each adds to recall and cost, and when each is worth it.
+lastUpdated: 2026-12-18
 ---
+
+Retrieval-augmented generation (RAG) is the pattern in which a system searches a corpus at request time and places the passages it finds into the model's context window, so the model answers from evidence it was given rather than from what its weights encode. The first published form, Lewis and colleagues' 2020 paper, trained the retriever and generator together; production systems almost never do that. They compose separately operated components (an ingestion pipeline, a search index, often a reranker, and a hosted or self-hosted model) and the architecture question is how those components are wired: once, in a fixed line, or in a loop where the output of one stage decides whether another search runs.
+
+Every pattern on this page exists to raise one number: the probability that the evidence the answer needs is in the context when the model generates. A single-pass pipeline gets one attempt at that, and when the attempt misses, the model either declines or produces a fluent answer from nothing. Corrective and self-reflective patterns add a check that can trigger a second attempt. Agentic patterns give the model the search tool and let it issue as many queries as it judges necessary. Graph patterns change what is indexed, from passages to entities, relationships, and precomputed summaries, so that questions about a whole corpus have something to retrieve.
+
+The core trade-off is between recall and determinism. Each step up the ladder recovers questions the previous pattern misses, and each adds model calls whose number, latency, and cost are decided at run time by a probabilistic component. A fixed pipeline has a latency budget you can write down; an agentic loop has a distribution with a long tail. A graph index answers corpus-level questions that no chunk retriever can, and costs orders of magnitude more to build and keep fresh than an embedding index. Choosing a pattern is choosing how much of that variability and spend the questions actually justify.
+
+```mermaid
+flowchart LR
+    N["Naive: embed, top k, generate"] --> A["Advanced: rewrite, hybrid, rerank"]
+    A --> M["Modular: route to index or skip retrieval"]
+    M --> C["Corrective: grade evidence, retry or fall back"]
+    C --> AG["Agentic: model calls search as a tool in a loop"]
+    G["Graph: entities, relations, community summaries"] -.->|"alternative index, any pipeline shape"| M
+    G -.-> AG
+```
+*The pattern ladder. Solid arrows add control flow to the pipeline; the graph branch changes what is indexed and can sit under any pipeline shape.*
+
+The solid path is a progression in control flow: each step keeps everything before it and adds decisions. Naive and advanced RAG are one pass. Modular RAG adds branching that is still decided before generation. Corrective RAG adds a feedback edge from an evidence check back to retrieval. Agentic RAG hands the feedback edge to the model itself. The graph branch is orthogonal: a graph index can be queried by a fixed pipeline (GraphRAG's global search is a fixed map-reduce) or exposed as a tool to an agent. Treating "graph" and "agentic" as the same kind of upgrade is a common source of wrong comparisons.
+
+## The Single-Pass Pipeline and Its Quality Bound
+
+### Naive RAG: Index, Retrieve, Read
+
+The naive pipeline has an offline half and an online half. Offline, documents are parsed, split into chunks, embedded, and written to a vector index; the stages and their failure behavior are covered in [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/) and [Chunking Strategies](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/). Online, the user's question is embedded with the same model, the index returns the k chunks whose vectors are nearest, and a prompt template places those chunks and the question into one generation call.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant O as Orchestrator
+    participant E as Embedding model
+    participant V as Vector index
+    participant R as Reranker
+    participant L as LLM
+    U->>O: question
+    O->>L: optional rewrite into search query
+    L-->>O: rewritten query
+    O->>E: embed query
+    E-->>O: query vector
+    O->>V: ANN search top 50, plus keyword search
+    V-->>O: candidate chunks with scores
+    O->>R: rerank 50 candidates against query
+    R-->>O: top 8 chunks
+    O->>L: system prompt, 8 chunks, question
+    L-->>O: answer with chunk references
+    O-->>U: answer
+```
+*One request through a single-pass pipeline. Naive RAG is steps 1, 4-7, and 10-12; advanced RAG adds the rewrite (steps 2-3), hybrid candidates, and reranking (steps 8-9).*
+
+Two properties make this shape attractive in production. The number of calls is fixed, so the latency budget is a sum of known stage latencies and the cost per request is predictable within the variance of answer length. And every stage is independently replaceable and testable: the embedding model, the index, the reranker, and the generator each have their own offline evaluation. The price is that the pipeline commits to its retrieval result in step 7 or 9 and never revisits it. Nothing downstream can request more evidence.
+
+Barnett and colleagues catalogued where such pipelines fail in *Seven Failure Points When Engineering a Retrieval Augmented Generation System* (CAIN, 2024), from three deployed systems: the answer is not in the corpus (missing content), the right document exists but is not ranked in the top results (missed the top ranked documents), it is retrieved but dropped when the context is assembled (not in context), it is in the context but the model does not extract it (not extracted), the output has the wrong format, the wrong specificity, or is incomplete. The first three are retrieval failures, the last four generation failures. The distinction matters for every pattern that follows, because a loop that retries retrieval can only fix the first group, and separating the two groups on real traffic is the subject of [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/).
+
+### Advanced and Modular RAG: Better Stages, Same Shape
+
+Gao and colleagues' survey (*Retrieval-Augmented Generation for Large Language Models: A Survey*, 2023) named the next two steps advanced and modular RAG, and the names stuck. Advanced RAG improves each stage without changing the shape: pre-retrieval query transformation (rewriting, decomposition, hypothetical-document embedding, covered in [Query Transformation](/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/)), retrieval that fuses dense and keyword candidates, and post-retrieval reranking and compression (both in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/)). The diagram above already shows an advanced pipeline. Its defining property is that the improvements are additive and do not introduce run-time decisions about control flow.
+
+Modular RAG adds branches that are decided before generation. A router classifies the question and sends it to one of several indexes (product documentation, policy library, ticket history), to a structured query against a database, or to no retrieval at all when the question is conversational. Each branch is still a single pass, so the latency of each path is bounded, but the router itself is a classifier whose errors are a new failure mode: a misrouted question searches the wrong index and returns confident-looking but irrelevant chunks. Router accuracy is measured like any classifier, on a labeled set of questions, and the model choices behind it follow [Multi-Model Strategy and Model Routing](/ai-systems-architecture/en/model-strategy/selection-and-deployment/model-routing/).
+
+Hosted retrieval products package an advanced pipeline behind one API. OpenAI's file search, for example, documents a default chunking of 800 tokens with 400 tokens of overlap, an optional query rewrite, hybrid search whose semantic and keyword weights are combined by reciprocal rank fusion, a ranker with a score threshold, a `max_num_results` limit, and attribute filters (per its retrieval and file search guides as of December 2026). When the tool is attached to a model call, the model decides whether to invoke it, which makes the hosted form a small agentic loop rather than a fixed pipeline. Knowing which shape a managed product implements matters because it decides whether retrieval happens on every request and how many times.
+
+### The Recall Bound, Worked Through
+
+The reason patterns climb the ladder is a simple bound. Let `R` be the probability that the evidence the answer needs is in the context (recall at the cut-off the pipeline uses, measured per question), `U` the probability that the model produces a correct answer when the evidence is present, and `A` the probability of a correct answer when it is absent. Then the probability of a correct answer is `R x U + (1 - R) x A`. For a corpus of private documents, `A` is close to zero; worse, the `(1 - R)` branch is where fluent unsupported answers come from, which is why [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/) and abstention matter even in a pipeline with good recall.
+
+Assume, for illustration, a policy assistant whose golden set shows recall@8 of 0.82 after a naive pipeline and a generator that answers correctly 93% of the time when the evidence is present. The ceiling is 0.82 x 0.93, about 0.76: roughly one question in four is wrong, and three quarters of those failures are retrieval misses. Adding a reranker that lifts recall@8 to 0.90 raises the bound to about 0.84. No change to the generator could have produced that gain, because the generator never saw the missing 18%.
+
+The same arithmetic prices a corrective loop. Suppose an evidence grader flags 70% of the retrieval misses (its sensitivity) and a second, rewritten retrieval finds the evidence for half of the flagged questions. Effective recall rises from 0.82 to 0.82 + 0.18 x 0.7 x 0.5, about 0.88, and the bound to about 0.82. The loop's value is capped by the grader's sensitivity times the second attempt's success rate, and both have to be measured. A grader that flags 30% of misses adds little; a second attempt that runs the same query against the same index recovers nothing, which is why corrective designs change the query, the index, or both.
+
+## Closing the Loop: Corrective, Self-Reflective, and Agentic RAG
+
+Loop patterns share one structure: after retrieval, something evaluates the evidence or the draft answer, and that evaluation can send control back to retrieval. They differ in who evaluates (a small dedicated model, the generator itself, or the generator acting as an agent), what the evaluation can trigger (refinement, a different source, another query), and how the loop is bounded.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Retrieve
+    Retrieve --> Grade: candidates returned
+    Grade --> Refine: some evidence relevant
+    Grade --> Transform: no evidence relevant
+    Transform --> Retrieve: new query or new source, budget left
+    Transform --> Abstain: budget exhausted
+    Refine --> Generate
+    Generate --> CheckSupport: draft answer
+    CheckSupport --> Done: claims supported
+    CheckSupport --> Transform: unsupported claims, budget left
+    CheckSupport --> Abstain: unsupported, budget exhausted
+    Done --> [*]
+    Abstain --> [*]
+```
+*The common state machine behind corrective and self-reflective RAG. The pre-generation check (Grade) and the post-generation check (CheckSupport) are separate decisions with separate failure modes.*
+
+The two checks catch different failures. `Grade` runs before generation and asks whether the retrieved chunks are relevant to the question; it can only catch retrieval failures. `CheckSupport` runs after generation and asks whether each claim in the draft is supported by the chunks; it catches the generation failure in which the model adds content the evidence does not contain. The `Abstain` state is the part most implementations omit. Without it, an exhausted budget falls through to generation from whatever evidence exists, which reintroduces exactly the unsupported answer the loop was built to prevent. Every transition back to `Retrieve` must consume budget, or the machine has no termination guarantee.
+
+### Corrective RAG: A Dedicated Evidence Grader
+
+Corrective Retrieval Augmented Generation (CRAG; Yan and colleagues, arXiv, 2024) puts a small fine-tuned evaluator, a T5-large model of about 0.77B parameters in the paper, between retrieval and generation. The evaluator scores each question-document pair, and two thresholds map the scores to three actions. If at least one document scores above the upper threshold, the action is Correct: documents are split into short strips, each strip is scored again, irrelevant strips are dropped, and the rest are recomposed in order (decompose-then-recompose). If every document scores below the lower threshold, the action is Incorrect: the retrieved set is discarded, the question is rewritten into keywords, and a web search supplies the evidence instead. Between the thresholds, the action is Ambiguous and both sources are combined. The paper reports gains over standard RAG and over Self-RAG on several short- and long-form benchmarks, for example PopQA accuracy of 59.8 against 52.8 for standard RAG with the same generator.
+
+Two production lessons follow from the design. The grader is cheap only because it is small and dedicated; replacing it with a call to a large model, which is what most framework recipes do, multiplies the cost of the check by the number of chunks unless the grading is batched into one call. And the fallback source is a design decision with consequences beyond quality: web search sends the user's question, or a rewrite of it, outside the organization, which is a data-exposure event in any regulated deployment. In an enterprise system the Incorrect branch usually routes to a second internal index, a broader filter, or abstention rather than to the public web.
+
+:::caution[An LLM grader is a classifier; measure it like one]
+A prompted relevance grader has false negatives (relevant chunks marked irrelevant, which discards good evidence and triggers needless retries) and false positives (near-miss chunks marked relevant, which lets the loop exit with wrong evidence). Label a few hundred question-chunk pairs, measure both rates per route, and re-measure on every grader or generator model change. A grader that silently becomes more permissive after a model update looks like a latency improvement on the dashboard.
+:::
+
+### Self-RAG: Reflection Learned by the Generator
+
+Self-RAG (Asai and colleagues, ICLR, 2024) moves the checks into the generator by training it to emit reflection tokens. Four kinds are defined: `Retrieve` (whether to retrieve at this point), `IsRel` (whether a retrieved passage is relevant), `IsSup` (whether the generated segment is fully, partially, or not supported by the passage), and `IsUse` (a 1-to-5 usefulness rating). A critic model, trained on reflection labels produced by GPT-4, inserts these tokens into the training corpus offline, and the generator (7B and 13B parameter versions in the paper) learns to produce them inline. At inference time the decoder can retrieve on demand and rank candidate continuations by their reflection scores, so retrieval is adaptive: questions that need no evidence skip it.
+
+The architectural significance is the location of the check, not the specific tokens. Self-RAG requires a model fine-tuned for it, which rules it out for teams calling a hosted frontier model. What production systems adopt instead is the pattern: a prompted support check after generation, implemented with a second call or a constrained output field, that feeds the `CheckSupport` state above. That imitation inherits none of the paper's evidence, because the paper's results depend on trained token probabilities, and it has to be evaluated on its own.
+
+### Iterative and Agentic Retrieval
+
+Multi-hop questions defeat any single query, because the second query depends on the answer to the first: "which regulator supervises the subsidiary that issued this card?" needs the subsidiary's name before the regulator can be searched. Interleaving Retrieval with Chain-of-Thought (IRCoT; Trivedi and colleagues, ACL, 2023) alternates reasoning steps and retrievals, using each new reasoning sentence as the next query. Adaptive-RAG (Jeong and colleagues, NAACL, 2024) adds a classifier that predicts question complexity and routes simple questions to no retrieval, moderate ones to a single pass, and complex ones to the iterative path, so the expensive loop runs only where it is needed.
+
+Agentic RAG generalizes both: search is exposed to the model as a tool, and the agent loop described in [Agent Loop Patterns](/ai-systems-architecture/en/agents/agent-patterns/agent-loops/) decides when to search, with what query, against which index, and when to stop. The model can also call other tools between searches: look up a customer record, run a SQL query, fetch a full document after a chunk hinted at it. The mechanics of the tool call itself are in [Tool Calling Mechanics](/ai-systems-architecture/en/agents/tools-and-protocols/tool-calling/). What changes for retrieval architecture is that the query distribution is no longer the user's: it is whatever the model writes, which is often shorter, more keyword-like, and repeated with small variations, as the system's own traces will show. An index and reranker tuned on user questions can perform worse on agent-written queries, so the golden set for an agentic system must include the queries agents actually issue, captured from traces.
+
+The loop needs three bounds that a fixed pipeline does not: a maximum number of search calls, a token budget across the run (each search result is appended to the context, so input grows with every iteration), and a wall-clock deadline that covers all iterations. The deadline is a propagated budget in the sense of [Timeouts](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/timeouts/): each search call gets the remaining time, not a fresh per-call timeout. The general design of these limits is in [Stopping Conditions and Budget Control](/ai-systems-architecture/en/agents/reliable-execution/stopping-budget/); for RAG the specific addition is that the stop condition must distinguish "found sufficient evidence" from "ran out of budget", and route the second to abstention.
+
+:::note[What "agentic RAG" means on this page]
+The term is used loosely in product material, sometimes for any pipeline with a rewrite step. Here it means that a model chooses, at run time, whether and how many times to call retrieval, so the number of calls per request is not fixed by the code. That property, not the presence of an LLM somewhere in the pipeline, is what changes latency distributions, cost tails, and the security model.
+:::
+
+## Graph RAG: Indexing Relationships Instead of Passages
+
+Chunk retrieval answers questions whose answer is stated somewhere in a few passages. It cannot answer "what are the main themes across these 5,000 incident reports?", because no passage states the themes, and the top k chunks for such a query are a random-looking sample. Graph RAG addresses this class, which Edge and colleagues call query-focused summarization over a whole corpus, by building a different index.
+
+```mermaid
+flowchart TD
+    D["Source documents"] --> T["Text units, e.g. 600 tokens"]
+    T --> X["LLM extracts entities, relations, claims"]
+    X --> GR["Entity graph, merged by entity name"]
+    GR --> CD["Hierarchical Leiden community detection"]
+    CD --> CS["LLM writes community reports per level"]
+    CS --> GS["Global search: map over reports, reduce"]
+    GR --> LS["Local search: entity neighborhood plus text units"]
+    T --> LS
+    GS --> ANS["Answer"]
+    LS --> ANS
+```
+*The GraphRAG indexing pipeline and its two main query modes. Every box above the query modes runs at index time and is paid again when the corpus changes.*
+
+In the Microsoft GraphRAG design (Edge and colleagues, *From Local to Global: A GraphRAG Approach to Query-Focused Summarization*, arXiv, 2024, revised 2025), the indexer splits documents into text units (600 tokens with 100 tokens of overlap in the paper's experiments) and asks an LLM to extract entities, relationships, and claims from each, optionally re-prompting to find missed entities ("gleanings"). Entities with matching names are merged into one graph. Hierarchical Leiden clustering partitions the graph into communities at several levels, and an LLM writes a report for every community, bottom-up. At query time, global search shuffles the community reports of a chosen level into batches, asks the model for a partial answer and a 0-100 helpfulness score per batch (map), drops zero-scored partials, and combines the rest into a final answer (reduce). Local search starts from entities matched to the question and gathers their neighborhood, related text units, and community reports.
+
+The correctness argument for global search is that the community reports are a precomputed, hierarchical summary of the entire corpus, so a corpus-level question reads a covering set of summaries instead of a sample of chunks. The evidence for it is real and limited. On two corpora of about one million tokens each, with 125 generated questions per corpus, the paper reports that GraphRAG answers won 72-83% of head-to-head comparisons against vector RAG on comprehensiveness and 62-82% on diversity, as judged by an LLM; root-level reports needed 9 to 43 times fewer tokens per query than summarizing the source text directly. The judgments are LLM-as-judge preferences on questions the method was designed for, not accuracy on factual lookups, and the reliability limits of such judgments are covered in [LLM-as-Judge](/ai-systems-architecture/en/evaluation/measuring-quality/llm-as-judge/). For single-fact questions, nothing in the paper suggests the graph beats a well-tuned chunk retriever.
+
+The cost sits at index time. Assume, for illustration, a 50-million-token corpus and an extraction pass that reads 2.5 times the corpus in input tokens (prompt templates and gleanings) and writes 25 million output tokens. At an illustrative 3 USD per million input and 15 USD per million output tokens, one full extraction costs about 750 USD before community reports, against roughly 1 USD to embed the same corpus at an illustrative 0.02 USD per million tokens. GraphRAG's own documentation estimates graph extraction at roughly 75% of indexing cost and offers a "fast" method that replaces LLM extraction with noun-phrase extraction and co-occurrence edges, keeping the LLM only for community reports, at the price of a noisier graph (as of December 2026). Microsoft's LazyGraphRAG announcement (November 2024) went further, deferring all LLM use to query time and stating indexing costs identical to vector RAG and 0.1% of full GraphRAG; those results come from the authors' own benchmark of 5,590 news articles and no independent reproduction was found at writing time.
+
+Freshness is the operational weakness. A changed document changes its extracted entities and edges, which can move community boundaries, which invalidates the reports of every affected community up the hierarchy. GraphRAG's CLI provides an `update` command for an existing index (as of December 2026), but the cost of an update depends on how far the change propagates through the community structure, and it is measured per corpus, not assumed. Feeding changes from systems of record through [Change Data Capture](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) solves the detection half; the regeneration half is LLM spend proportional to change volume. The general freshness design is in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/).
+
+Not every graph in a RAG system is an LLM-extracted one. When the relationships already exist in a system of record (an organizational hierarchy, a product catalog, a contract-to-counterparty table), querying that data directly, by generated SQL or a graph query language, is more accurate than extracting the same relationships from prose, and it inherits the source's access controls. The LLM-extracted graph earns its cost when the relationships exist only in unstructured text.
+
+:::danger[Community summaries cross permission boundaries]
+A community report is written from every document whose entities fall into that community. If those documents carry different access rights, the report contains content from documents some users may not read, and global search serves it to all of them. Chunk-level authorization filters do not help, because the report is a new artifact with no single source. Either build separate graphs per permission scope, or exclude restricted documents from extraction. The general filtering design is in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/).
+:::
+
+## Comparing the Patterns in Production
+
+### Worked Example: Cost and Latency per Pattern
+
+Assume, for illustration, an internal assistant serving 100,000 questions a day, a generator priced at 3 USD per million input tokens and 15 USD per million output tokens, a small model for rewriting and grading priced at 0.25 and 1.25 USD, cached input tokens read at 0.30 USD per million, and a reranker that costs 0.002 USD per query. These prices are illustrative; current prices are covered in [Token Economics](/ai-systems-architecture/en/economics/understanding-cost/token-economics/).
+
+The naive pipeline sends 6,000 input tokens (system prompt, 8 chunks of about 600 tokens, the question) and receives 400 output tokens: 0.018 + 0.006 = 0.024 USD per question, 2,400 USD a day. The advanced pipeline adds a rewrite call (500 input, 60 output tokens on the small model, 0.0002 USD) and reranking (0.002 USD), for 0.0262 USD, 2,620 USD a day. The corrective pipeline adds one batched grading call over the 8 chunks (5,500 input, 40 output tokens on the small model, about 0.0014 USD) and, for an assumed 15% of questions graded insufficient, a second round of rewrite, retrieval, reranking, and grading (about 0.0036 USD): 0.0262 + 0.0014 + 0.15 x 0.0036, about 0.0282 USD, 2,817 USD a day.
+
+The agentic pipeline is where the structure changes. Assume an average run of three search calls and one answer. The first model call reads 1,500 tokens (instructions, tool definitions, question) and emits a 50-token search call; each search appends about 4,000 tokens of results; the final call emits a 400-token answer. Input grows from 1,500 to 5,550 to 9,600 to 13,650 tokens across the four calls, 30,300 input tokens in total, and with 550 output tokens the run costs about 0.099 USD, 9,915 USD a day. Because each call's input begins with the previous call's input, [prompt caching](/ai-systems-architecture/en/context-engineering/production-prompting/prompt-caching/) can serve 16,800 of those tokens at the cached rate, bringing the run to about 0.054 USD, 5,379 USD a day, ignoring cache-write surcharges. Even cached, the agentic run costs about twice the advanced pipeline, and its cost is a distribution: a run that makes six searches instead of three costs well over twice as much as the average, because each additional call re-reads everything before it.
+
+```mermaid
+xychart-beta
+    title "Illustrative cost per 1,000 questions (USD)"
+    x-axis ["Naive", "Advanced", "Corrective", "Agentic cached", "Agentic uncached"]
+    y-axis "USD" 0 --> 110
+    bar [24.0, 26.2, 28.2, 53.8, 99.2]
+```
+*Cost per 1,000 questions under the illustrative assumptions above. The step from fixed pipelines to the agentic loop is larger than every step before it combined.*
+
+The chart shows that the fixed-pipeline improvements are cheap relative to generation: rewriting, reranking, and grading together add about 17% to the naive cost, because they run on small models over short inputs. The agentic step is different in kind, because it multiplies calls to the large model and makes each successive call longer. Latency follows the same shape. With an illustrative 0.1 s search, 0.15 s rerank, 0.4 s rewrite, 0.5 s grade, and 0.6 s time to first token on the generator, the naive pipeline shows its first answer token after about 0.7 s, the advanced pipeline after about 1.25 s, and the corrective pipeline after about 1.75 s, or about 2.9 s for the 15% that take a second round. The agentic run, at roughly 1.6 s per search iteration (time to first token, decoding the tool call, executing the search), shows its first answer token after about 5.4 s on average, with a tail set by the iteration cap.
+
+Routing changes the totals more than any single pattern. If a complexity classifier sends 70% of traffic to the advanced pipeline, 20% to the corrective pipeline, and 10% to the cached agentic loop, the blended cost is about 0.0294 USD per question, 2,935 USD a day: 12% more than the advanced pipeline alone, while the loop is available to the questions that need it. Whether that 12% buys anything is decided by the recall bound computed earlier, measured on the routed segments separately.
+
+### Pattern Comparison
+
+| Pattern | Calls per request | What it recovers | What it costs | When to prefer |
+|---|---|---|---|---|
+| Naive | 1 search, 1 generation | Baseline single-fact lookup | Lowest cost and latency, recall set by one query | Prototypes, small clean corpora, questions phrased like the documents |
+| Advanced | Fixed, 2-4 small calls plus generation | Vocabulary mismatch, near-miss ranking | Small cost and latency increase, more stages to evaluate | Default for production lookup assistants |
+| Modular, routed | Fixed per branch | Questions that belong to a different index or need no retrieval | Router errors become a failure mode | Several heterogeneous sources or mixed conversational traffic |
+| Corrective | Fixed plus bounded retry | Retrieval misses the grader detects | Grader cost and errors; fallback source exposure | Recall is the measured bottleneck and a second source or query helps |
+| Self-reflective | Adaptive, inside one model | Unneeded retrieval, unsupported segments | Requires a fine-tuned generator | Self-hosted models you can train |
+| Agentic | Variable, model-decided | Multi-hop and exploratory questions | Long latency tail, cost growth per iteration, broader injection impact | Multi-hop questions that a decomposition step cannot plan in advance |
+| Graph, global search | Fixed map-reduce over reports | Corpus-level themes and summaries | High index cost, slow freshness, permission merging | Sensemaking over a stable corpus where summaries are the product |
+
+### Configuration That Matters
+
+A loop pattern is only operable when its bounds are configuration, versioned with the pipeline and visible in traces. The parameters below are the ones whose values change cost and correctness; the names are illustrative, not a framework's format.
+
+```yaml
+# Illustrative pipeline policy; keys are this platform's, not a product's
+route_classifier: complexity-v3        # versioned; misroutes measured on golden set
+retrieval:
+  candidates: 50                       # recall stage depth before rerank
+  final_k: 8                           # chunks placed in context
+corrective:
+  grader: small-grader-2026-11         # pinned model; re-validate on change
+  relevant_threshold: 0.7              # above: proceed with refined evidence
+  irrelevant_threshold: 0.3            # below: transform query, retry
+  fallback_source: internal-archive    # never public web for internal data
+agentic:
+  max_search_calls: 5                  # hard cap, then abstain
+  max_input_tokens: 40000              # across the whole run
+  deadline_ms: 15000                   # propagated to every search call
+on_budget_exhausted: abstain           # never generate from insufficient evidence
+```
+
+`final_k` interacts with the context budget in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/): raising it lifts recall and also adds the near-miss chunks that degrade use of the evidence that is present. The two grader thresholds define the Ambiguous band; widening it sends more questions down the more expensive combined path. `on_budget_exhausted` is the setting most often left at its framework default, which is usually to generate anyway.
+
+### Measuring Whether a Pattern Earns Its Cost
+
+Each pattern is justified by a measurable gain on the questions it serves, so measurement is per stage and per route. Retrieval stages are measured by recall at the pipeline's cut-off and context precision on a golden set; generation by faithfulness to the provided evidence and answer correctness; the metric definitions are in [Metric Design](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/). Loop patterns add their own signals: the distribution of search calls per run, the share of runs that end in abstention, the share that end by exhausting a budget, and the grader's agreement with human labels. A pattern change is accepted when the route it applies to improves on correctness at an acceptable cost and latency delta, not when the aggregate score moves, because aggregate gains can hide a regression in a small segment.
+
+Production traces must record, for every answer, the queries issued, the chunk identifiers retrieved at each step, the grader decisions, and which budget ended the loop. With those fields on spans, a wrong answer can be traced to the stage that failed, using the same span propagation that [Distributed Tracing](https://gorkemsari.github.io/distributed-systems/en/observability/logs-metrics-traces/distributed-tracing/) describes; the LLM-specific span model is in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/).
+
+:::tip[Log the evidence set, not only the answer]
+Store the exact chunk identifiers and index version that each answer was generated from. Without them, a complaint about a wrong answer cannot be classified as a retrieval or a generation failure after the index has been rebuilt, and every pattern decision on this page depends on that classification.
+:::
+
+### Security and Governance by Pattern
+
+Every RAG pattern places third-party or user-authored text into the context, which makes retrieved content a channel for indirect prompt injection ([Prompt Injection](/ai-systems-architecture/en/security/threats/prompt-injection/)) and makes the corpus a target for poisoning ([Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/)). The patterns differ in what an injected instruction can reach. In a fixed pipeline, injected text can distort one answer. In an agentic loop, it can choose the next query, select a tool, or steer a tool's arguments, so an instruction hidden in a retrieved document can cause the agent to search for and surface data the user did not ask about; the defenses are the ones for agents generally, starting with least-privilege tool sets. A corrective fallback to web search exports query text. A graph index produces derived artifacts (entity descriptions and community reports) that are themselves stored data subject to retention, erasure, and access rules, and erasing a source document does not remove what was extracted from it until the affected entities and reports are regenerated.
+
+## Failure Modes and Operations
+
+Loop patterns convert retrieval problems into cost and latency problems, which is good when the loop recovers the answer and dangerous when the cause is systemic: a loop cannot fix a broken index, but it will keep paying to search it.
+
+```mermaid
+timeline
+    title Illustrative incident, corrective fallback after a partial re-index
+    0200 : Embedding model migration starts, index half rebuilt
+         : Mixed vectors in one index, recall drops
+    0700 : Traffic rises, grader marks 60% of questions Incorrect
+         : Fallback path fires for most questions
+    0730 : Latency p95 doubles, small-model spend triples
+         : Fallback queries reach external search provider
+    0900 : Fallback-rate alert fires, on-call pins previous index
+    0915 : Grader Incorrect rate returns to baseline
+```
+*An illustrative incident timeline. The loop behaved correctly at every step; the failure was a systemic recall drop that the loop turned into cost, latency, and data exposure.*
+
+The incident shows why the fallback rate is a first-class health metric. Recall regressions usually come from the offline half, such as a partially completed re-index, a chunking change, or an embedding model migration (the migration hazards are in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/)). In a single-pass pipeline they appear as a slow drift in answer quality; in a corrective or agentic pipeline they appear first as a step change in retries and fallbacks. That makes loop telemetry an early detector of index problems, provided someone alerts on it rather than reading it as traffic.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Systemic recall drop amplified by loop | Broken or half-migrated index | Retries and fallbacks surge, cost and latency rise | Fallback and retry rate per route against baseline | Alert on step changes; pin the previous index version; atomic index swaps |
+| Runaway agentic search | Ambiguous question, near-duplicate results | Runs hit the search cap, long latency tail | Search calls per run histogram; budget-exhaustion rate | Caps and token budgets; deduplicate repeated queries; abstain at the cap |
+| Generation after budget exhaustion | Loop ends without sufficient evidence, default generates | Fluent unsupported answers | Faithfulness eval on runs that hit a budget | Route budget exhaustion to abstention |
+| Grader drift | Grader or generator model update | Fewer retries, lower correctness, or more retries at equal quality | Grader agreement with labeled set per release | Pin grader version; re-validate thresholds on every change |
+| Router misroute | Distribution shift in questions | Confident answers from the wrong index | Router accuracy on sampled traffic | Retrain or re-prompt router; add a "search all" fallback branch |
+| Agent query distribution mismatch | Agent-written queries differ from user questions | Recall lower in agentic route than in fixed route on the same questions | Recall on queries captured from traces | Add agent queries to golden set; tune hybrid weights for keyword-like queries |
+| Stale or leaking graph summaries | Source changes or restricted documents in extraction | Outdated or unauthorized content in global answers | Report age per community; ACL audit of sources per report | Incremental update with propagation; per-scope graphs |
+| Retry amplification under provider limits | Many loops retrying against a rate-limited model | 429 errors, queueing, metastable slowdown | Model calls per user request over time | Retry budgets per request; see [Retry Storms and Metastable Failures](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/) |
+
+The last row is easy to miss. A loop pattern multiplies model calls per user request, so a provider slowdown that triggers retries inside each loop iteration produces work amplification on two levels: the HTTP retry and the loop retry. The loop's search budget and the client's retry budget must be counted against one shared per-request limit, or a degraded provider receives many times the expected load exactly when it is least able to serve it.
+
+## Choosing a Pattern
+
+Start every system at an advanced single-pass pipeline and measure the recall bound on a golden set drawn from real questions. If recall at the cut-off is high and answers are still wrong, the problem is generation, and no loop pattern helps; work on context layout, grounding, and the generator. If recall is the bottleneck, improve the fixed stages first, because rewriting, hybrid retrieval, and reranking are cheap, deterministic in shape, and individually testable.
+
+Use routing (modular RAG) when questions belong to different sources or many need no retrieval, and the router can be measured as a classifier. Do not use it to compensate for a single index that is poorly chunked; the router will just choose among bad results.
+
+Use a corrective loop when a measured share of misses is detectable by a grader and recoverable by a different query or source, and only with a fallback source that the data classification allows. Do not use web search as the fallback for questions about internal data, and do not add a corrective loop whose second attempt reuses the same query against the same index.
+
+Use agentic retrieval when questions genuinely require multiple dependent lookups or mixing retrieval with other tools, and when the product can tolerate multi-second latency with a tail. Prefer a planned decomposition (a fixed number of sub-queries generated up front) when the hops can be predicted from the question, because it has a fixed cost. Do not make the loop the default for all traffic; route to it on predicted complexity, and keep the fixed pipeline for the majority. Do not deploy it without caps, a propagated deadline, and abstention on exhaustion.
+
+Use graph RAG when the product's questions are about a whole corpus (themes, patterns, summaries across thousands of documents) and the corpus is stable enough that index cost amortizes. Do not use an LLM-extracted graph for single-fact lookup, for corpora that change daily, or for corpora with mixed permissions unless the graph is partitioned by permission scope. When the relationships already live in a database, query the database.
+
+The boundary with neighboring decisions is worth keeping explicit. Whether to retrieve at all, or to place the corpus in a long context, is decided in [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/), including the retrieval-first design with a long-context fallback. Whether retrieval is the right lever for a quality gap, rather than prompting or fine-tuning, is decided in [Prompting vs. RAG vs. Fine-Tuning](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/). Caching whole answers to repeated questions is [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/), not a retrieval pattern, and a complete enterprise assembly of these choices is in [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).
+
+## Further Reading
+
+- Patrick Lewis et al., *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*, NeurIPS, 2020.
+- Scott Barnett et al., *Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN, 2024.
+- Shi-Qi Yan, Jia-Chen Gu, Yun Zhu, and Zhen-Hua Ling, *Corrective Retrieval Augmented Generation*, arXiv, 2024.
+- Akari Asai et al., *Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection*, ICLR, 2024.
+- Soyeong Jeong et al., *Adaptive-RAG: Learning to Adapt Retrieval-Augmented Large Language Models through Question Complexity*, NAACL, 2024.
+- Darren Edge et al., *From Local to Global: A GraphRAG Approach to Query-Focused Summarization*, arXiv, 2024 (revised 2025).

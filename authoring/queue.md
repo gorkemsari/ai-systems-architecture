@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 35 / 188 done.
+Progress: 36 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -44,7 +44,7 @@ Progress: 35 / 188 done.
 | 032 | done | topic | deep | `context-engineering/production-prompting/prompt-caching` | Prompt Caching: Structure, Savings, and Invalidation | 2026-12-12, 5914 words |
 | 033 | done | chapter-overview | - | `context-engineering/production-prompting` | Reliable Prompting in Production | 2026-12-13, 1800 words |
 | 034 | done | part-overview | - | `context-engineering` | Context Engineering | 2026-12-14, 1993 words |
-| 035 | todo | topic | - | `retrieval/rag-architecture/rag-patterns` | RAG Architecture Patterns: From Naive to Agentic and Graph RAG |  |
+| 035 | done | topic | deep | `retrieval/rag-architecture/rag-patterns` | RAG Architecture Patterns: From Naive to Agentic and Graph RAG | 2026-12-18, 5489 words |
 | 036 | todo | topic | - | `retrieval/rag-architecture/retrieval-authorization` | Retrieval Authorization and Tenant Isolation |  |
 | 037 | todo | topic | - | `retrieval/rag-architecture/grounding-citation` | Grounding and Citation |  |
 | 038 | todo | topic | - | `retrieval/rag-architecture/rag-failure-diagnosis` | Diagnosing RAG Failures: Retrieval or Generation? |  |

@@ -1,3 +1,288 @@
 ---
 title: "RAG Mimari Desenleri: Naive'den Agentic ve Graph RAG'e"
+description: Tek geçişli, düzeltici, öz-yansıtmalı, agentic ve graph tabanlı RAG pipeline'ları nasıl çalışır, recall ve maliyete ne ekler, hangisi ne zaman değer.
+lastUpdated: 2026-12-18
 ---
+
+Retrieval-augmented generation (RAG), sistemin istek anında bir korpusta arama yapıp bulduğu pasajları modelin context window'una yerleştirdiği desendir; böylece model, ağırlıklarında kodlanmış olandan değil, kendisine verilen kanıttan yanıt üretir. İlk yayımlanan biçim olan Lewis ve arkadaşlarının 2020 tarihli makalesi retriever'ı ve generator'ı birlikte eğitiyordu; production sistemler bunu neredeyse hiç yapmaz. Ayrı ayrı işletilen bileşenleri birleştirirler (bir ingestion pipeline'ı, bir arama index'i, çoğu zaman bir reranker ve hosted ya da self-hosted bir model) ve mimari soru bu bileşenlerin nasıl bağlandığıdır: bir kez, sabit bir hat halinde mi, yoksa bir aşamanın çıktısının başka bir aramanın çalışıp çalışmayacağına karar verdiği bir döngü içinde mi.
+
+Bu sayfadaki her desen tek bir sayıyı yükseltmek için vardır: model üretim yaparken yanıtın ihtiyaç duyduğu kanıtın context'te bulunma olasılığı. Tek geçişli bir pipeline bunun için tek bir deneme hakkına sahiptir; deneme ıskaladığında model ya yanıt vermeyi reddeder ya da hiçbir şeye dayanmayan akıcı bir yanıt üretir. Düzeltici (corrective) ve öz-yansıtmalı (self-reflective) desenler ikinci bir denemeyi tetikleyebilen bir kontrol ekler. Agentic desenler arama tool'unu modele verir ve gerekli gördüğü kadar sorgu göndermesine izin verir. Graph desenleri ise neyin index'lendiğini değiştirir: pasajlardan entity'lere, ilişkilere ve önceden hesaplanmış özetlere geçilir; böylece bütün korpus hakkındaki sorular için retrieve edilecek bir şey olur.
+
+Temel trade-off recall ile deterministiklik arasındadır. Merdivendeki her basamak bir önceki desenin kaçırdığı soruları geri kazanır ve her biri, sayısı, latency'si ve maliyeti çalışma anında olasılıksal bir bileşen tarafından belirlenen model çağrıları ekler. Sabit bir pipeline'ın yazıya dökülebilen bir latency bütçesi vardır; agentic bir döngünün ise uzun kuyruklu bir dağılımı vardır. Graph index'i hiçbir chunk retriever'ın yanıtlayamadığı korpus düzeyindeki soruları yanıtlar; ama kurulması ve güncel tutulması bir embedding index'inden kat kat pahalıdır. Desen seçmek, soruların bu değişkenliğin ve harcamanın ne kadarını gerçekten haklı çıkardığına karar vermektir.
+
+```mermaid
+flowchart LR
+    N["Naive: embed, top k, generate"] --> A["Advanced: rewrite, hybrid, rerank"]
+    A --> M["Modular: route to index or skip retrieval"]
+    M --> C["Corrective: grade evidence, retry or fall back"]
+    C --> AG["Agentic: model calls search as a tool in a loop"]
+    G["Graph: entities, relations, community summaries"] -.->|"alternative index, any pipeline shape"| M
+    G -.-> AG
+```
+*Desen merdiveni. Düz oklar pipeline'a kontrol akışı ekler; graph dalı neyin index'lendiğini değiştirir ve her pipeline biçiminin altında yer alabilir.*
+
+Düz yol kontrol akışında bir ilerlemedir: her adım öncesindeki her şeyi korur ve kararlar ekler. Naive ve advanced RAG tek geçişlidir. Modular RAG, yine üretimden önce kararlaştırılan dallanmalar ekler. Corrective RAG, bir kanıt kontrolünden retrieval'a geri dönen bir geri besleme kenarı ekler. Agentic RAG bu geri besleme kenarını modelin kendisine devreder. Graph dalı bunlara diktir: bir graph index'i sabit bir pipeline tarafından sorgulanabilir (GraphRAG'in global search'ü sabit bir map-reduce'tur) ya da bir agent'a tool olarak açılabilir. "Graph" ile "agentic"i aynı türden yükseltmeler gibi ele almak, yanlış karşılaştırmaların yaygın bir kaynağıdır.
+
+## Tek Geçişli Pipeline ve Kalite Sınırı
+
+### Naive RAG: Index'le, Retrieve Et, Oku
+
+Naive pipeline'ın offline ve online iki yarısı vardır. Offline tarafta dokümanlar parse edilir, chunk'lara bölünür, embed edilir ve bir vector index'e yazılır; aşamalar ve hata davranışları [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) ve [Chunking Stratejileri](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sayfalarında ele alınır. Online tarafta kullanıcının sorusu aynı modelle embed edilir, index vektörü en yakın k chunk'ı döndürür ve bir prompt şablonu bu chunk'ları ve soruyu tek bir üretim çağrısına yerleştirir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant O as Orchestrator
+    participant E as Embedding model
+    participant V as Vector index
+    participant R as Reranker
+    participant L as LLM
+    U->>O: question
+    O->>L: optional rewrite into search query
+    L-->>O: rewritten query
+    O->>E: embed query
+    E-->>O: query vector
+    O->>V: ANN search top 50, plus keyword search
+    V-->>O: candidate chunks with scores
+    O->>R: rerank 50 candidates against query
+    R-->>O: top 8 chunks
+    O->>L: system prompt, 8 chunks, question
+    L-->>O: answer with chunk references
+    O-->>U: answer
+```
+*Tek geçişli bir pipeline'dan geçen bir istek. Naive RAG 1, 4-7 ve 10-12. adımlardan oluşur; advanced RAG yeniden yazmayı (adım 2-3), hybrid adayları ve reranking'i (adım 8-9) ekler.*
+
+Bu biçimi production'da çekici kılan iki özellik vardır. Çağrı sayısı sabittir; dolayısıyla latency bütçesi bilinen aşama latency'lerinin toplamıdır ve istek başına maliyet, yanıt uzunluğunun varyansı içinde öngörülebilirdir. Ayrıca her aşama bağımsız olarak değiştirilebilir ve test edilebilir: embedding modelinin, index'in, reranker'ın ve generator'ın her birinin kendi offline değerlendirmesi vardır. Bedeli, pipeline'ın 7. ya da 9. adımda retrieval sonucuna bağlanması ve ona bir daha dönmemesidir. Aşağı akıştaki hiçbir şey daha fazla kanıt isteyemez.
+
+Barnett ve arkadaşları *Seven Failure Points When Engineering a Retrieval Augmented Generation System* (CAIN, 2024) çalışmasında, üç canlı sistemden yola çıkarak bu tür pipeline'ların nerede başarısız olduğunu sınıflandırdı: yanıt korpusta yoktur (eksik içerik), doğru doküman vardır ama ilk sonuçlar arasında sıralanmaz (üst sıradaki dokümanların kaçırılması), retrieve edilir ama context kurulurken düşer (context'te değil), context'tedir ama model onu çıkaramaz (çıkarılmadı), çıktı yanlış formattadır, yanlış özgüllüktedir ya da eksiktir. İlk üçü retrieval hatası, son dördü generation hatasıdır. Bu ayrım sonraki her desen için önemlidir; çünkü retrieval'ı yeniden deneyen bir döngü yalnızca ilk grubu düzeltebilir ve bu iki grubu gerçek trafikte birbirinden ayırmak [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasının konusudur.
+
+### Advanced ve Modular RAG: Daha İyi Aşamalar, Aynı Biçim
+
+Gao ve arkadaşlarının derlemesi (*Retrieval-Augmented Generation for Large Language Models: A Survey*, 2023) sonraki iki adımı advanced ve modular RAG olarak adlandırdı ve bu adlar yerleşti. Advanced RAG biçimi değiştirmeden her aşamayı iyileştirir: retrieval öncesi query dönüşümü (yeniden yazma, ayrıştırma, varsayımsal doküman embedding'i; [Query Dönüşümü](/ai-systems-architecture/tr/retrieval/search-ranking/query-transformation/) sayfasında ele alınır), dense ve keyword adaylarını birleştiren retrieval ve retrieval sonrası reranking ile sıkıştırma (ikisi de [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasında). Yukarıdaki diyagram zaten advanced bir pipeline gösterir. Tanımlayıcı özelliği, iyileştirmelerin toplanabilir olması ve kontrol akışı hakkında çalışma anı kararları getirmemesidir.
+
+Modular RAG, üretimden önce kararlaştırılan dallar ekler. Bir router soruyu sınıflandırır ve onu birkaç index'ten birine (ürün dokümantasyonu, politika kütüphanesi, ticket geçmişi), bir veritabanına karşı yapılandırılmış bir sorguya ya da soru sohbet niteliğindeyse hiç retrieval yapılmayan bir yola gönderir. Her dal yine tek geçişlidir, dolayısıyla her yolun latency'si sınırlıdır; ancak router'ın kendisi, hataları yeni bir hata türü olan bir sınıflandırıcıdır: yanlış yönlendirilmiş bir soru yanlış index'te arama yapar ve kendinden emin görünen ama ilgisiz chunk'lar döndürür. Router doğruluğu her sınıflandırıcı gibi, etiketli bir soru kümesi üzerinde ölçülür; arkasındaki model tercihleri [Multi-Model Strateji ve Model Routing](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/model-routing/) sayfasını izler.
+
+Hosted retrieval ürünleri advanced bir pipeline'ı tek bir API'nin arkasında paketler. Örneğin OpenAI'ın file search'ü; 400 token örtüşmeli 800 token'lık varsayılan bir chunking'i, isteğe bağlı query yeniden yazmayı, semantik ve keyword ağırlıkları reciprocal rank fusion ile birleştirilen hybrid search'ü, skor eşiği olan bir ranker'ı, bir `max_num_results` limitini ve attribute filtrelerini belgeler (Aralık 2026 itibarıyla retrieval ve file search kılavuzlarına göre). Tool bir model çağrısına eklendiğinde onu çağırıp çağırmayacağına model karar verir; bu da hosted biçimi sabit bir pipeline değil, küçük bir agentic döngü yapar. Yönetilen bir ürünün hangi biçimi uyguladığını bilmek önemlidir, çünkü retrieval'ın her istekte ve kaç kez yapılacağını bu belirler.
+
+### Recall Sınırı, Hesaplı Olarak
+
+Desenlerin merdiveni tırmanmasının nedeni basit bir sınırdır. `R` yanıtın ihtiyaç duyduğu kanıtın context'te bulunma olasılığı (pipeline'ın kullandığı kesme noktasındaki recall, soru başına ölçülür), `U` kanıt mevcutken modelin doğru yanıt üretme olasılığı, `A` kanıt yokken doğru yanıt olasılığı olsun. Doğru yanıt olasılığı `R x U + (1 - R) x A` olur. Özel dokümanlardan oluşan bir korpusta `A` sıfıra yakındır; daha kötüsü, akıcı ama dayanaksız yanıtlar `(1 - R)` dalından gelir. Bu nedenle [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) ve abstention, recall'u iyi bir pipeline'da bile önemlidir.
+
+Örnek olarak, golden set'i naive bir pipeline sonrasında 0,82 recall@8 gösteren ve kanıt mevcutken %93 oranında doğru yanıt veren bir generator'a sahip bir politika asistanı varsayalım. Tavan 0,82 x 0,93, yani yaklaşık 0,76'dır: kabaca her dört sorudan biri yanlıştır ve bu hataların dörtte üçü retrieval ıskalarıdır. recall@8'i 0,90'a çıkaran bir reranker eklemek sınırı yaklaşık 0,84'e yükseltir. Generator'da yapılacak hiçbir değişiklik bu kazancı üretemezdi, çünkü generator eksik %18'i hiç görmedi.
+
+Aynı aritmetik bir corrective döngüyü de fiyatlandırır. Bir kanıt grader'ının retrieval ıskalarının %70'ini işaretlediğini (duyarlılığı) ve yeniden yazılmış ikinci bir retrieval'ın işaretlenen soruların yarısı için kanıtı bulduğunu varsayalım. Etkin recall 0,82'den 0,82 + 0,18 x 0,7 x 0,5, yani yaklaşık 0,88'e, sınır da yaklaşık 0,82'ye çıkar. Döngünün değeri grader'ın duyarlılığı çarpı ikinci denemenin başarı oranıyla sınırlıdır ve ikisinin de ölçülmesi gerekir. Iskaların %30'unu işaretleyen bir grader çok az şey ekler; aynı sorguyu aynı index'e karşı çalıştıran ikinci bir deneme hiçbir şey kurtarmaz. Corrective tasarımların sorguyu, index'i ya da ikisini birden değiştirmesinin nedeni budur.
+
+## Döngüyü Kapatmak: Corrective, Self-Reflective ve Agentic RAG
+
+Döngü desenleri tek bir yapıyı paylaşır: retrieval'dan sonra bir şey kanıtı ya da taslak yanıtı değerlendirir ve bu değerlendirme kontrolü retrieval'a geri gönderebilir. Farkları, değerlendirmeyi kimin yaptığında (küçük ve özel bir model, generator'ın kendisi ya da agent olarak çalışan generator), değerlendirmenin neyi tetikleyebildiğinde (iyileştirme, farklı bir kaynak, başka bir sorgu) ve döngünün nasıl sınırlandığındadır.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Retrieve
+    Retrieve --> Grade: candidates returned
+    Grade --> Refine: some evidence relevant
+    Grade --> Transform: no evidence relevant
+    Transform --> Retrieve: new query or new source, budget left
+    Transform --> Abstain: budget exhausted
+    Refine --> Generate
+    Generate --> CheckSupport: draft answer
+    CheckSupport --> Done: claims supported
+    CheckSupport --> Transform: unsupported claims, budget left
+    CheckSupport --> Abstain: unsupported, budget exhausted
+    Done --> [*]
+    Abstain --> [*]
+```
+*Corrective ve self-reflective RAG'in arkasındaki ortak durum makinesi. Üretim öncesi kontrol (Grade) ve üretim sonrası kontrol (CheckSupport), ayrı hata türleri olan ayrı kararlardır.*
+
+İki kontrol farklı hataları yakalar. `Grade` üretimden önce çalışır ve retrieve edilen chunk'ların soruyla ilgili olup olmadığını sorar; yalnızca retrieval hatalarını yakalayabilir. `CheckSupport` üretimden sonra çalışır ve taslaktaki her iddianın chunk'larca desteklenip desteklenmediğini sorar; modelin kanıtta bulunmayan içerik eklediği generation hatasını yakalar. `Abstain` durumu çoğu uygulamanın atladığı kısımdır. O olmadan tükenen bir bütçe, eldeki kanıt ne ise onunla üretime düşer; bu da döngünün önlemek için kurulduğu dayanaksız yanıtı geri getirir. `Retrieve`'a dönen her geçiş bütçe tüketmelidir; aksi halde makinenin bir sonlanma garantisi yoktur.
+
+### Corrective RAG: Özel Bir Kanıt Grader'ı
+
+Corrective Retrieval Augmented Generation (CRAG; Yan ve arkadaşları, arXiv, 2024), retrieval ile generation arasına küçük, fine-tune edilmiş bir değerlendirici koyar; makalede bu, yaklaşık 0,77B parametreli bir T5-large modelidir. Değerlendirici her soru-doküman çiftini skorlar ve iki eşik skorları üç aksiyona eşler. En az bir doküman üst eşiğin üzerinde skor alırsa aksiyon Correct'tir: dokümanlar kısa şeritlere bölünür, her şerit yeniden skorlanır, ilgisiz şeritler atılır ve kalanlar sırayla yeniden birleştirilir (decompose-then-recompose). Her doküman alt eşiğin altında kalırsa aksiyon Incorrect'tir: retrieve edilen küme atılır, soru anahtar kelimelere dönüştürülür ve kanıtı bunun yerine bir web araması sağlar. İki eşik arasında aksiyon Ambiguous'tır ve iki kaynak birleştirilir. Makale, birçok kısa ve uzun biçimli benchmark'ta standart RAG'e ve Self-RAG'e göre kazanımlar bildirir; örneğin aynı generator ile PopQA doğruluğu standart RAG'in 52,8'ine karşı 59,8'dir.
+
+Tasarımdan iki production dersi çıkar. Grader yalnızca küçük ve özel olduğu için ucuzdur; onu büyük bir model çağrısıyla değiştirmek, ki çoğu framework tarifi bunu yapar, değerlendirme tek bir çağrıda toplanmadıkça kontrolün maliyetini chunk sayısıyla çarpar. Fallback kaynağı ise kalitenin ötesinde sonuçları olan bir tasarım kararıdır: web araması kullanıcının sorusunu ya da onun yeniden yazılmış halini kurum dışına gönderir ve bu, regüle edilen her ortamda bir veri ifşası olayıdır. Kurumsal bir sistemde Incorrect dalı genellikle public web'e değil, ikinci bir iç index'e, daha geniş bir filtreye ya da abstention'a yönlenir.
+
+:::caution[LLM grader'ı bir sınıflandırıcıdır; onu öyle ölçün]
+Prompt'la çalışan bir ilgililik grader'ının false negative'leri (ilgili chunk'ları ilgisiz işaretler, iyi kanıtı atar ve gereksiz retry'lar tetikler) ve false positive'leri (yakın-ıska chunk'ları ilgili işaretler, döngünün yanlış kanıtla çıkmasına izin verir) vardır. Birkaç yüz soru-chunk çiftini etiketleyin, iki oranı da route bazında ölçün ve her grader ya da generator model değişikliğinde yeniden ölçün. Bir model güncellemesinden sonra sessizce daha müsamahakâr hale gelen bir grader, dashboard'da bir latency iyileşmesi gibi görünür.
+:::
+
+### Self-RAG: Generator'ın Öğrendiği Yansıtma
+
+Self-RAG (Asai ve arkadaşları, ICLR, 2024), generator'ı yansıtma token'ları üretecek şekilde eğiterek kontrolleri generator'ın içine taşır. Dört tür tanımlanır: `Retrieve` (bu noktada retrieval yapılıp yapılmayacağı), `IsRel` (retrieve edilen bir pasajın ilgili olup olmadığı), `IsSup` (üretilen bölümün pasaj tarafından tamamen, kısmen desteklenip desteklenmediği ya da hiç desteklenmediği) ve `IsUse` (1-5 arası bir yararlılık puanı). GPT-4'ün ürettiği yansıtma etiketleriyle eğitilen bir critic modeli bu token'ları offline olarak eğitim korpusuna ekler ve generator (makalede 7B ve 13B parametreli sürümler) onları satır içinde üretmeyi öğrenir. Inference sırasında decoder ihtiyaç halinde retrieval yapabilir ve aday devamları yansıtma skorlarına göre sıralayabilir; böylece retrieval uyarlanabilir hale gelir: kanıt gerektirmeyen sorular onu atlar.
+
+Mimari önem, belirli token'larda değil, kontrolün konumundadır. Self-RAG bunun için fine-tune edilmiş bir model gerektirir; bu da hosted bir frontier modeli çağıran ekipler için onu devre dışı bırakır. Production sistemlerin bunun yerine benimsediği şey desendir: üretimden sonra ikinci bir çağrı ya da kısıtlanmış bir çıktı alanıyla uygulanan, yukarıdaki `CheckSupport` durumunu besleyen prompt'lu bir destek kontrolü. Bu taklit makalenin kanıtlarının hiçbirini devralmaz, çünkü makalenin sonuçları eğitilmiş token olasılıklarına dayanır; kendi başına değerlendirilmesi gerekir.
+
+### Iteratif ve Agentic Retrieval
+
+Multi-hop sorular tek bir sorguyu yener, çünkü ikinci sorgu ilkinin yanıtına bağlıdır: "Bu kartı çıkaran iştiraki hangi düzenleyici denetliyor?" sorusu, düzenleyici aranmadan önce iştirakin adını gerektirir. Interleaving Retrieval with Chain-of-Thought (IRCoT; Trivedi ve arkadaşları, ACL, 2023), her yeni akıl yürütme cümlesini bir sonraki sorgu olarak kullanarak akıl yürütme adımları ile retrieval'ları dönüşümlü çalıştırır. Adaptive-RAG (Jeong ve arkadaşları, NAACL, 2024) soru karmaşıklığını tahmin eden bir sınıflandırıcı ekler ve basit soruları retrieval'sız yola, orta düzeydekileri tek geçişe, karmaşık olanları iteratif yola yönlendirir; böylece pahalı döngü yalnızca gerektiği yerde çalışır.
+
+Agentic RAG ikisini de genelleştirir: arama modele bir tool olarak açılır ve [Agent Döngü Desenleri](/ai-systems-architecture/tr/agents/agent-patterns/agent-loops/) sayfasında anlatılan agent döngüsü ne zaman, hangi sorguyla, hangi index'e karşı arama yapılacağına ve ne zaman durulacağına karar verir. Model aramalar arasında başka tool'ları da çağırabilir: bir müşteri kaydına bakmak, bir SQL sorgusu çalıştırmak, bir chunk ipucu verdikten sonra tam dokümanı getirmek. Tool call'un kendi mekaniği [Tool Calling Mekanikleri](/ai-systems-architecture/tr/agents/tools-and-protocols/tool-calling/) sayfasındadır. Retrieval mimarisi açısından değişen şey, sorgu dağılımının artık kullanıcıya ait olmamasıdır: dağılım, modelin ne yazdığıdır ve sistemin kendi trace'lerinin göstereceği gibi bu sorgular çoğu zaman daha kısa, daha keyword benzeri ve küçük varyasyonlarla tekrarlanan sorgulardır. Kullanıcı soruları üzerinde ayarlanmış bir index ve reranker, agent'ın yazdığı sorgularda daha kötü performans gösterebilir; bu yüzden agentic bir sistemin golden set'i, trace'lerden yakalanan, agent'ların gerçekte gönderdiği sorguları içermelidir.
+
+Döngünün, sabit bir pipeline'da olmayan üç sınıra ihtiyacı vardır: azami arama çağrısı sayısı, çalıştırma boyunca bir token bütçesi (her arama sonucu context'e eklenir, dolayısıyla girdi her iterasyonda büyür) ve tüm iterasyonları kapsayan bir duvar saati deadline'ı. Deadline, [Zaman Aşımları](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/timeouts/) anlamında yayılan bir bütçedir: her arama çağrısı yeni bir çağrı başı timeout değil, kalan süreyi alır. Bu limitlerin genel tasarımı [Durma Koşulları ve Bütçe Kontrolü](/ai-systems-architecture/tr/agents/reliable-execution/stopping-budget/) sayfasındadır; RAG için özgül ek, durma koşulunun "yeterli kanıt bulundu" ile "bütçe tükendi"yi ayırt etmesi ve ikincisini abstention'a yönlendirmesidir.
+
+:::note[Bu sayfada "agentic RAG" ne demek]
+Terim ürün materyallerinde gevşek kullanılır; bazen yeniden yazma adımı olan her pipeline için. Burada, bir modelin çalışma anında retrieval'ı çağırıp çağırmayacağını ve kaç kez çağıracağını seçtiği, dolayısıyla istek başına çağrı sayısının kodla sabitlenmediği anlamına gelir. Latency dağılımlarını, maliyet kuyruklarını ve güvenlik modelini değiştiren, pipeline'ın bir yerinde LLM bulunması değil, bu özelliktir.
+:::
+
+## Graph RAG: Pasajlar Yerine İlişkileri Index'lemek
+
+Chunk retrieval, yanıtı birkaç pasajda bir yerde açıkça yazan soruları yanıtlar. "Bu 5.000 incident raporunun genelindeki ana temalar neler?" sorusunu yanıtlayamaz, çünkü hiçbir pasaj temaları söylemez ve böyle bir sorgunun top k chunk'ı rastgele görünen bir örneklemdir. Graph RAG, Edge ve arkadaşlarının bütün bir korpus üzerinde sorgu odaklı özetleme dediği bu sınıfı, farklı bir index kurarak ele alır.
+
+```mermaid
+flowchart TD
+    D["Source documents"] --> T["Text units, e.g. 600 tokens"]
+    T --> X["LLM extracts entities, relations, claims"]
+    X --> GR["Entity graph, merged by entity name"]
+    GR --> CD["Hierarchical Leiden community detection"]
+    CD --> CS["LLM writes community reports per level"]
+    CS --> GS["Global search: map over reports, reduce"]
+    GR --> LS["Local search: entity neighborhood plus text units"]
+    T --> LS
+    GS --> ANS["Answer"]
+    LS --> ANS
+```
+*GraphRAG indexing pipeline'ı ve iki ana sorgu modu. Sorgu modlarının üstündeki her kutu index zamanında çalışır ve korpus değiştiğinde yeniden ödenir.*
+
+Microsoft GraphRAG tasarımında (Edge ve arkadaşları, *From Local to Global: A GraphRAG Approach to Query-Focused Summarization*, arXiv, 2024, 2025'te revize edildi) indexer dokümanları metin birimlerine böler (makalenin deneylerinde 100 token örtüşmeli 600 token) ve bir LLM'den her birinden entity'leri, ilişkileri ve iddiaları çıkarmasını ister; isteğe bağlı olarak kaçırılan entity'leri bulmak için yeniden prompt'lar ("gleanings"). Adı eşleşen entity'ler tek bir graph'ta birleştirilir. Hiyerarşik Leiden kümelemesi graph'ı birkaç düzeyde topluluklara (community) ayırır ve bir LLM her topluluk için aşağıdan yukarıya bir rapor yazar. Sorgu anında global search, seçilen düzeyin topluluk raporlarını karıştırıp gruplara ayırır, modelden her grup için kısmi bir yanıt ve 0-100 arası bir yararlılık skoru ister (map), sıfır skorlu kısmi yanıtları atar ve kalanları nihai bir yanıtta birleştirir (reduce). Local search, soruyla eşleşen entity'lerden başlar ve onların komşuluğunu, ilgili metin birimlerini ve topluluk raporlarını toplar.
+
+Global search'ün doğruluk argümanı, topluluk raporlarının bütün korpusun önceden hesaplanmış, hiyerarşik bir özeti olmasıdır; böylece korpus düzeyindeki bir soru, chunk'lardan bir örneklem yerine kapsayıcı bir özetler kümesini okur. Bunun kanıtı gerçektir ve sınırlıdır. Her biri yaklaşık bir milyon token'lık iki korpus ve korpus başına üretilmiş 125 soru üzerinde makale, GraphRAG yanıtlarının vector RAG'e karşı birebir karşılaştırmalarda kapsamlılıkta %72-83, çeşitlilikte %62-82 oranında kazandığını bildirir; değerlendirmeyi bir LLM yapmıştır. Kök düzey raporlar, kaynak metni doğrudan özetlemeye göre sorgu başına 9 ila 43 kat daha az token gerektirmiştir. Değerlendirmeler, yöntemin tasarlandığı sorular üzerindeki LLM-as-judge tercihleridir, olgusal aramalardaki doğruluk değildir; bu tür değerlendirmelerin güvenilirlik sınırları [LLM-as-Judge](/ai-systems-architecture/tr/evaluation/measuring-quality/llm-as-judge/) sayfasında ele alınır. Tek olguya dayalı sorular için makalede graph'ın iyi ayarlanmış bir chunk retriever'ı geçtiğini düşündüren hiçbir şey yoktur.
+
+Maliyet index zamanındadır. Örnek olarak, 50 milyon token'lık bir korpus ve girdi token'larında korpusun 2,5 katını okuyan (prompt şablonları ve gleanings) ve 25 milyon çıktı token'ı yazan bir çıkarma geçişi varsayalım. Örnek amaçlı milyon girdi token'ı başına 3 USD ve milyon çıktı token'ı başına 15 USD fiyatla tek bir tam çıkarma, topluluk raporlarından önce yaklaşık 750 USD tutar; aynı korpusu örnek amaçlı milyon token başına 0,02 USD ile embed etmek ise kabaca 1 USD'dir. GraphRAG'in kendi dokümantasyonu graph çıkarımını indexing maliyetinin kabaca %75'i olarak tahmin eder ve LLM çıkarımını isim öbeği çıkarımı ve birlikte geçme kenarlarıyla değiştiren, LLM'i yalnızca topluluk raporları için tutan bir "fast" yöntem sunar; bedeli daha gürültülü bir graph'tır (Aralık 2026 itibarıyla). Microsoft'un LazyGraphRAG duyurusu (Kasım 2024) daha da ileri gitti: tüm LLM kullanımını sorgu zamanına erteledi ve indexing maliyetlerinin vector RAG ile aynı, tam GraphRAG'in ise %0,1'i olduğunu belirtti. Bu sonuçlar yazarların 5.590 haber makalesinden oluşan kendi benchmark'ından gelir ve yazım sırasında bağımsız bir tekrarı bulunamadı.
+
+Güncellik operasyonel zayıflıktır. Değişen bir doküman, çıkarılan entity'lerini ve kenarlarını değiştirir; bu topluluk sınırlarını kaydırabilir ve hiyerarşide yukarıya doğru etkilenen her topluluğun raporunu geçersiz kılar. GraphRAG'in CLI'ı mevcut bir index için bir `update` komutu sağlar (Aralık 2026 itibarıyla); ancak bir güncellemenin maliyeti, değişikliğin topluluk yapısında ne kadar yayıldığına bağlıdır ve varsayılmaz, korpus bazında ölçülür. Değişiklikleri kayıt sistemlerinden [Değişiklik Verisi Yakalama (CDC)](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) ile beslemek tespit yarısını çözer; yeniden üretim yarısı, değişiklik hacmiyle orantılı LLM harcamasıdır. Genel güncellik tasarımı [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasındadır.
+
+Bir RAG sistemindeki her graph LLM ile çıkarılmış değildir. İlişkiler bir kayıt sisteminde zaten mevcutsa (bir organizasyon hiyerarşisi, bir ürün kataloğu, bir sözleşme-karşı taraf tablosu), bu veriyi doğrudan, üretilmiş SQL ya da bir graph sorgu diliyle sorgulamak, aynı ilişkileri düzyazıdan çıkarmaktan daha doğrudur ve kaynağın erişim kontrollerini devralır. LLM ile çıkarılmış graph, maliyetini ilişkiler yalnızca yapılandırılmamış metinde var olduğunda hak eder.
+
+:::danger[Topluluk özetleri yetki sınırlarını aşar]
+Bir topluluk raporu, entity'leri o topluluğa düşen her dokümandan yazılır. Bu dokümanlar farklı erişim haklarına sahipse rapor, bazı kullanıcıların okuyamayacağı dokümanlardan içerik barındırır ve global search onu hepsine sunar. Chunk düzeyindeki yetkilendirme filtreleri işe yaramaz, çünkü rapor tek bir kaynağı olmayan yeni bir artefakttır. Ya her yetki kapsamı için ayrı graph'lar kurun ya da kısıtlı dokümanları çıkarımın dışında tutun. Genel filtreleme tasarımı [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındadır.
+:::
+
+## Desenleri Production'da Karşılaştırmak
+
+### Hesaplı Örnek: Desen Başına Maliyet ve Latency
+
+Örnek olarak; günde 100.000 soruya hizmet veren bir iç asistan, milyon girdi token'ı başına 3 USD ve milyon çıktı token'ı başına 15 USD fiyatlı bir generator, yeniden yazma ve değerlendirme için 0,25 ve 1,25 USD fiyatlı küçük bir model, milyon token başına 0,30 USD'den okunan cache'lenmiş girdi token'ları ve sorgu başına 0,002 USD tutan bir reranker varsayalım. Bu fiyatlar örnek amaçlıdır; güncel fiyatlar [Token Ekonomisi](/ai-systems-architecture/tr/economics/understanding-cost/token-economics/) sayfasında ele alınır.
+
+Naive pipeline 6.000 girdi token'ı (system prompt, yaklaşık 600 token'lık 8 chunk, soru) gönderir ve 400 çıktı token'ı alır: soru başına 0,018 + 0,006 = 0,024 USD, günde 2.400 USD. Advanced pipeline bir yeniden yazma çağrısı (küçük modelde 500 girdi, 60 çıktı token'ı, 0,0002 USD) ve reranking (0,002 USD) ekler; toplam 0,0262 USD, günde 2.620 USD. Corrective pipeline 8 chunk üzerinde tek bir toplu değerlendirme çağrısı (küçük modelde 5.500 girdi, 40 çıktı token'ı, yaklaşık 0,0014 USD) ve yetersiz değerlendirildiği varsayılan %15'lik soru dilimi için ikinci bir yeniden yazma, retrieval, reranking ve değerlendirme turu (yaklaşık 0,0036 USD) ekler: 0,0262 + 0,0014 + 0,15 x 0,0036, yani yaklaşık 0,0282 USD, günde 2.817 USD.
+
+Yapının değiştiği yer agentic pipeline'dır. Ortalama bir çalıştırmanın üç arama çağrısı ve bir yanıttan oluştuğunu varsayalım. İlk model çağrısı 1.500 token okur (talimatlar, tool tanımları, soru) ve 50 token'lık bir arama çağrısı üretir; her arama yaklaşık 4.000 token sonuç ekler; son çağrı 400 token'lık bir yanıt üretir. Girdi dört çağrı boyunca 1.500'den 5.550'ye, 9.600'e ve 13.650 token'a büyür; toplam 30.300 girdi token'ı eder ve 550 çıktı token'ıyla çalıştırma yaklaşık 0,099 USD, günde 9.915 USD tutar. Her çağrının girdisi bir önceki çağrının girdisiyle başladığı için [prompt caching](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) bu token'ların 16.800'ünü cache fiyatından sunabilir; cache yazma ek ücretleri göz ardı edildiğinde çalıştırma yaklaşık 0,054 USD'ye, günde 5.379 USD'ye iner. Cache'li haliyle bile agentic çalıştırma advanced pipeline'ın yaklaşık iki katına mal olur ve maliyeti bir dağılımdır: üç yerine altı arama yapan bir çalıştırma ortalamanın iki katından çok daha pahalıdır, çünkü her ek çağrı kendinden önceki her şeyi yeniden okur.
+
+```mermaid
+xychart-beta
+    title "Illustrative cost per 1,000 questions (USD)"
+    x-axis ["Naive", "Advanced", "Corrective", "Agentic cached", "Agentic uncached"]
+    y-axis "USD" 0 --> 110
+    bar [24.0, 26.2, 28.2, 53.8, 99.2]
+```
+*Yukarıdaki örnek varsayımlar altında 1.000 soru başına maliyet. Sabit pipeline'lardan agentic döngüye geçiş, ondan önceki tüm adımların toplamından büyüktür.*
+
+Grafik, sabit pipeline iyileştirmelerinin generation'a göre ucuz olduğunu gösterir: yeniden yazma, reranking ve değerlendirme birlikte naive maliyete yaklaşık %17 ekler, çünkü kısa girdiler üzerinde küçük modellerle çalışırlar. Agentic adım türce farklıdır, çünkü büyük modele yapılan çağrıları çoğaltır ve her ardışık çağrıyı uzatır. Latency de aynı biçimi izler. Örnek amaçlı 0,1 sn arama, 0,15 sn rerank, 0,4 sn yeniden yazma, 0,5 sn değerlendirme ve generator'da 0,6 sn time to first token ile naive pipeline ilk yanıt token'ını yaklaşık 0,7 sn sonra, advanced pipeline yaklaşık 1,25 sn sonra, corrective pipeline yaklaşık 1,75 sn sonra, ikinci tura giren %15 için ise yaklaşık 2,9 sn sonra gösterir. Arama iterasyonu başına kabaca 1,6 sn (time to first token, tool call'un decode edilmesi, aramanın yürütülmesi) ile agentic çalıştırma ilk yanıt token'ını ortalama yaklaşık 5,4 sn sonra gösterir; kuyruğunu iterasyon sınırı belirler.
+
+Routing toplamları herhangi bir tekil desenden daha çok değiştirir. Bir karmaşıklık sınıflandırıcısı trafiğin %70'ini advanced pipeline'a, %20'sini corrective pipeline'a, %10'unu cache'li agentic döngüye gönderirse karma maliyet soru başına yaklaşık 0,0294 USD, günde 2.935 USD olur: tek başına advanced pipeline'dan %12 fazla, buna karşılık döngü ona ihtiyaç duyan sorular için hazırdır. Bu %12'nin bir şey satın alıp almadığına, yönlendirilen segmentlerde ayrı ayrı ölçülen, daha önce hesaplanan recall sınırı karar verir.
+
+### Desen Karşılaştırması
+
+| Desen | İstek başına çağrı | Neyi geri kazanır | Bedeli | Ne zaman tercih edilir |
+|---|---|---|---|---|
+| Naive | 1 arama, 1 generation | Temel tek olgu araması | En düşük maliyet ve latency, recall'u tek sorgu belirler | Prototipler, küçük ve temiz korpuslar, dokümanlara benzer ifade edilen sorular |
+| Advanced | Sabit, 2-4 küçük çağrı artı generation | Kelime uyuşmazlığı, yakın-ıska sıralama | Küçük maliyet ve latency artışı, değerlendirilecek daha fazla aşama | Production arama asistanları için varsayılan |
+| Modular, yönlendirmeli | Dal başına sabit | Başka bir index'e ait ya da retrieval gerektirmeyen sorular | Router hataları yeni bir hata türü olur | Birkaç heterojen kaynak ya da karışık sohbet trafiği |
+| Corrective | Sabit artı sınırlı retry | Grader'ın tespit ettiği retrieval ıskaları | Grader maliyeti ve hataları; fallback kaynağı ifşası | Ölçülen darboğaz recall ise ve ikinci bir kaynak ya da sorgu işe yarıyorsa |
+| Self-reflective | Uyarlanabilir, tek modelin içinde | Gereksiz retrieval, desteklenmeyen bölümler | Fine-tune edilmiş bir generator gerektirir | Eğitebildiğiniz self-hosted modeller |
+| Agentic | Değişken, model kararlı | Multi-hop ve keşif niteliğindeki sorular | Uzun latency kuyruğu, iterasyon başına maliyet artışı, daha geniş injection etkisi | Bir ayrıştırma adımının önceden planlayamayacağı multi-hop sorular |
+| Graph, global search | Raporlar üzerinde sabit map-reduce | Korpus düzeyindeki temalar ve özetler | Yüksek index maliyeti, yavaş güncellik, yetki birleşmesi | Özetlerin ürünün kendisi olduğu, kararlı bir korpus üzerinde anlamlandırma |
+
+### Önemli Olan Konfigürasyon
+
+Bir döngü deseni ancak sınırları pipeline ile birlikte versiyonlanan ve trace'lerde görünen konfigürasyon olduğunda işletilebilir. Aşağıdaki parametreler, değerleri maliyeti ve doğruluğu değiştirenlerdir; adlar örnek amaçlıdır, bir framework'ün formatı değildir.
+
+```yaml
+# Illustrative pipeline policy; keys are this platform's, not a product's
+route_classifier: complexity-v3        # versioned; misroutes measured on golden set
+retrieval:
+  candidates: 50                       # recall stage depth before rerank
+  final_k: 8                           # chunks placed in context
+corrective:
+  grader: small-grader-2026-11         # pinned model; re-validate on change
+  relevant_threshold: 0.7              # above: proceed with refined evidence
+  irrelevant_threshold: 0.3            # below: transform query, retry
+  fallback_source: internal-archive    # never public web for internal data
+agentic:
+  max_search_calls: 5                  # hard cap, then abstain
+  max_input_tokens: 40000              # across the whole run
+  deadline_ms: 15000                   # propagated to every search call
+on_budget_exhausted: abstain           # never generate from insufficient evidence
+```
+
+`final_k`, [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasındaki context bütçesiyle etkileşir: onu artırmak recall'u yükseltir, ama aynı zamanda mevcut kanıtın kullanımını bozan yakın-ıska chunk'ları da ekler. İki grader eşiği Ambiguous bandını tanımlar; bandı genişletmek daha fazla soruyu daha pahalı birleşik yola gönderir. `on_budget_exhausted`, çoğu zaman framework varsayılanında bırakılan ayardır ve bu varsayılan genellikle yine de üretmektir.
+
+### Bir Desenin Maliyetini Hak Edip Etmediğini Ölçmek
+
+Her desen, hizmet ettiği sorulardaki ölçülebilir bir kazançla gerekçelendirilir; bu yüzden ölçüm aşama ve route bazındadır. Retrieval aşamaları golden set üzerinde pipeline'ın kesme noktasındaki recall ve context precision ile; generation ise sağlanan kanıta sadakat (faithfulness) ve yanıt doğruluğu ile ölçülür; metrik tanımları [Metrik Tasarımı](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındadır. Döngü desenleri kendi sinyallerini ekler: çalıştırma başına arama çağrısı dağılımı, abstention ile biten çalıştırmaların payı, bir bütçeyi tüketerek bitenlerin payı ve grader'ın insan etiketleriyle uyumu. Bir desen değişikliği, uygulandığı route'ta kabul edilebilir bir maliyet ve latency farkıyla doğruluğu iyileştirdiğinde kabul edilir; toplam skor kıpırdadığında değil. Çünkü toplam kazanımlar küçük bir segmentteki gerilemeyi gizleyebilir.
+
+Production trace'leri her yanıt için gönderilen sorguları, her adımda retrieve edilen chunk kimliklerini, grader kararlarını ve döngüyü hangi bütçenin bitirdiğini kaydetmelidir. Bu alanlar span'larda bulunduğunda, yanlış bir yanıt [Dağıtık İzleme](https://gorkemsari.github.io/distributed-systems/tr/observability/logs-metrics-traces/distributed-tracing/) sayfasında anlatılan span yayılımıyla, başarısız olan aşamaya kadar izlenebilir; LLM'e özgü span modeli [LLM Observability Temelleri](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasındadır.
+
+:::tip[Yalnızca yanıtı değil, kanıt kümesini de loglayın]
+Her yanıtın üretildiği chunk kimliklerini ve index versiyonunu birebir saklayın. Bunlar olmadan, index yeniden kurulduktan sonra yanlış bir yanıtla ilgili şikâyet retrieval ya da generation hatası olarak sınıflandırılamaz; bu sayfadaki her desen kararı da bu sınıflandırmaya dayanır.
+:::
+
+### Desene Göre Güvenlik ve Yönetişim
+
+Her RAG deseni context'e üçüncü taraf ya da kullanıcı tarafından yazılmış metin yerleştirir; bu da retrieve edilen içeriği dolaylı prompt injection için bir kanal ([Prompt Injection](/ai-systems-architecture/tr/security/threats/prompt-injection/)), korpusu da zehirleme için bir hedef ([Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/)) yapar. Desenler, enjekte edilmiş bir talimatın neye ulaşabildiği konusunda farklılaşır. Sabit bir pipeline'da enjekte edilmiş metin tek bir yanıtı çarpıtabilir. Agentic bir döngüde bir sonraki sorguyu seçebilir, bir tool seçtirebilir ya da bir tool'un argümanlarını yönlendirebilir; dolayısıyla retrieve edilen bir dokümanda saklı bir talimat, agent'ın kullanıcının sormadığı verileri aramasına ve yüzeye çıkarmasına yol açabilir. Savunmalar genel olarak agent'larınkiyle aynıdır ve en az yetkili tool kümeleriyle başlar. Web aramasına corrective bir fallback, sorgu metnini dışarı aktarır. Bir graph index'i türetilmiş artefaktlar (entity açıklamaları ve topluluk raporları) üretir; bunlar da saklama, silme ve erişim kurallarına tabi, depolanan verilerdir. Bir kaynak dokümanı silmek, etkilenen entity'ler ve raporlar yeniden üretilene kadar ondan çıkarılmış olanı kaldırmaz.
+
+## Hata Türleri ve Operasyon
+
+Döngü desenleri retrieval problemlerini maliyet ve latency problemlerine dönüştürür. Döngü yanıtı kurtardığında bu iyidir; neden sistemik olduğunda ise tehlikelidir: bir döngü bozuk bir index'i düzeltemez, ama onda arama yapmak için ödeme yapmayı sürdürür.
+
+```mermaid
+timeline
+    title Illustrative incident, corrective fallback after a partial re-index
+    0200 : Embedding model migration starts, index half rebuilt
+         : Mixed vectors in one index, recall drops
+    0700 : Traffic rises, grader marks 60% of questions Incorrect
+         : Fallback path fires for most questions
+    0730 : Latency p95 doubles, small-model spend triples
+         : Fallback queries reach external search provider
+    0900 : Fallback-rate alert fires, on-call pins previous index
+    0915 : Grader Incorrect rate returns to baseline
+```
+*Örnek amaçlı bir incident zaman çizelgesi. Döngü her adımda doğru davrandı; hata, döngünün maliyete, latency'ye ve veri ifşasına dönüştürdüğü sistemik bir recall düşüşüydü.*
+
+Incident, fallback oranının neden birinci sınıf bir sağlık metriği olduğunu gösterir. Recall gerilemeleri genellikle offline yarıdan gelir: yarım kalmış bir yeniden indexleme, bir chunking değişikliği ya da bir embedding modeli geçişi (geçiş tehlikeleri [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasındadır). Tek geçişli bir pipeline'da bunlar yanıt kalitesinde yavaş bir kayma olarak görünür; corrective ya da agentic bir pipeline'da ise önce retry ve fallback'lerde ani bir sıçrama olarak görünür. Bu, döngü telemetrisini index problemleri için erken bir dedektör yapar; yeter ki biri onu trafik olarak okumak yerine üzerine alarm kursun.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Döngünün büyüttüğü sistemik recall düşüşü | Bozuk ya da yarı geçirilmiş index | Retry ve fallback'ler patlar, maliyet ve latency yükselir | Route başına fallback ve retry oranının baseline ile karşılaştırılması | Ani değişimlere alarm; önceki index versiyonunu sabitlemek; atomik index değişimleri |
+| Kontrolden çıkan agentic arama | Belirsiz soru, birbirine yakın sonuçlar | Çalıştırmalar arama sınırına dayanır, uzun latency kuyruğu | Çalıştırma başına arama çağrısı histogramı; bütçe tükenme oranı | Sınırlar ve token bütçeleri; tekrarlanan sorguları tekilleştirmek; sınırda abstention |
+| Bütçe tükendikten sonra generation | Döngü yeterli kanıt olmadan biter, varsayılan üretir | Akıcı, dayanaksız yanıtlar | Bütçeye dayanan çalıştırmalarda faithfulness eval'i | Bütçe tükenmesini abstention'a yönlendirmek |
+| Grader kayması | Grader ya da generator model güncellemesi | Daha az retry ve daha düşük doğruluk, ya da aynı kalitede daha fazla retry | Her sürümde grader'ın etiketli kümeyle uyumu | Grader versiyonunu sabitlemek; her değişiklikte eşikleri yeniden doğrulamak |
+| Router yanlış yönlendirmesi | Soru dağılımında kayma | Yanlış index'ten kendinden emin yanıtlar | Örneklenen trafikte router doğruluğu | Router'ı yeniden eğitmek ya da prompt'lamak; "hepsinde ara" fallback dalı eklemek |
+| Agent sorgu dağılımı uyuşmazlığı | Agent'ın yazdığı sorgular kullanıcı sorularından farklı | Aynı sorularda agentic route'ta recall sabit route'tan düşük | Trace'lerden yakalanan sorgularda recall | Agent sorgularını golden set'e eklemek; hybrid ağırlıkları keyword benzeri sorgular için ayarlamak |
+| Bayat ya da sızdıran graph özetleri | Kaynak değişiklikleri ya da çıkarımdaki kısıtlı dokümanlar | Global yanıtlarda güncel olmayan ya da yetkisiz içerik | Topluluk başına rapor yaşı; rapor başına kaynakların ACL denetimi | Yayılımı hesaba katan artımlı güncelleme; kapsam başına graph'lar |
+| Provider limitleri altında retry amplifikasyonu | Rate limit'e takılan bir modele karşı retry yapan çok sayıda döngü | 429 hataları, kuyruklanma, metastabil yavaşlama | Zaman içinde kullanıcı isteği başına model çağrısı | İstek başına retry bütçeleri; bkz. [Retry Fırtınaları ve Metastabil Hatalar](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) |
+
+Son satırı gözden kaçırmak kolaydır. Bir döngü deseni kullanıcı isteği başına model çağrılarını çoğaltır; bu yüzden her döngü iterasyonunun içinde retry'ları tetikleyen bir provider yavaşlaması iki düzeyde iş amplifikasyonu üretir: HTTP retry'ı ve döngü retry'ı. Döngünün arama bütçesi ile istemcinin retry bütçesi, istek başına tek ve ortak bir limite karşı sayılmalıdır; aksi halde bozulmuş bir provider, hizmet vermeye en az muktedir olduğu anda beklenen yükün kat kat fazlasını alır.
+
+## Desen Seçmek
+
+Her sistemi advanced, tek geçişli bir pipeline ile başlatın ve recall sınırını gerçek sorulardan derlenmiş bir golden set üzerinde ölçün. Kesme noktasındaki recall yüksek olduğu halde yanıtlar hâlâ yanlışsa problem generation'dadır ve hiçbir döngü deseni yardım etmez; context düzeni, grounding ve generator üzerinde çalışın. Darboğaz recall ise önce sabit aşamaları iyileştirin; çünkü yeniden yazma, hybrid retrieval ve reranking ucuzdur, biçim olarak deterministiktir ve ayrı ayrı test edilebilir.
+
+Sorular farklı kaynaklara aitse ya da birçoğu retrieval gerektirmiyorsa ve router bir sınıflandırıcı olarak ölçülebiliyorsa routing (modular RAG) kullanın. Kötü chunk'lanmış tek bir index'i telafi etmek için kullanmayın; router yalnızca kötü sonuçlar arasında seçim yapar.
+
+Iskaların ölçülmüş bir payı bir grader tarafından tespit edilebiliyor ve farklı bir sorgu ya da kaynakla kurtarılabiliyorsa corrective bir döngü kullanın; bunu da yalnızca veri sınıflandırmasının izin verdiği bir fallback kaynağıyla yapın. İç veriyle ilgili sorular için fallback olarak web aramasını kullanmayın ve ikinci denemesi aynı sorguyu aynı index'e karşı tekrar eden bir corrective döngü eklemeyin.
+
+Sorular gerçekten birbirine bağlı birden fazla arama ya da retrieval'ı başka tool'larla karıştırmayı gerektiriyorsa ve ürün kuyruklu, çok saniyelik bir latency'yi tolere edebiliyorsa agentic retrieval kullanın. Adımlar sorudan öngörülebiliyorsa planlı bir ayrıştırmayı (önceden üretilen sabit sayıda alt sorgu) tercih edin, çünkü maliyeti sabittir. Döngüyü tüm trafik için varsayılan yapmayın; tahmin edilen karmaşıklığa göre ona yönlendirin ve çoğunluk için sabit pipeline'ı koruyun. Sınırlar, yayılan bir deadline ve tükenmede abstention olmadan devreye almayın.
+
+Ürünün soruları bütün bir korpusla ilgiliyse (binlerce doküman genelinde temalar, örüntüler, özetler) ve korpus, index maliyetinin amorti edileceği kadar kararlıysa graph RAG kullanın. LLM ile çıkarılmış bir graph'ı tek olgu araması için, her gün değişen korpuslar için ya da graph yetki kapsamına göre bölünmedikçe karışık yetkili korpuslar için kullanmayın. İlişkiler zaten bir veritabanında duruyorsa veritabanını sorgulayın.
+
+Komşu kararlarla sınırı açık tutmak gerekir. Hiç retrieval yapılıp yapılmayacağı ya da korpusun uzun bir context'e konup konmayacağı, long-context fallback'li retrieval-öncelikli tasarım dahil, [Long Context ve Retrieval](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfasında kararlaştırılır. Bir kalite açığı için doğru kaldıracın prompting ya da fine-tuning yerine retrieval olup olmadığı [Prompting, RAG ve Fine-Tuning](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasında kararlaştırılır. Tekrarlanan sorulara verilen yanıtların tamamını cache'lemek bir retrieval deseni değil, [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) konusudur; bu tercihlerin eksiksiz bir kurumsal bütünleşimi ise [Referans Mimari: Kurumsal RAG Asistanı](/ai-systems-architecture/tr/reference/reference-architectures/enterprise-rag/) sayfasındadır.
+
+## İleri Okuma
+
+- Patrick Lewis et al., *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*, NeurIPS, 2020.
+- Scott Barnett et al., *Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN, 2024.
+- Shi-Qi Yan, Jia-Chen Gu, Yun Zhu, and Zhen-Hua Ling, *Corrective Retrieval Augmented Generation*, arXiv, 2024.
+- Akari Asai et al., *Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection*, ICLR, 2024.
+- Soyeong Jeong et al., *Adaptive-RAG: Learning to Adapt Retrieval-Augmented Large Language Models through Question Complexity*, NAACL, 2024.
+- Darren Edge et al., *From Local to Global: A GraphRAG Approach to Query-Focused Summarization*, arXiv, 2024 (revised 2025).
