@@ -1,3 +1,237 @@
 ---
 title: Retrieval Authorization and Tenant Isolation
+description: How to keep RAG retrieval inside each caller's permissions, from tenant partitioning and ACL filters in the index to revocation lag and derived-data leaks.
+lastUpdated: 2026-12-19
 ---
+
+Retrieval authorization is the guarantee that every passage a RAG system places into a model's context window is one the requesting principal is entitled to read at that moment. Tenant isolation is the coarsest case of it: no passage from one customer's corpus may reach another customer's request. Both look like ordinary access control, and the same models apply (who the principal is, which resources it may read, where the decision is made). What changes is the reader. In a classic application, a user opens a document and the document service checks the request. In a RAG system, a retrieval service with read access to the whole index searches on the user's behalf, ranks thousands of candidates, and hands the top few to a model that will paraphrase, combine, and quote them. If the retrieval step returns a passage the user may not read, no later stage can undo the disclosure: the text is in the context, and anything in the context can appear in the answer.
+
+That fixes where enforcement has to live. A system prompt instruction ("only use documents the user is allowed to see") is not a control, because the model has no access to permission data and its compliance is probabilistic. A filter on the final answer is too late, because a summary of a restricted document contains no marker that identifies its source. The decision has to be made on the retrieval path, before context assembly, by deterministic code that knows the authenticated principal and the permissions of each source document.
+
+The core trade-off is between isolation strength and the cost of maintaining it. Physically separate indexes per tenant make cross-tenant leakage structurally impossible on the read path, and multiply index count, memory overhead, and operational work by the number of tenants. A shared index with metadata filters is cheap and flexible, and its isolation rests entirely on every code path attaching the right filter and on the permission metadata being correct and current. Inside a tenant, the same tension appears as early versus late binding: copying access control lists into the index makes filtering fast and leaves revocations stale until the next sync, while checking the source system at query time is current and adds a network dependency to every request.
+
+```mermaid
+flowchart LR
+    U["Authenticated user"] --> ID["Identity and group resolution"]
+    ID --> PF["Filter compiler: tenant plus ACL predicate"]
+    Q["Question or agent query"] --> R["Retriever"]
+    PF --> R
+    R --> IX[("Index with ACL metadata")]
+    IX --> PC["Post-retrieval check, optional"]
+    PC --> CA["Context assembly"]
+    CA --> M["Model"]
+    SYNC["Permission sync from source systems"] --> IX
+    PC -.->|"late binding"| SRC["Source system or authz service"]
+```
+*The enforcement path. Identity and the filter come from the authenticated request, never from the question; permission metadata arrives in the index through its own sync path.*
+
+Two inputs reach the retriever, and they must not be confused. The question, whether typed by a user or written by an agent, determines what is relevant. The filter, compiled from the authenticated identity, determines what is permitted. The filter is computed outside the model and passed to the retriever as a separate argument that no prompt and no tool argument can influence. Everything else on this page is about making that filter correct (the permission metadata it tests against), effective (applied inside the search, not after it), current (revocations reach it quickly), and complete (it also covers every artifact derived from the indexed text).
+
+## The Authorization Invariant and Its Preconditions
+
+The property to enforce can be written as one invariant: for every chunk placed in the context of a request, the principal of that request is allowed to read every source document that contributed text to the chunk, as of the time of the request. Each part of that sentence corresponds to a precondition that production systems violate in practice.
+
+The principal is the end user on whose behalf the request runs, not the service that executes it. A retrieval service that authenticates to the vector database with its own credentials, and then searches without a user-derived filter, is a confused deputy: it holds the union of all users' read rights and lends them to whoever asks. When an agent acts for a user, the effective principal is the intersection of what the user may read and what the agent is configured to read; widening either side should be a deliberate decision. How the end-user identity travels from the edge to the retrieval service is the identity propagation problem covered in [End-User Identity Propagation](https://gorkemsari.github.io/distributed-systems/en/security/authentication-authorization/identity-propagation/), and the agent-specific delegation model is in [Agent Identity and Delegated Authorization](/ai-systems-architecture/en/security/defenses/agent-authorization/).
+
+"Every source document" matters because chunks are not always one-to-one with documents. Ingestion pipelines deduplicate identical boilerplate across files, attach email bodies to their attachments, and build parent-child chunk hierarchies; summaries and graph reports merge many sources into one artifact. The permission of a derived unit is the intersection of the permissions of its sources: a reader must be allowed to read all of them. A pipeline that keeps the ACL of the first document it saw, or the union of all ACLs, turns a deduplication step into a leak.
+
+"As of the time of the request" is the freshness precondition. The index holds a copy of the permissions, and a copy lags its source. Whatever the sync design, there is a window after a revocation during which the index still grants access. The system can make that window small and measured; it cannot make it zero without a check against the source at query time.
+
+### Mirroring Source Permissions into Chunk Metadata
+
+The common design, called early binding, copies each document's access control list into the metadata of every chunk at ingestion. Source systems express permissions in many forms: explicit user grants, group grants, folder inheritance, sharing links, explicit deny entries, external guest access, and sensitivity labels. The ingestion pipeline normalizes them into a small vocabulary of principal tokens, such as `user:alice`, `group:fin-emea`, or `tenant:acme:all`, stored in an allow list and, where the source supports denials, a deny list. At query time the filter compiler resolves the caller into the set of tokens that represent them (their user token, every group they belong to after nested expansion, the tenant-wide token), and the retriever keeps only chunks whose tenant matches, whose allow list intersects that set, and whose deny list does not.
+
+The correctness argument rests on two equivalences. First, the normalized metadata must grant exactly what the source grants: a mapping that drops an unsupported permission type, such as a sharing link scoped to "people in the organization", must fail closed (index the document as readable by nobody and report it) rather than fail open (index it without an ACL, which most filters interpret as public). Second, the caller's token set must match the source's view of the caller's memberships. Groups change independently of documents, so group expansion is a second sync path with its own staleness, and resolving groups at query time from the identity provider is usually fresher than baking expanded member lists into each chunk.
+
+:::caution[An empty ACL must not mean public]
+Many filter expressions treat a missing field as "no restriction". If ingestion fails to read a document's permissions and writes no ACL, that document becomes visible to every user of the tenant. Write an explicit deny-all token on any permission-mapping error, alert on the count of documents in that state, and test the mapping with documents that use every permission feature the source offers.
+:::
+
+### What the Invariant Does Not Cover
+
+Retrieval authorization guarantees that the model sees only what the user may see. It does not guarantee that the answer stays with the user. Text the user is entitled to read can still be exfiltrated by an injected instruction that makes the model encode it in a link or a tool call; EchoLeak (CVE-2025-32711, disclosed by Aim Security in June 2025 and fixed server-side by Microsoft) worked that way against Microsoft 365 Copilot, with retrieval operating inside the victim's own permissions. Those threats belong to [Prompt Injection](/ai-systems-architecture/en/security/threats/prompt-injection/) and [Data Exfiltration and Tool Abuse](/ai-systems-architecture/en/security/threats/exfiltration-tool-abuse/). The invariant also does not fix oversharing at the source. A spreadsheet shared with the whole company years ago was always readable by everyone, but almost nobody could find it; a retrieval system that answers "what are the salary bands?" makes it findable in one question. Authorization faithfully reproduces source permissions, including their mistakes, which is why a permission hygiene review of the source systems is a precondition for an enterprise rollout rather than a follow-up.
+
+## Tenant Isolation Models: Silo, Bridge, and Pool
+
+Multi-tenant software uses three isolation models, and they map directly onto vector stores. In the silo model each tenant has its own index, collection, or cluster. In the bridge model tenants share a cluster but each has its own physical partition inside it (a namespace, a tenant shard). In the pool model tenants share one index and every record carries a tenant identifier that queries filter on. The models differ in where the tenant boundary is enforced: by infrastructure routing, by a partition key the store requires on every call, or by a predicate the application must remember to add.
+
+```mermaid
+quadrantChart
+    title Tenant isolation models by isolation strength and cost per tenant
+    x-axis Low cost per tenant --> High cost per tenant
+    y-axis Filter-based isolation --> Structural isolation
+    quadrant-1 Silo territory
+    quadrant-2 Efficient structural isolation
+    quadrant-3 Pooled and filtered
+    quadrant-4 Avoid
+    Cluster per tenant: [0.9, 0.95]
+    Collection per tenant: [0.68, 0.78]
+    Namespace or tenant shard: [0.3, 0.7]
+    Shared index with tenant filter: [0.1, 0.22]
+    Tiered pool plus dedicated shards: [0.25, 0.5]
+```
+*Isolation models positioned qualitatively. The bridge model sits in the upper-left quadrant because the store itself refuses queries without a partition key.*
+
+The upper-left quadrant is where most multi-tenant RAG platforms should start, because it combines a low marginal cost with a boundary the application cannot forget. A shared index with a tenant filter (lower left) is the cheapest and supports cross-tenant operations, but a single missing predicate on any code path, including an admin tool, an evaluation script, or a newly added agent tool, returns other tenants' data. Collection or cluster per tenant (right side) is justified when tenants need separate encryption keys, data residency, independent scaling, or contractual proof of separation, and becomes painful when tenant count grows into the thousands, because every collection carries fixed memory and metadata overhead.
+
+Vector stores implement these models with different guarantees, which is why the choice is not portable between them. Pinecone's documentation (as of December 2026) describes namespaces as physically separate storage within an index, states that every read and write targets exactly one namespace, and recommends namespaces over metadata filtering when isolation is a strict requirement; deleting a namespace is its tenant offboarding operation. Weaviate's multi-tenancy (disabled by default) stores each tenant on its own shard, requires the tenant name on every query and write, and lets inactive tenants be moved to disk or offloaded to cloud storage (activity states ACTIVE, INACTIVE, OFFLOADED in current documentation). Qdrant's documentation recommends a single collection for most tenants, partitioned by a payload field marked with `is_tenant` (since v1.11) so each tenant's vectors are co-located, and optionally HNSW graphs built per tenant by setting `payload_m` and `m: 0`; from v1.16 it supports tiered multitenancy, where small tenants share a fallback shard and large ones are promoted to dedicated shards. PostgreSQL with pgvector can enforce a pool model with row-level security policies, which moves the tenant predicate from application code into the database session, at the cost of the filtering behavior described in the next section.
+
+| Model | Example implementations | Boundary enforced by | Offboarding and erasure | When to prefer |
+|---|---|---|---|---|
+| Cluster or index per tenant | Dedicated cluster, Qdrant collection per tenant | Routing and credentials | Drop the index | Regulated tenants, residency, per-tenant keys, few large tenants |
+| Namespace or tenant shard | Pinecone namespace, Weaviate tenant, Qdrant dedicated shard | Partition key required by the store | Drop the partition | Many tenants, strict isolation, no cross-tenant search |
+| Shared index, tenant filter | Qdrant `is_tenant` payload, pgvector with row-level security | Predicate on every query | Delete by filter, then compaction and backup expiry | Very many small tenants, cross-tenant features required |
+| Tiered pool | Qdrant tiered multitenancy | Predicate for small tenants, partition for large ones | Mixed | Long-tail tenant size distribution |
+
+Isolation on the read path is only one boundary. Every tenant-scoped artifact derived from the index also needs it: query logs, evaluation sets built from traffic, semantic caches, conversation memory, and reranker or embedding caches. Per-tenant encryption keys, wrapped with a key-encryption key as in [Envelope Encryption](https://gorkemsari.github.io/distributed-systems/en/security/secrets-management/envelope-encryption/), add a second boundary and allow crypto-shredding on offboarding, which matters for pool models where physical deletion from segments and backups takes time. Blast radius beyond the data layer, such as noisy-neighbor latency, is the subject of [Cell-Based Architecture](https://gorkemsari.github.io/distributed-systems/en/resilience/multi-region-dr/cell-based-architecture/).
+
+:::note[Shared statistics are a weak cross-tenant channel]
+In a pooled lexical index, corpus statistics such as inverse document frequency are often computed over all tenants, so one tenant's documents shift the scores of another tenant's results. It does not disclose text, but it means rankings are not independent across tenants and a determined tenant could probe for the presence of rare terms. Per-tenant statistics or partitioned lexical indexes remove the channel.
+:::
+
+## Document-Level Permissions Inside the Index
+
+Within a tenant, permissions are per document and much more selective than a tenant boundary. A tenant filter typically keeps a large fraction of the index; a user's ACL filter in an enterprise corpus may keep a few percent of it or far less. Selectivity is what makes document-level authorization a retrieval-quality problem as well as a security problem.
+
+### Filtering Inside the Search, Not After It
+
+Approximate nearest-neighbor indexes such as HNSW (hierarchical navigable small world graphs) do not scan the whole index; they explore a bounded candidate list, whose size is set by a parameter usually called `ef_search`, and return the best of those candidates. If the permission filter is applied after that exploration (post-filtering), the number of authorized results is roughly the candidate list size multiplied by the fraction of the index the user may read. If it is applied during the exploration (pre-filtering or filtered traversal), the search skips unauthorized nodes and keeps going until it has enough authorized ones.
+
+```mermaid
+xychart-beta
+    title "Expected authorized results from 40 post-filtered candidates"
+    x-axis "Share of index the user may read (%)" [0.1, 1, 2, 5, 10, 25, 50]
+    y-axis "Authorized results" 0 --> 25
+    bar [0.04, 0.4, 0.8, 2, 4, 10, 20]
+    line [10, 10, 10, 10, 10, 10, 10]
+```
+*Post-filtering a 40-candidate search. The line marks a top 10 request; below a 25% readable share, post-filtering cannot fill it on average.*
+
+The bars fall linearly with selectivity, and the failure is silent. A post-filtered search does not raise an error when it finds one authorized chunk instead of ten; it returns one, and the model answers from thin evidence or declines. Users experience it as "the assistant does not know our documents", which leads teams to widen the filter or raise the candidate count, and the first of those reactions converts a quality bug into a security bug. The candidate count of 40 in the chart matches pgvector's default `hnsw.ef_search` (as of pgvector 0.8.x), whose documentation states that with approximate indexes filtering is applied after the index is scanned.
+
+Real systems handle this in materially different ways. pgvector 0.8.0 (released October 2024) added iterative index scans: with `hnsw.iterative_scan` set to `relaxed_order` or `strict_order`, the scan continues past the first candidate list until enough rows pass the filter or `hnsw.max_scan_tuples` (default 20,000) is reached. This also covers row-level security predicates, which PostgreSQL evaluates as filters on the scanned rows. Elasticsearch's documentation (as of December 2026) distinguishes a `filter` inside the kNN search, applied during the approximate search so that `k` matching documents are returned, from a filter in a surrounding boolean query, applied afterwards and able to return fewer than `k`. Qdrant applies payload filters during graph traversal and documents a query planner that switches to a payload-index scan with exact distance computation when the estimated filter cardinality is small. Azure AI Search's native document-level access evaluates the caller's Microsoft Entra token, passed in the `x-ms-query-source-authorization` header, against permission metadata synchronized into the index; SharePoint and ADLS Gen2 ACL filtering became generally available in data-plane REST API 2026-10-01, while Purview sensitivity-label enforcement remains in preview (as of December 2026).
+
+```sql
+-- Pool model in PostgreSQL: tenant and ACL predicates enforced by the database.
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY chunk_read ON chunks FOR SELECT USING (
+  tenant_id = current_setting('app.tenant_id')
+  AND acl_allow && string_to_array(current_setting('app.principals'), ',')
+  AND NOT (acl_deny && string_to_array(current_setting('app.principals'), ','))
+);
+-- Keep scanning the HNSW index until enough rows pass the policy.
+SET hnsw.iterative_scan = relaxed_order;
+SET hnsw.max_scan_tuples = 20000;
+```
+
+The policy makes the database, not the retrieval code, responsible for the tenant and ACL predicate; the application sets the two session variables from the authenticated request, and a query that forgets a `WHERE` clause still sees only permitted rows. Two caveats keep this from being automatic. The role that runs retrieval must not own the table or hold the bypass privilege, because table owners and superusers skip row-level security by default. And `relaxed_order` returns results that may be slightly out of distance order, which is acceptable when a reranker reorders them anyway.
+
+### Worked Example: Selectivity, Recall, and Revocation Exposure
+
+Assume, for illustration, an internal assistant over a corpus of 18 million chunks, a reranker that wants 50 authorized candidates, and a typical employee who may read 2% of the corpus, that is 360,000 chunks. A post-filtered HNSW search with 40 candidates yields 0.8 authorized candidates on average. To expect 50, the candidate list would need 50 divided by 0.02, or 2,500 entries, a search more than 60 times as wide as the default, on every request. An iterative scan with a 20,000-tuple ceiling visits enough nodes to find about 400 authorized chunks at 2% selectivity, so it fills the reranker comfortably.
+
+Now take a contractor who may read only 0.1% of the corpus, 18,000 chunks. The same 20,000-tuple ceiling now yields about 20 authorized candidates, fewer than the 50 the reranker needs, and the iterative scan stops at its limit. At this selectivity graph traversal is the wrong tool: an exact distance computation over the 18,000 permitted chunks, located through a payload or B-tree index on the principal tokens, is both complete and cheap. This is why a planner that chooses strategy by estimated filter cardinality matters, and why users with very narrow access often justify their own partition.
+
+Freshness has its own arithmetic. Assume 1,500 permission revocations a day across the corpus. With a nightly batch sync, a revocation waits on average about 12 hours before the index reflects it, so the system carries about 1,500 times 12, or 18,000 document-hours of stale access per day. An event-driven sync that applies permission changes within five minutes at the 99th percentile caps that at about 1,500 times 5 divided by 60, or 125 document-hours. A query-time check of the final context set against the source reduces the remaining window to the consistency lag of the authorization service itself. Each step costs something: the event-driven path needs change notifications from every source system, and the query-time check adds one batched authorization call per request (for example 30 calls per second at a peak of 30 requests per second, each covering the 5 to 10 documents behind the final chunks).
+
+### Revocation and Late Binding
+
+Early binding answers "what did the permissions say at the last sync". Late binding asks the source of truth at query time. The two combine well: early-bound metadata narrows the search to plausibly permitted chunks, so that recall is preserved, and a late-bound check on the small final set catches anything the sync has not yet caught up with. The design of the check service matters. Google's Zanzibar paper describes the failure it calls the "new enemy" problem, in which an authorization check is evaluated against a permission state older than the content it protects, so a user removed from a document before the document changed can still see the new version. Zanzibar addresses it with consistency tokens that record the snapshot a check must be at least as fresh as; open-source systems modeled on it, such as SpiceDB and OpenFGA, expose similar consistency options.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Admin
+    participant S as Source system
+    participant Z as Authz service
+    participant P as Permission sync
+    participant X as Vector index
+    participant R as Retrieval service
+    A->>S: remove Bob from Q3-forecast
+    S->>Z: tuple deleted, new snapshot token
+    S-->>P: change notification queued
+    Note over P,X: sync lag, index still lists group:bob
+    R->>X: search with Bob's principal tokens
+    X-->>R: 50 candidates incl. Q3-forecast chunks
+    R->>Z: batch check 8 source docs at latest snapshot
+    Z-->>R: Q3-forecast denied, 7 allowed
+    R->>R: drop denied chunks, backfill from candidates
+    P->>X: update ACL metadata for Q3-forecast
+```
+*Early binding with a late-bound check. Between steps 3 and 10 the index is stale; the check in steps 7 and 8 keeps the stale grant out of the context.*
+
+The window between steps 3 and 10 exists in every early-bound design; the only question is whether anything covers it. The check in step 7 is against source documents, not chunks, because permissions belong to documents; it is batched, because per-chunk calls multiply latency; and it requests the latest snapshot rather than a cached one, because a cached decision reintroduces the lag it was meant to remove. Step 9 is the quality consequence: removed chunks leave holes in the candidate list, so the retriever must over-fetch enough to backfill. If the check service is unavailable, the retriever must fail closed for documents it cannot confirm, which turns an authorization outage into a quality outage rather than a leak. Not every source supports this. Azure AI Search's documentation states, for example, that its permission refresh does not provide immediate revocation or a corpus-wide freshness guarantee, and that ADLS ACL-only changes are picked up by a roughly daily automatic refresh unless a resync is triggered (as of December 2026), so a platform that needs faster revocation has to add its own check.
+
+Event-driven sync for the early-bound metadata is a change-data-capture problem: subscribe to permission change events from each source, apply them to chunk metadata idempotently, and track the lag per source. The general mechanics are in [Change Data Capture](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/); what is specific here is that permission changes and content changes must be applied in the right order. A document whose content was updated and whose ACL was narrowed must not be re-indexed with new content and the old ACL, even briefly. Writing the ACL update first, or both in one atomic upsert, closes that gap. The broader update pipeline is the subject of [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/).
+
+### Everything Derived from a Chunk Inherits Its ACL
+
+A retrieval system creates text that did not exist in any source: summaries, graph community reports, extracted entities, cached answers, conversation memory, and the embeddings themselves. Each is derived from source documents and is readable by the intersection of their permissions, and each is stored in a place that the chunk-level filter does not protect.
+
+Semantic caches are the most common leak. A cache keyed by question similarity returns an answer generated for one user to another user who asks a similar question, and if the first user's answer drew on documents the second may not read, the cache has bypassed retrieval authorization entirely. The cache key must include the permission scope, typically the tenant and a hash of the principal token set, or the cache must be restricted to answers generated only from documents readable by everyone in its scope; the cache design itself is covered in [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/). Conversation and long-term agent memory have the same shape: a fact written to memory from a restricted document becomes readable by every later session that loads that memory, as discussed in [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/). Graph RAG community reports merge many documents into one artifact, which is why [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) recommends partitioning the graph by permission scope.
+
+Embeddings are not anonymized text. Morris and colleagues (EMNLP 2023) recovered 92% of 32-token inputs exactly from their embeddings with an iterative inversion method, and recovered full names from embeddings of clinical notes. A vector store therefore holds data of the same sensitivity as the corpus, needs the same access controls, encryption, residency, and erasure as the source documents, and must not be exported to analytics or shared with a third party as if it were opaque. OWASP's Top 10 for LLM Applications (2025 edition) lists these issues together under LLM08, Vector and Embedding Weaknesses, naming unauthorized access, cross-context leaks in shared vector databases, and embedding inversion.
+
+:::danger[Erasing the document does not erase what was derived from it]
+Deleting a document from the index removes its chunks. It does not remove the cached answers that quoted it, the summaries and graph reports built from it, memory entries extracted from it, or evaluation sets that captured it from traffic. A revocation or an erasure request is complete only when every derived store keyed to that document has been invalidated or rebuilt. Record source-document lineage on every derived artifact so that this is a lookup, not a search; the obligations are in [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/).
+:::
+
+## Failure Modes and Operations
+
+Authorization failures in retrieval rarely produce errors. A leaked chunk looks like a good answer, and a missing chunk looks like a weak one. Detection therefore depends on telemetry designed for it: each retrieval span should record the tenant, a hash of the principal token set, the filter version, the chunk and source-document identifiers returned, the permission snapshot or sync watermark used, and whether a late check removed anything. With those fields, an offline invariant checker can sample traces and re-evaluate each returned document against the source system's current permissions, which is the only direct measurement of the leak rate.
+
+```mermaid
+timeline
+    title Illustrative incident, revocation lag after a reorganization
+    Mon 0900 : HR moves 40 people out of the M&A group
+             : Identity provider updates group membership
+    Mon 0915 : Group sync job fails on a schema change, no alert
+    Mon 1400 : A moved employee asks about the acquisition
+             : Retrieval still resolves the old group, returns deal memo chunks
+    Tue 1000 : Invariant checker samples the trace, flags denied documents
+    Tue 1030 : Group sync fixed, late-bound check enabled for the M&A label
+    Tue 1200 : Disclosure review of 312 affected retrievals
+```
+*An illustrative incident timeline. Document ACLs were correct throughout; the stale input was group membership, a second sync path that had no lag alert.*
+
+The timeline shows why permission freshness has to be monitored per sync path, not per index. The document ACLs named the M&A group correctly; what was stale was the mapping from the employee to that group, which the filter compiler read from a cache populated by a job that failed silently. A sync-lag metric for group membership, alerting when the last successful run is older than the agreed revocation bound, would have caught it within the hour. The invariant checker caught it the next day, which bounded the damage and produced the list of affected retrievals needed for the disclosure review.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Missing tenant or ACL filter | New code path, admin tool, eval script, agent tool | Other tenants' or restricted content in answers | Canary documents per tenant probed from other tenants; spans without filter version | Partition-key or row-level enforcement in the store; retrieval only through one filtered client |
+| Fail-open permission mapping | Unsupported ACL type, ingestion error | Documents visible to the whole tenant | Count of chunks with empty ACL; mapping-error rate per source | Deny-all on error; mapping tests per permission feature |
+| Revocation lag | Batch sync interval, missed change events | Revoked users still retrieve the document | Sync watermark age per source; invariant-checker denials | Event-driven sync; late-bound check for sensitive labels |
+| Stale group expansion | Group sync failure, cached memberships | Moved users keep old access | Group sync age; membership-cache age | Query-time group resolution; lag alert on group sync |
+| Post-filter recall collapse | Selective ACLs with post-filtering | Thin answers for narrow-access users, pressure to widen filters | Authorized results per query by user cohort | Filtered traversal, iterative scans, exact search for small sets |
+| Filter injection | Model or tool argument sets tenant or principal fields | Agent retrieves outside the user's scope | Filters in spans differ from identity-derived filter | Filter compiled from identity only; reject model-supplied scope |
+| Derived-artifact leak | Cache, summary, memory, or graph report without scope | Similar question returns another user's content | Cache hits across principal scopes; lineage audit of artifacts | Scope-keyed caches; per-scope derived artifacts; lineage-based invalidation |
+| Dedup ACL merge | Identical chunks across documents with different ACLs | Chunk readable via the most permissive source | Chunks with multiple sources and differing ACLs | Keep per-source ACL, intersect for merged units |
+
+Canary documents are the cheapest continuous test. Place a document with a unique, meaningless token in each tenant (and in a few restricted scopes inside tenants), and run scheduled probe queries for those tokens as principals who must not see them. A probe that retrieves a canary is a confirmed leak on a known path, and because probes run constantly they catch regressions introduced by a deployment within minutes. Probes test the filter; the invariant checker tests the data, including stale metadata. Both are needed, and both belong in the release pipeline as blocking checks, alongside the evaluation suites described in [Evals in CI/CD: Regression Suites and Quality Gates](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/).
+
+Measurement on the quality side matters as much. Track authorized results per query and answer quality by access cohort, because a change that preserves average recall can collapse it for users with narrow access. When a late-bound check is enabled, track how often it removes chunks: a rising removal rate means early-bound metadata is drifting, and a removal rate of zero for months may mean the check is not wired to the latest snapshot.
+
+:::tip[Log the permission snapshot with the evidence set]
+For each answer, record which documents were retrieved and which permission state authorized them (sync watermark or authorization snapshot token). When a disclosure question arrives weeks later, this is the difference between proving that access was correct at the time and reconstructing it from guesses.
+:::
+
+## Choosing an Enforcement Design
+
+The decision has two independent parts: how tenants are separated, and how document permissions inside a tenant are enforced and kept current.
+
+For tenants, use a partition the store itself requires on every call (namespaces, tenant shards, or a collection per tenant) whenever tenants are separate customers and no product feature needs cross-tenant search. Use a dedicated collection, cluster, or key per tenant when contracts, data residency, or regulators require demonstrable separation, and accept the per-tenant overhead. Use a shared index with a tenant predicate only when tenants number in the many thousands with small corpora, or when cross-tenant features are real, and then enforce the predicate below the application (row-level security, a single retrieval client that cannot be called without a tenant, or a store-level partition key), never by convention in each caller.
+
+For document permissions, use early-bound ACL metadata with filtered traversal as the baseline whenever source permissions are finer than the tenant. Add event-driven permission sync when the organization's revocation expectation is shorter than the batch interval, which in most enterprises it is. Add a late-bound check on the final context set for content classes where a revocation must take effect immediately (legal holds, M&A, HR, regulated customer data), and size the over-fetch so the check does not starve the reranker. Do not rely on late binding alone for a large corpus: checking thousands of candidates per query against a source system is slow, and post-filtering by an external check reproduces the recall collapse at higher cost.
+
+Do not build document-level authorization when the corpus is genuinely public to everyone who can reach the assistant (public documentation, published policies); a tenant boundary and a content review are enough, and an ACL pipeline that is never exercised tends to rot. Do not index a source whose permissions cannot be mapped faithfully; exclude it until the mapping exists, because a source indexed with approximate permissions is worse than one not indexed at all. Do not attempt authorization in the prompt or in an output filter as a substitute for any of the above.
+
+The boundaries with adjacent topics are worth stating. Authorization models (RBAC, ABAC, relationship-based access) are general and are compared in [RBAC vs. ABAC](https://gorkemsari.github.io/distributed-systems/en/security/authentication-authorization/rbac-vs-abac/); this page is about enforcing whichever model the sources use inside a search index. What an agent may do with tools is [Agent Identity and Delegated Authorization](/ai-systems-architecture/en/security/defenses/agent-authorization/). Keeping attacker-written content out of the corpus is [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). Redacting personal data before it is indexed or logged is [PII and Sensitive Data: Masking, Tokenization, Redaction](/ai-systems-architecture/en/security/defenses/pii-handling/). An end-to-end enterprise design that combines these controls is in [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).
+
+## Further Reading
+
+- Ruoming Pang et al., *Zanzibar: Google's Consistent, Global Authorization System*, USENIX ATC, 2019.
+- John X. Morris, Volodymyr Kuleshov, Vitaly Shmatikov, and Alexander M. Rush, *Text Embeddings Reveal (Almost) As Much As Text*, EMNLP, 2023.
+- OWASP, *LLM08:2025 Vector and Embedding Weaknesses*, OWASP Top 10 for LLM Applications, 2025.
+- Microsoft, *Document-level access control in Azure AI Search*, Azure AI Search documentation.
+- Qdrant, *Configure Multitenancy*, Qdrant documentation; Pinecone, *Implement multitenancy*, Pinecone documentation.
+- pgvector, *Iterative Index Scans* and *Filtering*, pgvector README (0.8.0 and later).

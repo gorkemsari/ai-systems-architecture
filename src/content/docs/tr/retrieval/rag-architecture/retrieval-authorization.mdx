@@ -1,3 +1,237 @@
 ---
 title: Retrieval'da Yetkilendirme ve Tenant İzolasyonu
+description: RAG retrieval'ını çağıranın yetkileri içinde tutmak; tenant bölümleme, index'te ACL filtreleri, yetki geri alma gecikmesi ve türetilmiş veri sızıntıları.
+lastUpdated: 2026-12-19
 ---
+
+Retrieval yetkilendirmesi, bir RAG sisteminin modelin context window'una koyduğu her pasajın, isteği yapan principal'ın o anda okumaya yetkili olduğu bir pasaj olduğunun garantisidir. Tenant izolasyonu bunun en kaba hâlidir: bir müşterinin corpus'undaki hiçbir pasaj başka bir müşterinin isteğine ulaşmamalıdır. İkisi de sıradan erişim kontrolüne benzer ve aynı modeller geçerlidir (principal kim, hangi kaynakları okuyabilir, karar nerede verilir). Değişen şey okuyucudur. Klasik bir uygulamada kullanıcı bir dokümanı açar ve doküman servisi isteği kontrol eder. Bir RAG sisteminde ise index'in tamamına okuma erişimi olan bir retrieval servisi kullanıcı adına arama yapar, binlerce adayı sıralar ve en iyi birkaçını onları başka sözcüklerle anlatacak, birleştirecek ve alıntılayacak bir modele verir. Retrieval adımı kullanıcının okuyamayacağı bir pasaj döndürürse sonraki hiçbir aşama bu ifşayı geri alamaz: metin context'tedir ve context'teki her şey cevapta görünebilir.
+
+Bu, denetimin nerede yaşaması gerektiğini belirler. System prompt'taki bir talimat ("yalnızca kullanıcının görmeye yetkili olduğu dokümanları kullan") bir kontrol değildir; çünkü modelin yetki verisine erişimi yoktur ve talimata uyması olasılıksaldır. Nihai cevap üzerindeki bir filtre ise çok geç kalır; çünkü kısıtlı bir dokümanın özeti, kaynağını belli eden hiçbir işaret taşımaz. Karar retrieval yolunda, context oluşturulmadan önce, kimliği doğrulanmış principal'ı ve her kaynak dokümanın yetkilerini bilen deterministik kod tarafından verilmelidir.
+
+Temel trade-off, izolasyon gücü ile onu sürdürmenin maliyeti arasındadır. Tenant başına fiziksel olarak ayrı index'ler, okuma yolunda tenant'lar arası sızıntıyı yapısal olarak imkânsız kılar; ama index sayısını, bellek yükünü ve operasyon işini tenant sayısıyla çarpar. Metadata filtreli paylaşılan bir index ucuz ve esnektir; izolasyonu ise tamamen her kod yolunun doğru filtreyi eklemesine ve yetki metadata'sının doğru ve güncel olmasına dayanır. Tenant'ın içinde aynı gerilim erken bağlama ile geç bağlama arasında ortaya çıkar: erişim kontrol listelerini index'e kopyalamak filtrelemeyi hızlandırır ama yetki geri almalarını bir sonraki senkronizasyona kadar bayat bırakır; sorgu anında kaynak sistemi kontrol etmek ise günceldir ama her isteğe bir ağ bağımlılığı ekler.
+
+```mermaid
+flowchart LR
+    U["Authenticated user"] --> ID["Identity and group resolution"]
+    ID --> PF["Filter compiler: tenant plus ACL predicate"]
+    Q["Question or agent query"] --> R["Retriever"]
+    PF --> R
+    R --> IX[("Index with ACL metadata")]
+    IX --> PC["Post-retrieval check, optional"]
+    PC --> CA["Context assembly"]
+    CA --> M["Model"]
+    SYNC["Permission sync from source systems"] --> IX
+    PC -.->|"late binding"| SRC["Source system or authz service"]
+```
+*Denetim yolu. Kimlik ve filtre sorudan değil, kimliği doğrulanmış istekten gelir; yetki metadata'sı index'e kendi senkronizasyon yoluyla ulaşır.*
+
+Retriever'a iki girdi ulaşır ve bunlar birbirine karıştırılmamalıdır. Soru, ister kullanıcı yazsın ister bir agent, neyin ilgili olduğunu belirler. Kimliği doğrulanmış kimlikten derlenen filtre ise neye izin verildiğini belirler. Filtre modelin dışında hesaplanır ve retriever'a hiçbir prompt'un ya da tool argümanının etkileyemeyeceği ayrı bir argüman olarak geçirilir. Bu sayfadaki her şey o filtreyi doğru (test ettiği yetki metadata'sı), etkili (aramadan sonra değil, aramanın içinde uygulanan), güncel (yetki geri almaları ona hızla ulaşan) ve eksiksiz (index'lenen metinden türetilen her artifact'i de kapsayan) kılmakla ilgilidir.
+
+## Yetkilendirme Değişmezi ve Ön Koşulları
+
+Uygulanacak özellik tek bir değişmez (invariant) olarak yazılabilir: bir isteğin context'ine konan her chunk için, o isteğin principal'ı, chunk'a metin katkısı yapan her kaynak dokümanı istek anı itibarıyla okumaya yetkilidir. Bu cümlenin her parçası, production sistemlerinin pratikte ihlal ettiği bir ön koşula karşılık gelir.
+
+Principal, isteği çalıştıran servis değil, isteğin adına çalıştığı son kullanıcıdır. Vector veritabanına kendi kimlik bilgileriyle bağlanan ve sonra kullanıcıdan türetilmiş bir filtre olmadan arama yapan bir retrieval servisi bir confused deputy'dir (kafası karışmış vekil): tüm kullanıcıların okuma haklarının birleşimini taşır ve bunu soran herkese ödünç verir. Bir agent bir kullanıcı adına hareket ettiğinde etkin principal, kullanıcının okuyabildikleri ile agent'ın okumak üzere yapılandırıldıklarının kesişimidir; iki taraftan birini genişletmek bilinçli bir karar olmalıdır. Son kullanıcı kimliğinin uçtan retrieval servisine nasıl taşındığı, [Son Kullanıcı Kimliğinin Yayılımı](https://gorkemsari.github.io/distributed-systems/tr/security/authentication-authorization/identity-propagation/) sayfasında ele alınan kimlik yayılımı problemidir; agent'a özgü delegasyon modeli ise [Agent Kimliği ve Delegated Authorization](/ai-systems-architecture/tr/security/defenses/agent-authorization/) sayfasındadır.
+
+"Her kaynak doküman" ifadesi önemlidir, çünkü chunk'lar her zaman dokümanlarla bire bir eşleşmez. Ingestion pipeline'ları dosyalar arasında birebir aynı olan kalıp metinleri tekilleştirir, e-posta gövdelerini eklerine bağlar ve parent-child chunk hiyerarşileri kurar; özetler ve graph raporları birçok kaynağı tek bir artifact'te birleştirir. Türetilmiş bir birimin yetkisi, kaynaklarının yetkilerinin kesişimidir: okuyucunun hepsini okumaya yetkili olması gerekir. Gördüğü ilk dokümanın ACL'ini ya da tüm ACL'lerin birleşimini saklayan bir pipeline, tekilleştirme adımını bir sızıntıya dönüştürür.
+
+"İstek anı itibarıyla" ifadesi güncellik ön koşuludur. Index yetkilerin bir kopyasını tutar ve kopya kaynağının gerisinde kalır. Senkronizasyon tasarımı ne olursa olsun, bir yetki geri alındıktan sonra index'in hâlâ erişim verdiği bir pencere vardır. Sistem bu pencereyi küçük ve ölçülmüş tutabilir; sorgu anında kaynağa karşı bir kontrol olmadan sıfıra indiremez.
+
+### Kaynak Yetkilerini Chunk Metadata'sına Yansıtmak
+
+Yaygın tasarım, erken bağlama (early binding) adı verilen yaklaşımdır: her dokümanın erişim kontrol listesi (ACL) ingestion sırasında her chunk'ın metadata'sına kopyalanır. Kaynak sistemler yetkileri pek çok biçimde ifade eder: açık kullanıcı yetkileri, grup yetkileri, klasör kalıtımı, paylaşım linkleri, açık deny kayıtları, harici misafir erişimi ve hassasiyet etiketleri. Ingestion pipeline'ı bunları `user:alice`, `group:fin-emea` ya da `tenant:acme:all` gibi küçük bir principal token sözlüğüne normalize eder; bunlar bir allow listesinde ve kaynak reddetmeyi destekliyorsa bir deny listesinde saklanır. Sorgu anında filter compiler çağıranı onu temsil eden token kümesine çözümler (kullanıcı token'ı, iç içe genişletme sonrasında üyesi olduğu her grup, tenant genelindeki token) ve retriever yalnızca tenant'ı eşleşen, allow listesi bu kümeyle kesişen ve deny listesi kesişmeyen chunk'ları tutar.
+
+Doğruluk argümanı iki denkliğe dayanır. Birincisi, normalize edilmiş metadata tam olarak kaynağın verdiği yetkiyi vermelidir: "kurumdaki kişiler" kapsamlı bir paylaşım linki gibi desteklenmeyen bir yetki türünü düşüren bir eşleme, açık hatada (fail open; dokümanı ACL olmadan index'lemek, ki çoğu filtre bunu herkese açık diye yorumlar) değil, kapalı hatada (fail closed; dokümanı kimsenin okuyamayacağı şekilde index'leyip raporlamak) sonuçlanmalıdır. İkincisi, çağıranın token kümesi, kaynağın çağıranın üyeliklerine dair görüşüyle örtüşmelidir. Gruplar dokümanlardan bağımsız olarak değişir; dolayısıyla grup genişletme kendi bayatlığı olan ikinci bir senkronizasyon yoludur ve grupları sorgu anında identity provider'dan çözümlemek, genişletilmiş üye listelerini her chunk'a gömmekten genellikle daha günceldir.
+
+:::caution[Boş ACL herkese açık anlamına gelmemeli]
+Birçok filtre ifadesi eksik bir alanı "kısıtlama yok" olarak yorumlar. Ingestion bir dokümanın yetkilerini okuyamaz ve hiç ACL yazmazsa, o doküman tenant'ın her kullanıcısına görünür hâle gelir. Her yetki eşleme hatasında açık bir deny-all token'ı yazın, bu durumdaki doküman sayısı için alarm kurun ve eşlemeyi, kaynağın sunduğu her yetki özelliğini kullanan dokümanlarla test edin.
+:::
+
+### Değişmezin Kapsamadıkları
+
+Retrieval yetkilendirmesi, modelin yalnızca kullanıcının görebildiklerini görmesini garanti eder. Cevabın kullanıcıda kalmasını garanti etmez. Kullanıcının okumaya yetkili olduğu metin, modeli onu bir linke ya da tool call'a kodlamaya yönelten enjekte edilmiş bir talimatla yine de dışarı sızdırılabilir; EchoLeak (CVE-2025-32711, Haziran 2025'te Aim Security tarafından açıklandı ve Microsoft tarafından sunucu tarafında düzeltildi) Microsoft 365 Copilot'a karşı tam olarak böyle çalıştı ve retrieval kurbanın kendi yetkileri içinde işliyordu. Bu tehditler [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) ve [Veri Sızdırma ve Tool Kötüye Kullanımı](/ai-systems-architecture/tr/security/threats/exfiltration-tool-abuse/) sayfalarına aittir. Değişmez, kaynaktaki aşırı paylaşımı (oversharing) da düzeltmez. Yıllar önce tüm şirketle paylaşılmış bir tablo her zaman herkes tarafından okunabilirdi, ama neredeyse kimse onu bulamazdı; "maaş bantları nedir?" sorusunu cevaplayan bir retrieval sistemi onu tek soruda bulunur hâle getirir. Yetkilendirme kaynak yetkilerini hatalarıyla birlikte sadakatle yeniden üretir; bu yüzden kaynak sistemlerde bir yetki hijyeni incelemesi, kurumsal bir yaygınlaştırmanın sonraki adımı değil, ön koşuludur.
+
+## Tenant İzolasyon Modelleri: Silo, Bridge ve Pool
+
+Çok kiracılı (multi-tenant) yazılımlar üç izolasyon modeli kullanır ve bunlar vector store'lara doğrudan karşılık gelir. Silo modelinde her tenant'ın kendi index'i, collection'ı ya da cluster'ı vardır. Bridge modelinde tenant'lar bir cluster'ı paylaşır ama her birinin içinde kendi fiziksel bölümü (bir namespace, bir tenant shard'ı) vardır. Pool modelinde tenant'lar tek bir index'i paylaşır ve her kayıt, sorguların filtrelediği bir tenant kimliği taşır. Modeller tenant sınırının nerede uygulandığına göre ayrılır: altyapı yönlendirmesiyle, store'un her çağrıda zorunlu tuttuğu bir bölüm anahtarıyla ya da uygulamanın eklemeyi hatırlaması gereken bir koşulla (predicate).
+
+```mermaid
+quadrantChart
+    title Tenant isolation models by isolation strength and cost per tenant
+    x-axis Low cost per tenant --> High cost per tenant
+    y-axis Filter-based isolation --> Structural isolation
+    quadrant-1 Silo territory
+    quadrant-2 Efficient structural isolation
+    quadrant-3 Pooled and filtered
+    quadrant-4 Avoid
+    Cluster per tenant: [0.9, 0.95]
+    Collection per tenant: [0.68, 0.78]
+    Namespace or tenant shard: [0.3, 0.7]
+    Shared index with tenant filter: [0.1, 0.22]
+    Tiered pool plus dedicated shards: [0.25, 0.5]
+```
+*İzolasyon modellerinin niteliksel konumu. Bridge modeli sol üst çeyrekte yer alır, çünkü store bölüm anahtarı olmayan sorguları kendisi reddeder.*
+
+Sol üst çeyrek, çok kiracılı RAG platformlarının çoğunun başlaması gereken yerdir; çünkü düşük marjinal maliyeti uygulamanın unutamayacağı bir sınırla birleştirir. Tenant filtreli paylaşılan bir index (sol alt) en ucuz seçenektir ve tenant'lar arası işlemleri destekler; ama herhangi bir kod yolunda, bir admin aracı, bir eval script'i ya da yeni eklenmiş bir agent tool'u dahil, eksik tek bir koşul başka tenant'ların verisini döndürür. Tenant başına collection ya da cluster (sağ taraf), tenant'lar ayrı şifreleme anahtarı, veri yerleşimi (data residency), bağımsız ölçekleme ya da ayrımın sözleşmeyle kanıtlanmasını gerektirdiğinde haklı çıkar; tenant sayısı binlere ulaştığında ise zahmetli hâle gelir, çünkü her collection sabit bir bellek ve metadata yükü taşır.
+
+Vector store'lar bu modelleri farklı garantilerle uygular; bu yüzden seçim store'lar arasında taşınabilir değildir. Pinecone'un dokümantasyonu (Aralık 2026 itibarıyla) namespace'leri bir index içinde fiziksel olarak ayrı depolama olarak tanımlar, her okuma ve yazmanın tam olarak bir namespace'i hedeflediğini belirtir ve izolasyon katı bir gereksinim olduğunda metadata filtrelemesi yerine namespace'leri önerir; bir namespace'i silmek, tenant'ı sistemden çıkarma işlemidir. Weaviate'in multi-tenancy özelliği (varsayılan olarak kapalı) her tenant'ı kendi shard'ında saklar, her sorgu ve yazmada tenant adını zorunlu tutar ve pasif tenant'ların diske taşınmasına ya da bulut depolamaya boşaltılmasına izin verir (güncel dokümantasyonda ACTIVE, INACTIVE, OFFLOADED durumları). Qdrant'ın dokümantasyonu çoğu tenant için tek bir collection önerir; bu collection, her tenant'ın vektörlerinin bir arada tutulması için `is_tenant` ile işaretlenmiş (v1.11'den beri) bir payload alanıyla bölümlenir ve isteğe bağlı olarak `payload_m` ve `m: 0` ayarlanarak tenant başına HNSW graph'ları kurulur; v1.16'dan itibaren küçük tenant'ların ortak bir fallback shard'ı paylaştığı, büyüklerin ise kendilerine ayrılmış shard'lara terfi ettirildiği kademeli multi-tenancy'yi destekler. pgvector ile PostgreSQL, pool modelini row-level security politikalarıyla uygulayabilir; bu, tenant koşulunu uygulama kodundan veritabanı oturumuna taşır, bedeli ise sonraki bölümde anlatılan filtreleme davranışıdır.
+
+| Model | Örnek uygulamalar | Sınırı uygulayan | Tenant çıkarma ve silme | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Tenant başına cluster ya da index | Ayrılmış cluster, tenant başına Qdrant collection'ı | Yönlendirme ve kimlik bilgileri | Index'i silmek | Regüle tenant'lar, veri yerleşimi, tenant başına anahtar, az sayıda büyük tenant |
+| Namespace ya da tenant shard'ı | Pinecone namespace, Weaviate tenant, Qdrant ayrılmış shard | Store'un zorunlu tuttuğu bölüm anahtarı | Bölümü silmek | Çok sayıda tenant, katı izolasyon, tenant'lar arası arama yok |
+| Paylaşılan index, tenant filtresi | Qdrant `is_tenant` payload, row-level security ile pgvector | Her sorgudaki koşul | Filtreyle silme, ardından compaction ve yedeklerin süresinin dolması | Çok sayıda küçük tenant, tenant'lar arası özellik gerekli |
+| Kademeli pool | Qdrant kademeli multi-tenancy | Küçük tenant'lar için koşul, büyükler için bölüm | Karma | Uzun kuyruklu tenant boyutu dağılımı |
+
+Okuma yolundaki izolasyon sınırlardan yalnızca biridir. Index'ten türetilen tenant kapsamlı her artifact de bu sınıra ihtiyaç duyar: sorgu logları, trafikten kurulan eval setleri, semantic cache'ler, konuşma memory'si ve reranker ya da embedding cache'leri. [Zarf Şifreleme](https://gorkemsari.github.io/distributed-systems/tr/security/secrets-management/envelope-encryption/) sayfasındaki gibi bir anahtar şifreleme anahtarıyla sarılmış tenant başına şifreleme anahtarları ikinci bir sınır ekler ve tenant çıkarılırken crypto-shredding'e (anahtarı yok ederek veriyi okunamaz kılma) imkân verir; bu, segment'lerden ve yedeklerden fiziksel silmenin zaman aldığı pool modellerinde önemlidir. Veri katmanının ötesindeki etki alanı, örneğin gürültülü komşu kaynaklı latency, [Hücre Tabanlı Mimari](https://gorkemsari.github.io/distributed-systems/tr/resilience/multi-region-dr/cell-based-architecture/) sayfasının konusudur.
+
+:::note[Paylaşılan istatistikler zayıf bir tenant'lar arası kanaldır]
+Pool modelindeki bir lexical index'te inverse document frequency gibi corpus istatistikleri çoğu zaman tüm tenant'lar üzerinden hesaplanır; böylece bir tenant'ın dokümanları başka bir tenant'ın sonuç skorlarını kaydırır. Bu metin ifşa etmez, ama sıralamaların tenant'lar arasında bağımsız olmadığı anlamına gelir ve kararlı bir tenant nadir terimlerin varlığını yoklayabilir. Tenant başına istatistikler ya da bölümlenmiş lexical index'ler bu kanalı kapatır.
+:::
+
+## Index İçinde Doküman Düzeyinde Yetkiler
+
+Bir tenant'ın içinde yetkiler doküman başınadır ve bir tenant sınırından çok daha seçicidir. Bir tenant filtresi genellikle index'in büyük bir kısmını tutar; kurumsal bir corpus'ta bir kullanıcının ACL filtresi ise index'in yüzde birkaçını ya da çok daha azını tutabilir. Doküman düzeyindeki yetkilendirmeyi bir güvenlik problemi olduğu kadar bir retrieval kalitesi problemi de yapan şey bu seçiciliktir.
+
+### Filtreyi Aramadan Sonra Değil, Aramanın İçinde Uygulamak
+
+HNSW (hierarchical navigable small world graph'ları) gibi yaklaşık en yakın komşu index'leri index'in tamamını taramaz; boyutu genellikle `ef_search` adlı bir parametreyle belirlenen sınırlı bir aday listesini dolaşır ve bu adayların en iyilerini döndürür. Yetki filtresi bu dolaşmadan sonra uygulanırsa (post-filtering), yetkili sonuç sayısı kabaca aday listesi boyutu ile kullanıcının okuyabildiği index oranının çarpımı kadardır. Dolaşma sırasında uygulanırsa (pre-filtering ya da filtreli dolaşma), arama yetkisiz düğümleri atlar ve yeterli sayıda yetkili düğüm bulana kadar devam eder.
+
+```mermaid
+xychart-beta
+    title "Expected authorized results from 40 post-filtered candidates"
+    x-axis "Share of index the user may read (%)" [0.1, 1, 2, 5, 10, 25, 50]
+    y-axis "Authorized results" 0 --> 25
+    bar [0.04, 0.4, 0.8, 2, 4, 10, 20]
+    line [10, 10, 10, 10, 10, 10, 10]
+```
+*40 adaylı bir aramayı post-filtering ile süzmek. Çizgi top 10 isteğini gösterir; okunabilir pay %25'in altına düştüğünde post-filtering bu isteği ortalamada dolduramaz.*
+
+Çubuklar seçicilikle doğrusal olarak düşer ve hata sessizdir. Post-filtering yapılan bir arama on yerine tek yetkili chunk bulduğunda hata vermez; birini döndürür, model de zayıf kanıttan cevap üretir ya da cevap vermeyi reddeder. Kullanıcılar bunu "asistan dokümanlarımızı bilmiyor" diye yaşar; bu da ekipleri filtreyi genişletmeye ya da aday sayısını artırmaya iter ve bu tepkilerden ilki bir kalite hatasını bir güvenlik hatasına dönüştürür. Grafikteki 40 aday sayısı, pgvector'ün varsayılan `hnsw.ef_search` değerine (pgvector 0.8.x itibarıyla) karşılık gelir; pgvector dokümantasyonu yaklaşık index'lerde filtrelemenin index tarandıktan sonra uygulandığını belirtir.
+
+Gerçek sistemler bunu birbirinden belirgin biçimde farklı yollarla ele alır. pgvector 0.8.0 (Ekim 2024'te yayımlandı) iteratif index taramalarını ekledi: `hnsw.iterative_scan` değeri `relaxed_order` ya da `strict_order` olduğunda tarama, filtreyi geçen yeterli satır bulunana ya da `hnsw.max_scan_tuples` (varsayılan 20.000) sınırına ulaşılana kadar ilk aday listesinin ötesinde sürer. Bu, PostgreSQL'in taranan satırlar üzerinde filtre olarak değerlendirdiği row-level security koşullarını da kapsar. Elasticsearch dokümantasyonu (Aralık 2026 itibarıyla), kNN araması içindeki bir `filter` ile çevreleyen bir boolean sorgudaki filtreyi ayırır: ilki yaklaşık arama sırasında uygulanır ve `k` eşleşen dokümanın dönmesini sağlar, ikincisi sonradan uygulanır ve `k`'dan az sonuç döndürebilir. Qdrant payload filtrelerini graph dolaşması sırasında uygular ve tahmini filtre kardinalitesi küçük olduğunda payload index'i üzerinden tam mesafe hesabı yapan bir taramaya geçen bir sorgu planlayıcısını belgeler. Azure AI Search'ün yerleşik doküman düzeyi erişimi, `x-ms-query-source-authorization` header'ında geçirilen çağıranın Microsoft Entra token'ını index'e senkronize edilmiş yetki metadata'sına karşı değerlendirir; SharePoint ve ADLS Gen2 ACL filtrelemesi 2026-10-01 data-plane REST API ile genel kullanıma açıldı, Purview hassasiyet etiketi uygulaması ise hâlâ preview aşamasında (Aralık 2026 itibarıyla).
+
+```sql
+-- Pool model in PostgreSQL: tenant and ACL predicates enforced by the database.
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY chunk_read ON chunks FOR SELECT USING (
+  tenant_id = current_setting('app.tenant_id')
+  AND acl_allow && string_to_array(current_setting('app.principals'), ',')
+  AND NOT (acl_deny && string_to_array(current_setting('app.principals'), ','))
+);
+-- Keep scanning the HNSW index until enough rows pass the policy.
+SET hnsw.iterative_scan = relaxed_order;
+SET hnsw.max_scan_tuples = 20000;
+```
+
+Bu politika, tenant ve ACL koşulunun sorumluluğunu retrieval kodundan alıp veritabanına verir; uygulama iki oturum değişkenini kimliği doğrulanmış istekten ayarlar ve bir `WHERE` cümlesini unutan sorgu bile yalnızca izin verilen satırları görür. İki uyarı bunun kendiliğinden işlemesini engeller. Retrieval'ı çalıştıran rol tablonun sahibi olmamalı ve bypass yetkisini taşımamalıdır; çünkü tablo sahipleri ve superuser'lar varsayılan olarak row-level security'yi atlar. `relaxed_order` ise mesafe sırasından hafifçe sapmış sonuçlar döndürür; bir reranker sonuçları zaten yeniden sıralıyorsa bu kabul edilebilir.
+
+### Hesaplı Örnek: Seçicilik, Recall ve Yetki Geri Alma Maruziyeti
+
+Örnek olarak 18 milyon chunk'lık bir corpus üzerinde çalışan bir iç asistan, 50 yetkili aday isteyen bir reranker ve corpus'un %2'sini, yani 360.000 chunk'ı okuyabilen tipik bir çalışan varsayalım. 40 adaylı, post-filtering yapılan bir HNSW araması ortalamada 0,8 yetkili aday verir. 50 aday beklemek için aday listesinin 50 bölü 0,02, yani 2.500 girdi olması gerekir; bu, her istekte varsayılanın 60 katından geniş bir aramadır. 20.000 tuple tavanlı iteratif bir tarama, %2 seçicilikte yaklaşık 400 yetkili chunk bulacak kadar düğüm ziyaret eder ve reranker'ı rahatça doldurur.
+
+Şimdi corpus'un yalnızca %0,1'ini, yani 18.000 chunk'ı okuyabilen bir yükleniciyi ele alalım. Aynı 20.000 tuple tavanı artık yaklaşık 20 yetkili aday verir; bu, reranker'ın ihtiyaç duyduğu 50'den azdır ve iteratif tarama sınırında durur. Bu seçicilikte graph dolaşması yanlış araçtır: principal token'ları üzerindeki bir payload ya da B-tree index'iyle bulunan 18.000 izinli chunk üzerinde tam mesafe hesabı hem eksiksiz hem ucuzdur. Stratejiyi tahmini filtre kardinalitesine göre seçen bir planlayıcının önemi ve çok dar erişimli kullanıcıların çoğu zaman kendi bölümlerini haklı çıkarması bundandır.
+
+Güncelliğin de kendi aritmetiği vardır. Corpus genelinde günde 1.500 yetki geri alma olduğunu varsayalım. Gecelik toplu senkronizasyonla bir geri alma, index'e yansımadan önce ortalama yaklaşık 12 saat bekler; dolayısıyla sistem günde yaklaşık 1.500 çarpı 12, yani 18.000 doküman-saatlik bayat erişim taşır. Yetki değişikliklerini 99. yüzdelikte beş dakika içinde uygulayan olay güdümlü bir senkronizasyon bunu yaklaşık 1.500 çarpı 5 bölü 60, yani 125 doküman-saat ile sınırlar. Nihai context kümesinin sorgu anında kaynağa karşı kontrol edilmesi kalan pencereyi yetkilendirme servisinin kendi tutarlılık gecikmesine indirir. Her adımın bir bedeli vardır: olay güdümlü yol her kaynak sistemden değişiklik bildirimi gerektirir; sorgu anı kontrolü ise her isteğe bir toplu yetkilendirme çağrısı ekler (örneğin saniyede 30 isteklik bir tepe yükte saniyede 30 çağrı; her biri nihai chunk'ların arkasındaki 5 ila 10 dokümanı kapsar).
+
+### Yetki Geri Alma ve Geç Bağlama
+
+Erken bağlama "son senkronizasyonda yetkiler ne diyordu" sorusunu cevaplar. Geç bağlama (late binding) ise sorgu anında doğruluk kaynağına sorar. İkisi iyi birleşir: erken bağlanmış metadata, recall'u korumak için aramayı muhtemelen izinli chunk'lara daraltır; küçük nihai küme üzerindeki geç bağlanmış bir kontrol de senkronizasyonun henüz yetişemediği her şeyi yakalar. Kontrol servisinin tasarımı önemlidir. Google'ın Zanzibar makalesi, "new enemy" problemi dediği hatayı anlatır: bir yetkilendirme kontrolü, koruduğu içerikten daha eski bir yetki durumuna karşı değerlendirilir ve doküman değişmeden önce dokümandan çıkarılmış bir kullanıcı yeni sürümü yine de görebilir. Zanzibar bunu, bir kontrolün en az ne kadar güncel olması gerektiğini kaydeden tutarlılık token'larıyla çözer; ona göre modellenmiş SpiceDB ve OpenFGA gibi açık kaynak sistemler benzer tutarlılık seçenekleri sunar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Admin
+    participant S as Source system
+    participant Z as Authz service
+    participant P as Permission sync
+    participant X as Vector index
+    participant R as Retrieval service
+    A->>S: remove Bob from Q3-forecast
+    S->>Z: tuple deleted, new snapshot token
+    S-->>P: change notification queued
+    Note over P,X: sync lag, index still lists group:bob
+    R->>X: search with Bob's principal tokens
+    X-->>R: 50 candidates incl. Q3-forecast chunks
+    R->>Z: batch check 8 source docs at latest snapshot
+    Z-->>R: Q3-forecast denied, 7 allowed
+    R->>R: drop denied chunks, backfill from candidates
+    P->>X: update ACL metadata for Q3-forecast
+```
+*Geç bağlanmış kontrol ile erken bağlama. 3. ve 10. adımlar arasında index bayattır; 7. ve 8. adımlardaki kontrol bayat yetkiyi context'in dışında tutar.*
+
+3. ve 10. adımlar arasındaki pencere her erken bağlamalı tasarımda vardır; tek soru, onu bir şeyin kapsayıp kapsamadığıdır. 7. adımdaki kontrol chunk'lara değil kaynak dokümanlara karşı yapılır, çünkü yetkiler dokümanlara aittir; toplu yapılır, çünkü chunk başına çağrılar latency'yi katlar; önbellekteki bir anlık görüntü yerine en güncel anlık görüntüyü ister, çünkü önbelleğe alınmış bir karar ortadan kaldırması gereken gecikmeyi geri getirir. 9. adım kalite sonucudur: çıkarılan chunk'lar aday listesinde boşluk bırakır, dolayısıyla retriever boşlukları doldurmaya yetecek kadar fazla aday çekmelidir. Kontrol servisi erişilemez durumdaysa retriever doğrulayamadığı dokümanlar için kapalı hataya düşmelidir; bu, bir yetkilendirme kesintisini sızıntıya değil kalite kesintisine dönüştürür. Her kaynak bunu desteklemez. Örneğin Azure AI Search dokümantasyonu, yetki yenilemesinin anında geri alma ya da corpus genelinde bir güncellik garantisi sağlamadığını ve yalnızca ACL değişikliklerinin, yeniden senkronizasyon tetiklenmedikçe, ADLS için kabaca günlük bir otomatik yenilemeyle alındığını belirtir (Aralık 2026 itibarıyla); daha hızlı geri alma gereken bir platformun kendi kontrolünü eklemesi gerekir.
+
+Erken bağlanmış metadata için olay güdümlü senkronizasyon bir change data capture problemidir: her kaynaktan yetki değişikliği olaylarına abone olmak, bunları chunk metadata'sına idempotent biçimde uygulamak ve kaynak başına gecikmeyi izlemek. Genel mekanizma [Değişiklik Verisi Yakalama (CDC)](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) sayfasındadır; buraya özgü olan, yetki değişiklikleriyle içerik değişikliklerinin doğru sırada uygulanması gerektiğidir. İçeriği güncellenmiş ve ACL'i daraltılmış bir doküman, kısa bir süre için bile yeni içerik ve eski ACL ile yeniden index'lenmemelidir. Önce ACL güncellemesini yazmak ya da ikisini tek bir atomik upsert'te yazmak bu boşluğu kapatır. Daha geniş güncelleme pipeline'ı [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasının konusudur.
+
+### Bir Chunk'tan Türetilen Her Şey Onun ACL'ini Devralır
+
+Bir retrieval sistemi hiçbir kaynakta bulunmayan metinler üretir: özetler, graph community raporları, çıkarılmış entity'ler, önbelleğe alınmış cevaplar, konuşma memory'si ve embedding'lerin kendisi. Her biri kaynak dokümanlardan türetilir ve onların yetkilerinin kesişimiyle okunabilir; her biri de chunk düzeyindeki filtrenin korumadığı bir yerde saklanır.
+
+En yaygın sızıntı semantic cache'lerdir. Soru benzerliğine göre anahtarlanan bir cache, bir kullanıcı için üretilmiş cevabı benzer bir soru soran başka bir kullanıcıya döndürür; ilk kullanıcının cevabı ikincinin okuyamayacağı dokümanlardan beslendiyse cache retrieval yetkilendirmesini tamamen atlamış olur. Cache anahtarı yetki kapsamını, tipik olarak tenant'ı ve principal token kümesinin bir hash'ini içermeli ya da cache yalnızca kapsamındaki herkesin okuyabildiği dokümanlardan üretilmiş cevaplarla sınırlanmalıdır; cache tasarımının kendisi [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasında ele alınır. Konuşma memory'si ve uzun süreli agent memory'si aynı yapıdadır: kısıtlı bir dokümandan memory'ye yazılan bir bilgi, o memory'yi yükleyen sonraki her oturum tarafından okunabilir hâle gelir; bu, [Agent State ve Memory Yönetimi](/ai-systems-architecture/tr/agents/agent-patterns/state-and-memory/) sayfasında tartışılır. Graph RAG community raporları birçok dokümanı tek bir artifact'te birleştirir; [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasının graph'ı yetki kapsamına göre bölümlemeyi önermesinin nedeni budur.
+
+Embedding'ler anonimleştirilmiş metin değildir. Morris ve arkadaşları (EMNLP 2023), iteratif bir tersine çevirme (inversion) yöntemiyle 32 token'lık girdilerin %92'sini embedding'lerinden birebir geri elde etti ve klinik notların embedding'lerinden tam isimleri çıkardı. Dolayısıyla bir vector store, corpus ile aynı hassasiyette veri tutar; kaynak dokümanlarla aynı erişim kontrollerine, şifrelemeye, veri yerleşimine ve silme işlemlerine ihtiyaç duyar ve opak bir veriymiş gibi analitiğe aktarılmamalı ya da üçüncü taraflarla paylaşılmamalıdır. OWASP Top 10 for LLM Applications (2025 sürümü) bu sorunları LLM08, Vector and Embedding Weaknesses başlığı altında bir arada listeler ve yetkisiz erişimi, paylaşılan vector veritabanlarında bağlamlar arası sızıntıları ve embedding inversion'ı adlandırır.
+
+:::danger[Dokümanı silmek ondan türetileni silmez]
+Bir dokümanı index'ten silmek onun chunk'larını kaldırır. Onu alıntılayan önbellekteki cevapları, ondan kurulan özetleri ve graph raporlarını, ondan çıkarılan memory kayıtlarını ya da onu trafikten yakalamış eval setlerini kaldırmaz. Bir yetki geri alma ya da silme talebi ancak o dokümana bağlı her türetilmiş depo geçersiz kılındığında ya da yeniden kurulduğunda tamamlanmış olur. Bunun bir arama değil bir sorgu olması için her türetilmiş artifact'e kaynak doküman soy bilgisini (lineage) kaydedin; yükümlülükler [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasındadır.
+:::
+
+## Hata Türleri ve Operasyon
+
+Retrieval'daki yetkilendirme hataları nadiren hata üretir. Sızan bir chunk iyi bir cevap gibi, eksik bir chunk ise zayıf bir cevap gibi görünür. Bu yüzden tespit, bunun için tasarlanmış telemetriye bağlıdır: her retrieval span'i tenant'ı, principal token kümesinin hash'ini, filtre sürümünü, dönen chunk ve kaynak doküman kimliklerini, kullanılan yetki anlık görüntüsünü ya da senkronizasyon watermark'ını ve geç kontrolün bir şey çıkarıp çıkarmadığını kaydetmelidir. Bu alanlarla çevrimdışı bir değişmez denetleyicisi trace'lerden örnek alıp dönen her dokümanı kaynak sistemin güncel yetkilerine karşı yeniden değerlendirebilir; bu, sızıntı oranının tek doğrudan ölçümüdür.
+
+```mermaid
+timeline
+    title Illustrative incident, revocation lag after a reorganization
+    Mon 0900 : HR moves 40 people out of the M&A group
+             : Identity provider updates group membership
+    Mon 0915 : Group sync job fails on a schema change, no alert
+    Mon 1400 : A moved employee asks about the acquisition
+             : Retrieval still resolves the old group, returns deal memo chunks
+    Tue 1000 : Invariant checker samples the trace, flags denied documents
+    Tue 1030 : Group sync fixed, late-bound check enabled for the M&A label
+    Tue 1200 : Disclosure review of 312 affected retrievals
+```
+*Örnek amaçlı bir olay zaman çizelgesi. Doküman ACL'leri baştan sona doğruydu; bayat girdi, gecikme alarmı olmayan ikinci bir senkronizasyon yolu olan grup üyeliğiydi.*
+
+Zaman çizelgesi, yetki güncelliğinin index başına değil senkronizasyon yolu başına izlenmesi gerektiğini gösterir. Doküman ACL'leri M&A grubunu doğru adlandırıyordu; bayat olan, çalışandan o gruba olan eşlemeydi ve filter compiler bunu sessizce başarısız olan bir işin doldurduğu bir önbellekten okuyordu. Grup üyeliği için, son başarılı çalışma üzerinde anlaşılmış geri alma sınırından eskiyse alarm veren bir senkronizasyon gecikmesi metriği bunu bir saat içinde yakalardı. Değişmez denetleyicisi ertesi gün yakaladı; bu da hasarı sınırladı ve ifşa incelemesi için gereken etkilenen retrieval listesini üretti.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Eksik tenant ya da ACL filtresi | Yeni kod yolu, admin aracı, eval script'i, agent tool'u | Cevaplarda başka tenant'ların ya da kısıtlı içerik | Diğer tenant'lardan yoklanan tenant başına canary dokümanlar; filtre sürümü olmayan span'ler | Store'da bölüm anahtarı ya da satır düzeyi denetim; retrieval yalnızca tek bir filtreli istemci üzerinden |
+| Açık hataya düşen yetki eşlemesi | Desteklenmeyen ACL türü, ingestion hatası | Tüm tenant'a görünen dokümanlar | Boş ACL'li chunk sayısı; kaynak başına eşleme hata oranı | Hatada deny-all; yetki özelliği başına eşleme testleri |
+| Geri alma gecikmesi | Toplu senkronizasyon aralığı, kaçırılan değişiklik olayları | Yetkisi alınan kullanıcılar dokümanı hâlâ çekiyor | Kaynak başına senkronizasyon watermark yaşı; değişmez denetleyicisi retleri | Olay güdümlü senkronizasyon; hassas etiketler için geç bağlanmış kontrol |
+| Bayat grup genişletmesi | Grup senkronizasyonu hatası, önbellekteki üyelikler | Taşınan kullanıcılar eski erişimini koruyor | Grup senkronizasyonu yaşı; üyelik önbelleği yaşı | Sorgu anında grup çözümleme; grup senkronizasyonunda gecikme alarmı |
+| Post-filter recall çöküşü | Post-filtering ile seçici ACL'ler | Dar erişimli kullanıcılar için zayıf cevaplar, filtreyi genişletme baskısı | Kullanıcı grubuna göre sorgu başına yetkili sonuç | Filtreli dolaşma, iteratif taramalar, küçük kümeler için tam arama |
+| Filtre enjeksiyonu | Model ya da tool argümanı tenant veya principal alanlarını belirliyor | Agent kullanıcının kapsamı dışından retrieval yapıyor | Span'lerdeki filtrenin kimlikten türetilen filtreden farklı olması | Filtre yalnızca kimlikten derlenir; modelin verdiği kapsam reddedilir |
+| Türetilmiş artifact sızıntısı | Kapsamsız cache, özet, memory ya da graph raporu | Benzer soru başka kullanıcının içeriğini döndürüyor | Principal kapsamları arasında cache hit'leri; artifact'lerin lineage denetimi | Kapsamla anahtarlanmış cache'ler; kapsam başına türetilmiş artifact'ler; lineage tabanlı geçersiz kılma |
+| Tekilleştirmede ACL birleşmesi | Farklı ACL'li dokümanlarda birebir aynı chunk'lar | Chunk en serbest kaynak üzerinden okunabiliyor | Birden çok kaynaklı ve ACL'leri farklı chunk'lar | Kaynak başına ACL'i tutmak, birleştirilmiş birimler için kesişim almak |
+
+Canary dokümanlar en ucuz sürekli testtir. Her tenant'a (ve tenant'ların içindeki birkaç kısıtlı kapsama) benzersiz, anlamsız bir token içeren bir doküman yerleştirin ve bu token'lar için, onları görmemesi gereken principal'lar adına zamanlanmış yoklama sorguları çalıştırın. Bir canary'yi çeken yoklama, bilinen bir yolda doğrulanmış bir sızıntıdır; yoklamalar sürekli çalıştığı için bir deployment'ın getirdiği gerilemeleri dakikalar içinde yakalar. Yoklamalar filtreyi test eder; değişmez denetleyicisi ise bayat metadata dahil veriyi test eder. İkisi de gereklidir ve ikisi de [CI/CD'de Eval: Regression Suite'leri ve Quality Gate'ler](/ai-systems-architecture/tr/evaluation/evals-in-delivery/evals-in-cicd/) sayfasında anlatılan eval suite'lerinin yanında, release pipeline'ında engelleyici kontroller olarak yer almalıdır.
+
+Kalite tarafındaki ölçüm de aynı derecede önemlidir. Sorgu başına yetkili sonuç sayısını ve cevap kalitesini erişim gruplarına göre izleyin; çünkü ortalama recall'u koruyan bir değişiklik dar erişimli kullanıcılar için onu çökertebilir. Geç bağlanmış bir kontrol etkinleştirildiğinde, chunk'ları ne sıklıkla çıkardığını izleyin: artan bir çıkarma oranı erken bağlanmış metadata'nın kaydığını gösterir; aylarca sıfır kalan bir çıkarma oranı ise kontrolün en güncel anlık görüntüye bağlanmadığı anlamına gelebilir.
+
+:::tip[Yetki anlık görüntüsünü kanıt kümesiyle birlikte loglayın]
+Her cevap için hangi dokümanların çekildiğini ve hangi yetki durumunun (senkronizasyon watermark'ı ya da yetkilendirme anlık görüntü token'ı) bunlara izin verdiğini kaydedin. Haftalar sonra bir ifşa sorusu geldiğinde bu, erişimin o anda doğru olduğunu kanıtlamak ile onu tahminlerden yeniden kurmak arasındaki farktır.
+:::
+
+## Bir Denetim Tasarımı Seçmek
+
+Karar birbirinden bağımsız iki parçadan oluşur: tenant'ların nasıl ayrıldığı ve bir tenant içindeki doküman yetkilerinin nasıl uygulanıp güncel tutulduğu.
+
+Tenant'lar için, tenant'lar ayrı müşterilerse ve hiçbir ürün özelliği tenant'lar arası arama gerektirmiyorsa store'un her çağrıda kendisinin zorunlu tuttuğu bir bölümü (namespace'ler, tenant shard'ları ya da tenant başına collection) kullanın. Sözleşmeler, veri yerleşimi ya da regülatörler kanıtlanabilir bir ayrım istediğinde tenant başına ayrılmış bir collection, cluster ya da anahtar kullanın ve tenant başına yükü kabul edin. Tenant koşullu paylaşılan bir index'i yalnızca tenant sayısı küçük corpus'larla on binlere ulaştığında ya da tenant'lar arası özellikler gerçek olduğunda kullanın; o durumda da koşulu her çağıranda bir alışkanlık olarak değil, uygulamanın altında uygulayın (row-level security, tenant olmadan çağrılamayan tek bir retrieval istemcisi ya da store düzeyinde bir bölüm anahtarı).
+
+Doküman yetkileri için, kaynak yetkileri tenant'tan daha ince taneli olduğunda erken bağlanmış ACL metadata'sı ile filtreli dolaşmayı temel çizgi olarak kullanın. Kurumun geri alma beklentisi toplu senkronizasyon aralığından kısaysa, ki çoğu kurumda öyledir, olay güdümlü yetki senkronizasyonu ekleyin. Bir geri almanın hemen etkili olması gereken içerik sınıfları (hukuki saklama yükümlülükleri, M&A, İK, regüle müşteri verisi) için nihai context kümesine geç bağlanmış bir kontrol ekleyin ve fazladan aday çekme miktarını kontrolün reranker'ı aç bırakmayacağı şekilde boyutlandırın. Büyük bir corpus için yalnızca geç bağlamaya güvenmeyin: sorgu başına binlerce adayı bir kaynak sisteme karşı kontrol etmek yavaştır ve harici bir kontrolle post-filtering, recall çöküşünü daha yüksek maliyetle yeniden üretir.
+
+Corpus, asistana erişebilen herkese gerçekten açıksa (herkese açık dokümantasyon, yayımlanmış politikalar) doküman düzeyinde yetkilendirme kurmayın; bir tenant sınırı ve bir içerik incelemesi yeterlidir ve hiç kullanılmayan bir ACL pipeline'ı zamanla çürür. Yetkileri sadakatle eşlenemeyen bir kaynağı index'lemeyin; eşleme var olana kadar onu dışarıda bırakın, çünkü yaklaşık yetkilerle index'lenmiş bir kaynak hiç index'lenmemiş olandan kötüdür. Yukarıdakilerin hiçbirinin yerine prompt'ta ya da bir çıktı filtresinde yetkilendirme yapmaya çalışmayın.
+
+Komşu konularla sınırları belirtmekte fayda var. Yetkilendirme modelleri (RBAC, ABAC, ilişki tabanlı erişim) geneldir ve [RBAC ve ABAC](https://gorkemsari.github.io/distributed-systems/tr/security/authentication-authorization/rbac-vs-abac/) sayfasında karşılaştırılır; bu sayfa, kaynakların kullandığı model hangisi olursa olsun onu bir arama index'i içinde uygulamakla ilgilidir. Bir agent'ın tool'larla neler yapabileceği [Agent Kimliği ve Delegated Authorization](/ai-systems-architecture/tr/security/defenses/agent-authorization/) sayfasının konusudur. Saldırganın yazdığı içeriği corpus'un dışında tutmak [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasındadır. Kişisel veriyi index'lenmeden ya da loglanmadan önce maskelemek [PII ve Hassas Veri: Masking, Tokenization, Redaction](/ai-systems-architecture/tr/security/defenses/pii-handling/) sayfasındadır. Bu kontrolleri birleştiren uçtan uca kurumsal bir tasarım [Referans Mimari: Kurumsal RAG Asistanı](/ai-systems-architecture/tr/reference/reference-architectures/enterprise-rag/) sayfasındadır.
+
+## İleri Okuma
+
+- Ruoming Pang et al., *Zanzibar: Google's Consistent, Global Authorization System*, USENIX ATC, 2019.
+- John X. Morris, Volodymyr Kuleshov, Vitaly Shmatikov, and Alexander M. Rush, *Text Embeddings Reveal (Almost) As Much As Text*, EMNLP, 2023.
+- OWASP, *LLM08:2025 Vector and Embedding Weaknesses*, OWASP Top 10 for LLM Applications, 2025.
+- Microsoft, *Document-level access control in Azure AI Search*, Azure AI Search documentation.
+- Qdrant, *Configure Multitenancy*, Qdrant documentation; Pinecone, *Implement multitenancy*, Pinecone documentation.
+- pgvector, *Iterative Index Scans* and *Filtering*, pgvector README (0.8.0 and later).

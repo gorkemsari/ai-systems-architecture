@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Fri, 18 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sat, 19 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Retrieval&#x27;da Yetkilendirme ve Tenant İzolasyonu</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/</link>
+      <guid isPermaLink="false">retrieval/rag-architecture/retrieval-authorization#2026-12-19</guid>
+      <pubDate>Sat, 19 Dec 2026 06:00:00 +0000</pubDate>
+      <description>RAG retrieval&#x27;ını çağıranın yetkileri içinde tutmak; tenant bölümleme, index&#x27;te ACL filtreleri, yetki geri alma gecikmesi ve türetilmiş veri sızıntıları.</description>
+    </item>
     <item>
       <title>RAG Mimari Desenleri: Naive&#x27;den Agentic ve Graph RAG&#x27;e</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/</link>
