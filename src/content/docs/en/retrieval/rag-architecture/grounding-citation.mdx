@@ -1,3 +1,275 @@
 ---
 title: Grounding and Citation
+description: How to bind each claim in a RAG answer to a verifiable evidence span, resolve and check citations in code, and measure support, faithfulness, and abstention.
+lastUpdated: 2026-12-20
 ---
+
+Grounding is the property that every factual claim in an answer is supported by evidence the system supplied to the model for that request, rather than by whatever the model's weights happen to encode. A citation is the machine-readable link that makes the property checkable: a pointer from a span of the answer to a span of a specific version of a specific source. Retrieval puts evidence in the context window; grounding and citation are what let a reader, an auditor, or a verifier in code confirm that the answer actually rests on it. The pipeline that gets the evidence there is covered in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/); this page starts at the moment the evidence is in the context and ends when each claim of the answer has been resolved, checked, and either shown, removed, or replaced by a refusal.
+
+The problem is that a fluent answer with bracketed numbers looks grounded whether or not it is. Liu, Zhang, and Liang audited four generative search engines in 2023 (Bing Chat, NeevaAI, perplexity.ai, and YouChat) and found that, on average, only 51.5% of generated sentences were fully supported by their citations and 74.5% of citations supported the sentence they were attached to. Gao and colleagues' ALCE benchmark (EMNLP 2023) found that even the best models of the time lacked complete citation support about half the time on ELI5 questions. Both studies predate current models, and the numbers should not be read as today's rates; what they establish is that a citation produced by the same probabilistic component that produced the claim is not evidence that the claim is supported. Without a separate check, a RAG system ships answers whose citations decorate rather than prove, and the decoration lowers the reader's guard exactly where it should be highest.
+
+The core trade-off is between assurance and coverage. Each control that raises the probability that a shown claim is supported (finer-grained citations, a verifier that checks every claim, a policy that removes or refuses unsupported content) also removes some correct content, adds latency after generation, and turns a streamed answer into a buffered one. A system can be tuned to show almost nothing unsupported by showing much less, and the right point on that curve depends on what a wrong claim costs in the domain. A second trade-off runs underneath: the guarantees that are cheap to enforce mechanically (the citation points at a real span) are the weak ones, and the guarantee that matters (the span supports the claim) can only be estimated, never proven.
+
+```mermaid
+flowchart LR
+    R["Retrieved chunks"] --> P["Evidence packager: ids, versions, offsets"]
+    P --> G["Generator with citation instructions or native citations"]
+    G --> X["Claim extractor: split answer into claims"]
+    X --> RS["Resolver: map each citation to a stored span"]
+    RS --> V["Support verifier: does the span entail the claim"]
+    V --> PO["Policy: show, flag, strip, regenerate, abstain"]
+    PO --> U["Rendered answer with source links"]
+    PO --> A["Audit record: claim, span, verdict, versions"]
+```
+*The grounding pipeline after retrieval. Generation is the only probabilistic stage that the answer depends on; resolution is deterministic, verification is a second probabilistic stage with its own error rates.*
+
+The diagram separates three responsibilities that most implementations merge. The packager decides what can be cited and how precisely, before the model runs. The generator emits claims and pointers, and nothing it emits is trusted. The resolver, verifier, and policy run after generation, in code the system owns, and they are the reason the rendered answer can carry a stronger guarantee than the model's output does. The audit record at the bottom is not optional in a regulated setting: it is the only artifact that lets anyone reconstruct, months later, which version of which document a given sentence was based on.
+
+## What a Citation Can and Cannot Guarantee
+
+Three properties are commonly called "grounded", and they differ in what can be enforced. Keeping them apart is the first design decision, because each needs a different mechanism and a different metric.
+
+The first is pointer validity: the citation refers to a source that was in this request's context, and the cited span exists in that source. This is fully decidable in code. A citation to a source identifier that was never supplied, or a quoted passage that does not occur in the cited document, is a fabrication that a resolver can detect with certainty. Anthropic's Citations feature states this property for its API: because the API parses citations and extracts the cited text itself, citations are guaranteed to contain valid pointers to the provided documents (per its documentation as of December 2026). That guarantee is real and useful, and it says nothing about whether the cited sentence supports the claim it is attached to.
+
+The second is support: the cited span, read on its own, entails the claim. Rashkin and colleagues formalized this as Attributable to Identified Sources (AIS, *Computational Linguistics*, 2023): a statement is attributable if a generic reader, shown only the source, would agree that "according to the source, the statement is true". Support is a semantic judgment. It can be estimated by a natural language inference (NLI) model, which classifies whether a premise entails a hypothesis, by an LLM acting as a judge, or by a human annotator, and each of these has false positives and false negatives. No implementation guarantees support; the best a system can state is a measured unsupported-claim rate with a confidence interval.
+
+The third is faithfulness: the cited evidence is what actually caused the model to produce the claim. A model can produce a claim from its parametric memory and then attach a citation to a passage that happens to agree. Wallat, Heuss, de Rijke, and Anand call this post-rationalization and report that up to 57% of citations in the attributed answers they studied lacked faithfulness (arXiv preprint, December 2024). An answer can be correct, every citation can support its claim, and the answer can still not be grounded in the causal sense. The distinction matters when the passage and the model's prior agree today and diverge tomorrow, for example after the policy document is updated and the model's training data is not.
+
+| Property | Question it answers | Enforceable how | Residual risk |
+|---|---|---|---|
+| Pointer validity | Does the citation point at a real span in the supplied evidence? | Deterministic resolver; provider-native citations | None for the pointer itself; says nothing about support |
+| Support | Does the cited span entail the claim? | Estimated by NLI model, LLM judge, or human review | Verifier error rates; partial support counted as full |
+| Faithfulness | Did the evidence cause the claim? | Not observable per request; estimated offline by counterfactual tests | Post-rationalized citations that pass support checks |
+| Correctness | Is the claim true in the world? | Not this page's mechanism; a correct source makes support imply correctness | Wrong, stale, or poisoned sources make supported claims false |
+
+The last row is the boundary that matters most for scoping. Grounding transfers the truth of an answer to the truth of its sources. If the retrieved document is out of date, wrong, or written by an attacker, a perfectly grounded answer is perfectly wrong, and the citation makes it more persuasive. Source quality belongs to ingestion and freshness, covered in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/), and to the poisoning threat model in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). Grounding against unsupplied knowledge, verification of answers that have no retrieval step, and abstention as a general technique are owned by [Hallucination Mitigation](/ai-systems-architecture/en/reliability/output-reliability/hallucination-mitigation/).
+
+:::caution[A valid pointer is not a supporting pointer]
+Provider-native citations and a resolver remove fabricated sources and invented quotes. They do not remove misattribution, where a real sentence from a real document is attached to a claim it does not support. Treat "every citation resolves" as a precondition for verification, never as the verification itself.
+:::
+
+## From Evidence Packaging to Verified Claims
+
+The pipeline has five stages, and the precision of the final guarantee is set by the weakest of them. A sentence-level verifier cannot help if the citations only identify whole files, and a precise citation is worthless if the cited text was re-ingested since and the offsets now point elsewhere.
+
+### Packaging Evidence So It Can Be Cited
+
+Each piece of evidence enters the context with an identifier the model can reproduce and the system can resolve. The identifier has to be short, because the model emits it once per citation and long opaque identifiers are copied with errors; it also has to map, outside the model, to a fully qualified reference: source document, document version or content hash, and the character or byte range of the chunk within that version. A common shape is a per-request alias such as `S1` to `S12`, assigned by the packager in rank order, with a server-side table from alias to the full reference. The model never sees the full reference, so it cannot fabricate one, and a citation to `S13` in a request that supplied twelve sources is caught by a dictionary lookup.
+
+Granularity is chosen here. Citing a chunk tells the reader which 500-token passage to read; citing a sentence tells them which line. Finer granularity makes verification cheaper and more accurate, because the verifier compares the claim to a short premise instead of a long one, and makes the rendered citation more useful. It also lengthens the context, since sentence-level citability requires sentence boundaries to be marked or computed, and it raises the chance that a claim drawing on three adjacent sentences is cited to only one. Chunk boundaries themselves are set by the ingestion pipeline, covered in [Chunking Strategies](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/); the packager can only subdivide them.
+
+Where the evidence sits in the prompt follows the layering rules in [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/): retrieved text is untrusted data, wrapped with its alias, separated from instructions, and never allowed to redefine the citation format. Ordering follows [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), which also explains why a correct passage buried mid-context is cited less often than an adjacent distractor.
+
+### Three Ways to Produce Citations
+
+Prompted citations ask the model, in the instructions, to append source markers such as `[S3]` after each claim, and parse them from the text. This works with any model and keeps the output format under the system's control. Its weakness is that markers are ordinary tokens: they can be omitted, placed after the wrong sentence, or invented, and the parser must tolerate formatting drift across model versions. A stricter variant asks the model to quote the supporting text verbatim before or after each claim; a resolver can then check the quote by substring match against the cited source, which converts part of the support question into an exact string check, at the cost of output tokens for every quote.
+
+Provider-native citations move pointer production into the API. Implementations differ in granularity and in what they return, and the differences decide how much of the resolver the system still needs (all details as of December 2026):
+
+- Anthropic's Citations feature is enabled per document with `citations.enabled`, and a request cannot mix documents with and without it. Plain-text documents and PDFs are chunked into sentences by the API; custom content documents use the caller's content blocks as the citable units with no further chunking. Responses interleave text blocks with citation objects of type `char_location` (0-indexed character ranges), `page_location` (1-indexed pages), or `content_block_location` (block indices), each with a `cited_text` field that does not count toward output tokens. The documentation states that citations cannot be combined with structured outputs: the request is rejected with a 400 error.
+- OpenAI's file search tool returns `file_citation` annotations on the output text, each with an index into the text, a `file_id`, and a filename. The annotation identifies a file, not a passage; retrieving the chunks that were searched requires requesting `file_search_call.results` explicitly, and mapping a claim to a passage is then the caller's job.
+- Google's Gemini grounding with Google Search (Vertex AI reference, retrieved December 2026) returns `groundingMetadata` with `groundingChunks` (the sources) and `groundingSupports`, each linking a `segment` of the response to indices of the chunks that support it. Segment offsets are measured in bytes, not characters, and the per-chunk `confidenceScores` list is documented as empty for Gemini 2.5 and later. The Gemini Developer API's newer Interactions surface returns `url_citation` annotations with start and end indices instead.
+
+Post-hoc attribution decouples the two jobs: the model writes an answer, and a separate step finds supporting evidence for each claim, either by searching the supplied context with the claim as a query or by running a retrieval pass over the corpus. RARR (Gao and colleagues, ACL 2023) extends this to revision, editing claims that no retrieved evidence supports. Post-hoc attribution can cite any model's output and can use a stronger retriever than the generator saw, but it is the purest form of post-rationalization: the citation is, by construction, found after the claim, so it can never establish faithfulness, only support.
+
+### Resolution and Verification
+
+The resolver is deterministic and runs first. It splits the answer into claims, typically sentences or clauses that make a factual assertion, and for each claim collects its citations. Each citation is mapped through the alias table to a stored span; a citation that does not resolve is marked fabricated, a quote that is not a substring of its cited span is marked misquoted, and a factual claim with no citation is marked uncited. Claim splitting is the subtle part: a sentence such as "The fee is waived for accounts opened before 2024 and for students" contains two claims that may be supported by different sources, and a verifier that checks the whole sentence against one source will mark it partially supported or, worse, supported.
+
+The verifier then judges each resolved (claim, cited spans) pair. ALCE's definitions are the standard starting point. Citation recall, per claim, is 1 if the claim has at least one citation and an NLI model judges that the concatenation of its cited passages entails it, and 0 otherwise. Citation precision, per citation, penalizes a citation that is irrelevant: one that cannot support the claim on its own and whose removal does not hurt the support given by the remaining citations. ALCE used TRUE, a T5-11B model fine-tuned on NLI datasets, as the judge, and its authors note that the NLI model cannot detect partial support, which lowers measured precision relative to human judgment. In production the verifier is either a dedicated NLI or groundedness model, small enough to self-host and fast per pair, or an LLM judge prompted with the claim and the spans, more flexible on paraphrase and numbers and much slower. The calibration of LLM judges is its own topic, covered in [LLM-as-Judge](/ai-systems-architecture/en/evaluation/measuring-quality/llm-as-judge/).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Orchestrator
+    participant G as Generator
+    participant R as Resolver
+    participant V as Verifier
+    participant L as Audit log
+    O->>G: question plus evidence S1..S8 with aliases
+    G-->>O: answer text with markers or native citations
+    O->>R: claims and citations
+    R->>R: alias lookup, quote substring check
+    R-->>O: claim 3 cites S11, not supplied, fabricated
+    O->>V: claims 1, 2, 4, 5 with resolved spans
+    V-->>O: 1, 2, 4 supported, 5 not supported
+    alt unsupported share below threshold
+        O->>O: strip claims 3 and 5, mark answer partial
+    else above threshold
+        O->>G: regenerate once with feedback on claims 3 and 5
+        G-->>O: revised answer
+        O->>R: resolve revised claims
+    end
+    O->>L: claims, spans, versions, verdicts, verifier version
+```
+*One request through resolution and verification. The fabricated citation in step 5 is caught deterministically; the unsupported claim in step 7 is caught probabilistically.*
+
+The ordering carries the cost argument. Resolution in steps 3 to 5 is cheap and certain, so it runs on every claim and removes the cases that need no semantic judgment. Verification in steps 6 and 7 is the expensive, probabilistic stage, and it runs only on claims that survived resolution. The branch after step 7 is a policy decision, not a technical one: stripping unsupported claims keeps latency flat and produces a shorter answer that may no longer address the question, while regenerating once with feedback recovers some answers at the price of a second generation and a second verification. Step 12 records the verifier's own version, because a change of verifier changes every metric downstream, and an audit that cannot tell which verifier passed a claim cannot defend it.
+
+Each claim moves through a small state machine, and making those states explicit is what allows the policy to be configured per route instead of hard-coded.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Extracted
+    Extracted --> Uncited: factual claim, no citation
+    Extracted --> Resolving: has citations
+    Resolving --> Fabricated: id or quote not found
+    Resolving --> Verifying: all citations resolve
+    Verifying --> Supported: entailed by cited spans
+    Verifying --> Partial: some content entailed
+    Verifying --> Unsupported: not entailed
+    Uncited --> Verifying: post-hoc search finds a span
+    Supported --> Shown
+    Partial --> Flagged
+    Unsupported --> Stripped
+    Fabricated --> Stripped
+    Uncited --> Stripped: strict route
+    Flagged --> Shown: lenient route
+    Stripped --> [*]
+    Shown --> [*]
+```
+*Lifecycle of a single claim. Routes differ only in the transitions out of Uncited, Partial, and Unsupported.*
+
+Two transitions encode real choices. Moving an uncited claim to post-hoc verification lets a model that forgot a marker keep a supported claim, and it also accepts a post-rationalized citation for that claim; a strict route strips the claim instead. Treating `Partial` as shown-with-a-flag rather than stripped matters for long, compound claims, which NLI models frequently judge as partially entailed even when a human reader would accept them. When too many claims of one answer are stripped, the answer stops answering the question, and the right output is an explicit statement that the supplied sources do not cover it. That abstention is a grounded answer too: a claim about the evidence ("the provided policy documents do not state a fee for this case") that can itself be checked.
+
+### Worked Example: What Verification Buys and What It Costs
+
+Assume, for illustration, a support assistant answering 40,000 questions a day. Each answer contains five factual claims on average, 200,000 claims a day. Offline evaluation on a golden set shows that 10% of claims are not supported by their cited spans before any verification, which is 20,000 unsupported claims a day. If claims fail independently (an optimistic assumption, since errors cluster in hard questions), the probability that an answer contains at least one unsupported claim is 1 minus 0.9 to the fifth power, about 41%.
+
+Now add a verifier whose measured sensitivity is 0.85 (it catches 85% of unsupported claims) and whose false-positive rate is 0.04 (it flags 4% of supported claims), with a policy that strips flagged claims. It catches 17,000 unsupported claims and misses 3,000. It also strips 7,200 of the 180,000 supported claims. The answers now show 175,800 claims, of which 3,000, about 1.7%, are unsupported. Under the same independence assumption, the share of answers with at least one unsupported claim falls from about 41% to about 8%. The price is 7,200 correct claims removed a day, 4% of the supported content, concentrated in exactly the paraphrased and numeric claims that NLI models handle worst.
+
+The token cost depends on how the verifier is invoked. An LLM judge called once per claim, with the claim and its cited spans at about 900 input tokens and 30 output tokens, uses 180 million input and 6 million output tokens a day. At illustrative small-model prices of 0.25 USD per million input tokens and 1.25 USD per million output tokens (assumed, not any provider's list price), that is 45 plus 7.50, or 52.50 USD a day. Batching all claims of an answer into one judge call, with the shared spans included once at about 2,500 input and 150 output tokens per answer, uses 100 million input and 6 million output tokens: 25 plus 7.50, or 32.50 USD a day. Against a generator that, at an assumed 8,000 input and 400 output tokens per answer and 3 and 15 USD per million, costs 1,200 USD a day, verification adds 2.7% to 4.4% to the bill.
+
+Latency is the harder budget. The verifier cannot finish before the answer exists, so it adds its full latency after the last generated token, and an answer that will be stripped cannot be streamed as it is generated. Assume a batched judge call takes about 600 ms at the median; a self-hosted NLI cross-encoder scoring 25 claim-span pairs takes on the order of tens of milliseconds on a GPU (both figures illustrative, to be measured in the system). That gap is why many production systems run a small NLI-class model inline on every request and the LLM judge asynchronously on a sample, using the sample to measure the inline model's sensitivity and false-positive rate. The numbers in this example are assumptions; the structure of the calculation is not. The shown-unsupported rate is the base rate times one minus the verifier's sensitivity, and the content loss is the supported share times the false-positive rate, so a verifier is worth deploying only when its sensitivity is measured on the system's own claims.
+
+```mermaid
+xychart-beta
+    title "Illustrative verifier threshold sweep, 200k claims per day"
+    x-axis "Verifier strictness setting" [1, 2, 3, 4, 5, 6]
+    y-axis "Share of claims, percent" 0 --> 14
+    line [6.2, 4.1, 2.6, 1.7, 1.1, 0.7]
+    line [0.5, 1.2, 2.3, 4.0, 7.1, 12.5]
+```
+*Illustrative curves: shown-unsupported share (falling line) and supported claims stripped (rising line) as the verifier threshold tightens. Setting 4 corresponds to the worked example.*
+
+The curves are invented for illustration, but their shape is typical of any classifier used as a gate: each step of strictness buys less reduction in unsupported content and costs more correct content. The operating point is chosen from the cost of the two errors in the domain. For a benefits-eligibility assistant, a stripped correct claim costs a follow-up question; a shown unsupported claim can cost a wrong decision, so setting 5 or 6 may be justified. For an internal research assistant whose users read the sources anyway, setting 2 or 3 keeps answers complete. The sweep has to be rerun after every generator or verifier change, because both curves move.
+
+## Choosing a Citation Design for Production
+
+The citation approaches differ in where pointer production lives, how fine-grained the pointer is, and which guarantees the system gets for free.
+
+| Approach | Pointer granularity | Pointer validity | Format control | Main cost | When to prefer |
+|---|---|---|---|---|---|
+| Prompted markers | Whatever the packager defines, usually chunk | Must be checked by a resolver | Full; works with structured output | Marker drift across model versions | Multi-provider systems; answers that must also be JSON |
+| Prompted verbatim quotes | Exact quoted span | Checked by substring match | Full | Output tokens for every quote | High-stakes answers where a quote is shown to the user |
+| Provider-native citations | Sentence, page, block, or file, by provider | Guaranteed by the API for supplied documents | Provider's response shape | Lock-in; feature interactions such as no structured output | Single-provider systems that want precise spans without parsing |
+| Post-hoc attribution | Any, chosen by the attribution step | Checked by construction | Full | Extra retrieval and verification pass; no faithfulness | Citing output of a model or tool that cannot cite |
+| Quote-first, then answer | Extracted quotes become the only evidence | Checked by substring match | Full | Two generation passes | Long documents where the model must first narrow the evidence |
+
+The last row is a pattern that changes the faithfulness picture rather than only the support picture. The model first extracts the verbatim passages relevant to the question, a resolver checks them against the sources, and a second call answers using only the verified quotes as context. Because the second call never sees the rest of the corpus, a claim it makes is either drawn from the quotes or drawn from parametric memory, and the verifier can test the first case against a much smaller premise. It does not prevent the model from adding unquoted knowledge, but it shrinks the space in which post-rationalization can hide, at the cost of a second call on every request.
+
+Two provider interactions change designs in practice. Citations that cannot be combined with structured output force a choice for answers that are both cited and machine-consumed: either use prompted markers inside a JSON field, accepting the parsing and resolution work, or use native citations and extract fields from cited text afterwards, which Anthropic's documentation describes as a parsing procedure and explicitly notes that the API does not guarantee every field has a value and a citation. And offset units differ: Gemini's segment offsets are byte offsets while Anthropic's plain-text citations use character offsets, so a renderer that highlights spans by character index will misplace every highlight after the first non-ASCII character in a byte-offset response. In Turkish, German, or any text with accented characters, that is almost every highlight. The structured-output side of the trade-off is covered in [Structured Output](/ai-systems-architecture/en/context-engineering/production-prompting/structured-output/).
+
+### Grounding Policy Parameters
+
+The behavior of the pipeline is set by a small number of parameters, and they should be versioned and attached to the route like a prompt, because a change to any of them changes what users are shown.
+
+```yaml
+# Illustrative grounding policy; keys are this platform's, not a product's
+route: benefits-eligibility
+citation:
+  mode: native            # native | markers | quotes | posthoc
+  granularity: sentence   # chunk | sentence
+  require_on: factual     # every factual claim must cite
+verification:
+  inline: nli-small-v3    # runs on every claim
+  sampled: llm-judge-v2   # runs on 5% of answers, async
+  threshold: 0.80         # entailment score to count as supported
+policy:
+  uncited: strip
+  partial: flag
+  unsupported: strip
+  max_stripped_share: 0.40  # above this, abstain instead of answering
+  regenerate_attempts: 1
+```
+
+The `max_stripped_share` parameter deserves the most attention. Below it, the answer is shown with its unsupported claims removed; above it, the system declines and says the sources do not cover the question. Set too low, the assistant refuses whenever the verifier is uncertain; set too high, it shows answers that were mostly stripped and no longer cohere. The right value is found by reviewing a sample of answers at several settings, not by reasoning. The `threshold` is the operating point from the sweep above and belongs to a specific verifier version; carrying it over to a new verifier unchanged is a common way to change the stripped-claim rate silently.
+
+### Measuring Grounding in This System
+
+Three families of metrics are needed, and they answer different questions. Citation recall and precision, in the ALCE sense, measure support: what share of claims are entailed by their citations and what share of citations contribute. Answer-level rates measure the user's experience: the share of answers with at least one unsupported shown claim, the share of answers that abstained, and the share that were partially stripped. The general design of RAG metrics such as faithfulness and context precision, and how they are aggregated, is owned by [Metric Design](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/); this page adds only what is specific to citations.
+
+Faithfulness cannot be measured per request, but it can be estimated offline with counterfactual tests. Take a sample of answered questions, remove or alter the cited passage in the context, and regenerate. If the claim survives unchanged when its evidence is gone, the citation was not what produced it. A complementary test inserts a passage that contradicts the model's likely prior, for example an updated fee that differs from widely published values, and measures how often the answer follows the passage. A system whose answers follow the passage in, say, 98% of cases has a different risk profile from one at 80%, even if both have identical citation precision. These tests belong in the regression suite described in [Evals in CI/CD](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/), and they are the first thing to rerun after a model change.
+
+The verifier itself must be measured. A human-labeled set of a few hundred claim-span pairs from the system's own traffic, refreshed quarterly, gives the verifier's sensitivity and false-positive rate; without it, every grounding metric is an unknown multiplied by an unknown. A regression looks like a stable or improving verifier pass rate together with rising human-judged unsupported rates on the sample, which means the verifier has drifted, and it is detectable only if the human sample keeps running.
+
+## Security and Governance of Citations
+
+Citations add attack surface in three places. The first is indirect prompt injection through retrieved content, covered in depth in [Prompt Injection](/ai-systems-architecture/en/security/threats/prompt-injection/). A passage can instruct the model to cite it for claims it does not support, or to present an attacker-controlled URL as the source of an answer. A support verifier catches the first only if the injected passage does not also contain the claim; an attacker who writes both the false claim and its "evidence" into the same document produces a perfectly grounded false answer. The citation then works as a credibility amplifier: users trust a cited answer more than an uncited one, and the citation points at the attacker's text. The mitigation is upstream, in source trust and ingestion controls, plus a rendering rule that citations only ever link to the system's own resolved references, never to URLs taken from model output.
+
+The second is disclosure through citation metadata. A citation renders a document title, a path, a page number, and a quoted span. If the retrieval step respected permissions but the renderer resolves titles from a global catalog, or if a cached answer with its citations is served to a user with different rights, the citation leaks what the answer itself withheld. Every citation inherits the access-control list of the chunk it points at, a rule set out in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), and the renderer must check it again at display time.
+
+The third is auditability. In regulated domains such as banking or insurance, an answer that informed a decision must be reconstructable: which claim, which source, which version, which verifier, which verdict. That requires citations to reference immutable versions, not mutable documents. A citation to "Fee Schedule, section 4" is unverifiable after the schedule is revised; a citation to a content hash and an offset range into a retained version is verifiable for as long as the version is retained. Storing source versions as an append-only history, in the manner of [Event Sourcing](https://gorkemsari.github.io/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/), makes the replay possible, and the retention period of those versions must be at least the retention period of the answers that cite them. The lineage model that ties outputs to inputs is owned by [Data Lineage and Provenance for AI Outputs](/ai-systems-architecture/en/data-governance/quality-provenance/lineage-provenance/). How sources and uncertainty are presented to the user, including how to render partial and stripped answers, is covered in [Communicating Uncertainty and Sources](/ai-systems-architecture/en/product-integration/product-surface/uncertainty-sources/).
+
+The legal domain shows what happens when the assurance is missing. Magesh and colleagues evaluated AI legal research tools marketed as grounded in authoritative legal sources and found that the Lexis+ AI and Thomson Reuters tools they tested each hallucinated between 17% and 33% of the time on their benchmark, fewer than a general-purpose chatbot but far from the claims of being hallucination-free (*Journal of Empirical Legal Studies*, 2025, preprint May 2024). Their typology counts as a hallucination not only an incorrect answer but also a misgrounded one, whose cited source does not support it, which is the misattribution failure this page's verifier exists to catch.
+
+:::danger[A cited false answer is worse than an uncited one]
+A citation tells the reader that checking is unnecessary. When the cited passage does not support the claim, or the passage itself is wrong or injected, the citation converts an error into a trusted error. Never render a citation the resolver did not produce, never link to a URL taken from model output, and never show a claim marked unsupported with its citation intact.
+:::
+
+## Failure Modes and Operations
+
+Grounding failures almost never raise errors. A misattributed citation renders exactly like a correct one, and the only signals are verifier verdicts, sampled human review, and user reports. Each failure below needs a named signal that detects it before a user does.
+
+```mermaid
+timeline
+    title Silent grounding regression after a generator upgrade
+    Day 0 : Generator model upgraded, offline answer-quality evals pass
+          : Citation markers now placed after the paragraph, not each sentence
+    Day 1 : Inline verifier pass rate unchanged at 94 percent
+          : Uncited-claim rate rises from 3 to 11 percent, no alert defined
+    Day 4 : Sampled LLM judge shows unsupported shown claims at 6 percent
+    Day 6 : User reports a wrong eligibility answer with a valid-looking citation
+    Day 7 : Rollback, alert added on uncited-claim rate per model version
+```
+*An illustrative incident. The verifier only checks claims that carry citations, so a change in where the model places citations moved claims out of its view.*
+
+The incident shows why grounding metrics must be read together. The inline pass rate stayed flat because the verifier checked only cited claims, and paragraph-level markers left most sentences uncited; the uncited sentences were never verified and, on a lenient route, were shown. The offline evals passed because they scored answer correctness, not citation placement. Detection came from the sampled judge, which scores whole answers, three days after the change. The mitigations are an alert on the uncited-claim rate per generator version, citation-placement tests in the regression suite, and a canary rollout for generator changes, as for any change to a route's behavior; [Change Management for Prompts, Models, and Configuration](/ai-systems-architecture/en/llmops/operations/change-management/) covers the release mechanics.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Fabricated source | Prompted markers; model invents an alias or a quote | Citation to a source not supplied, or a quote not in the source | Resolver fabricated-citation rate | Strip; alias table; native citations or quote substring checks |
+| Misattribution | Claim drawn from one passage, cited to an adjacent one | Valid pointer, cited span does not support the claim | Verifier unsupported rate; citation precision on sampled review | Sentence-level granularity; verify and strip; reorder evidence |
+| Post-rationalized citation | Claim from parametric memory, citation attached afterwards | Correct, supported, and not caused by evidence; diverges when sources change | Counterfactual removal and contradiction tests | Quote-first pattern; instructions to answer only from quotes; abstention |
+| Uncited content | Model places markers per paragraph or omits them | Shown sentences with no citation | Uncited-claim rate per model and prompt version | Strict route strips uncited claims; placement tests in CI |
+| Stale or shifted span | Source re-ingested; offsets or versions change | Highlights point at the wrong text; audit replay fails | Resolution failures on stored citations; hash mismatch on replay | Cite content hashes and versions; retain cited versions |
+| Offset unit mismatch | Byte offsets rendered as character offsets | Highlights drift after the first non-ASCII character | Rendering tests with non-ASCII fixtures | Normalize offsets at the adapter; test per provider |
+| Verifier drift or over-strictness | New verifier version or domain shift | Rising abstention, shorter answers, or rising unsupported rate on human sample | Stripped and abstention rates per verifier version; human-labeled set | Recalibrate threshold per verifier version; shadow the new verifier first |
+| Grounded injection | Attacker writes the claim and its evidence into an ingested source | Supported, cited, false answer | Source-trust signals; anomaly detection on newly ingested sources | Ingestion controls; trusted-source allowlists for high-stakes routes |
+
+The detection column assumes per-claim telemetry. Each answer's trace needs, per claim, the citation aliases, the resolved source versions, the resolver outcome, the verifier score and version, and the policy action; with those fields on the trace, as described in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/) and propagated like any other span attributes per [Distributed Tracing](https://gorkemsari.github.io/distributed-systems/en/observability/logs-metrics-traces/distributed-tracing/), every row's signal is an ordinary dashboard split by model, prompt, and verifier version. When grounding fails, the question of whether retrieval missed the evidence or generation ignored it is a diagnosis problem of its own, covered in [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/).
+
+A new verifier version should never go straight to the inline position. Running it in shadow mode, scoring the same claims as the current verifier without affecting what users see, as in [Shadow Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/shadow-deployment/), yields its stripped-claim and abstention rates on real traffic before they become user-visible, and the disagreement set between the two verifiers is the most efficient sample to send for human labeling.
+
+:::tip[Count what the verifier never saw]
+Verifier pass rates describe only the claims that reached the verifier. Track the denominator: claims extracted, claims cited, claims resolved, claims verified. A flat pass rate with a falling share of claims verified is a grounding regression, and it is the most common one after a model or prompt change.
+:::
+
+## When Strict Grounding Is Worth It
+
+Use claim-level citations with a resolver and an inline verifier when answers inform decisions with financial, legal, medical, or eligibility consequences, when the corpus is authoritative and the model's prior is likely to disagree with it (internal policies, current prices, recent regulation), and when an auditor may later ask what an answer was based on. In these settings, strip unsupported claims, abstain above a stripped-share threshold, cite immutable versions, and keep a human-labeled verifier calibration set.
+
+Use citations without an inline verifier, with sampled offline verification, when users are expected to read the sources and the citation's job is navigation, as in a research assistant over a document collection. Here citation precision matters more than per-claim assurance, and post-hoc attribution or chunk-level citations are often sufficient. Do not present such answers as verified.
+
+Use the quote-first pattern when documents are long, the questions are narrow, and faithfulness matters more than latency, such as contract or regulation question answering. Do not use it for synthesis questions that need many passages, where the quote-extraction step becomes the bottleneck and drops evidence.
+
+Do not build claim-level grounding for generation tasks that are not about evidence: drafting, rewriting, summarizing text the user supplied and can see, or creative work. Do not use citations as a substitute for source quality: a verifier proves support, not truth, and a route that retrieves from unvetted sources gains persuasiveness, not correctness, from citations. Do not attach citations to an answer that was generated without retrieval, even when a post-hoc search finds agreeing passages, unless the interface makes clear that the sources were found afterwards and confirm rather than ground the answer.
+
+## Further Reading
+
+- Tianyu Gao, Howard Yen, Jiatong Yu, and Danqi Chen, *Enabling Large Language Models to Generate Text with Citations*, EMNLP, 2023.
+- Nelson F. Liu, Tianyi Zhang, and Percy Liang, *Evaluating Verifiability in Generative Search Engines*, Findings of EMNLP, 2023.
+- Hannah Rashkin, Vitaly Nikolaev, Matthew Lamm, Lora Aroyo, Michael Collins, Dipanjan Das, Slav Petrov, Gaurav Singh Tomar, Iulia Turc, and David Reitter, *Measuring Attribution in Natural Language Generation Models*, Computational Linguistics, 2023.
+- Luyu Gao, Zhuyun Dai, Panupong Pasupat, Anthony Chen, Arun Tejasvi Chaganty, Yicheng Fan, Vincent Y. Zhao, Ni Lao, Hongrae Lee, Da-Cheng Juan, and Kelvin Guu, *RARR: Researching and Revising What Language Models Say, Using Language Models*, ACL, 2023.
+- Jonas Wallat, Maria Heuss, Maarten de Rijke, and Avishek Anand, *Correctness is not Faithfulness in RAG Attributions*, arXiv:2412.18004, 2024.
+- Varun Magesh, Faiz Surani, Matthew Dahl, Mirac Suzgun, Christopher D. Manning, and Daniel E. Ho, *Hallucination-Free? Assessing the Reliability of Leading AI Legal Research Tools*, Journal of Empirical Legal Studies, 2025.

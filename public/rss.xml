@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Sat, 19 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sun, 20 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Grounding and Citation</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/</link>
+      <guid isPermaLink="false">retrieval/rag-architecture/grounding-citation#2026-12-20</guid>
+      <pubDate>Sun, 20 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How to bind each claim in a RAG answer to a verifiable evidence span, resolve and check citations in code, and measure support, faithfulness, and abstention.</description>
+    </item>
     <item>
       <title>Retrieval Authorization and Tenant Isolation</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/</link>

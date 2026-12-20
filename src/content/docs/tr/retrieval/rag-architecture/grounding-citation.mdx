@@ -1,3 +1,275 @@
 ---
 title: Grounding ve Kaynak Gösterme
+description: RAG cevabındaki her iddiayı doğrulanabilir bir kanıt aralığına bağlamak; atıfları kodla çözümlemek, denetlemek ve destek, sadakat ile abstention'ı ölçmek.
+lastUpdated: 2026-12-20
 ---
+
+Grounding, bir cevaptaki her olgusal iddianın, modelin ağırlıklarında ne kodlanmış olursa olsun, o istek için sistemin modele verdiği kanıtla desteklenmesi özelliğidir. Atıf (citation) ise bu özelliği denetlenebilir kılan, makinenin okuyabileceği bağlantıdır: cevabın bir aralığından, belirli bir kaynağın belirli bir sürümündeki bir aralığa giden işaretçi. Retrieval kanıtı context window'a koyar; grounding ve kaynak gösterme ise bir okuyucunun, bir denetçinin ya da koddaki bir doğrulayıcının cevabın gerçekten o kanıta dayandığını teyit etmesini sağlar. Kanıtı oraya getiren pipeline [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasında anlatılır; bu sayfa kanıtın context'e girdiği anda başlar ve cevabın her iddiası çözümlenip denetlendiğinde, ardından ya gösterildiğinde, ya çıkarıldığında ya da yerini bir reddetmeye bıraktığında biter.
+
+Sorun, köşeli parantez içinde numaralar taşıyan akıcı bir cevabın, grounded olsun ya da olmasın, grounded görünmesidir. Liu, Zhang ve Liang 2023'te dört üretken arama motorunu (Bing Chat, NeevaAI, perplexity.ai ve YouChat) incelediler ve üretilen cümlelerin ortalama yalnızca %51,5'inin atıflarıyla tam olarak desteklendiğini, atıfların ise %74,5'inin bağlı oldukları cümleyi desteklediğini buldular. Gao ve arkadaşlarının ALCE benchmark'ı (EMNLP 2023), dönemin en iyi modellerinin bile ELI5 sorularında yaklaşık yarı yarıya tam atıf desteğinden yoksun olduğunu gösterdi. İki çalışma da bugünkü modellerden öncedir ve sayılar bugünün oranları olarak okunmamalıdır; ortaya koydukları şey, iddiayı üreten olasılıksal bileşenin ürettiği bir atıfın, iddianın desteklendiğine dair kanıt olmadığıdır. Ayrı bir denetim olmadan bir RAG sistemi, atıfları kanıtlamak yerine süsleyen cevaplar yayınlar ve bu süs, okuyucunun dikkatini tam da en yüksek olması gereken yerde düşürür.
+
+Temel trade-off, güvence ile kapsam arasındadır. Gösterilen bir iddianın desteklenmiş olma olasılığını artıran her denetim (daha ince taneli atıflar, her iddiayı kontrol eden bir doğrulayıcı, desteklenmeyen içeriği çıkaran ya da cevabı reddeden bir politika) aynı zamanda doğru içeriğin bir kısmını da çıkarır, üretimden sonra latency ekler ve stream edilen bir cevabı tamponlanan bir cevaba çevirir. Bir sistem, çok daha azını göstererek neredeyse hiç desteklenmeyen içerik göstermeyecek şekilde ayarlanabilir; bu eğri üzerindeki doğru nokta, alanda yanlış bir iddianın neye mal olduğuna bağlıdır. Altta ikinci bir trade-off yatar: mekanik olarak zorlaması ucuz olan garantiler (atıf gerçek bir aralığı gösteriyor) zayıf olanlardır; önemli olan garanti (aralık iddiayı destekliyor) ise yalnızca tahmin edilebilir, asla kanıtlanamaz.
+
+```mermaid
+flowchart LR
+    R["Retrieved chunks"] --> P["Evidence packager: ids, versions, offsets"]
+    P --> G["Generator with citation instructions or native citations"]
+    G --> X["Claim extractor: split answer into claims"]
+    X --> RS["Resolver: map each citation to a stored span"]
+    RS --> V["Support verifier: does the span entail the claim"]
+    V --> PO["Policy: show, flag, strip, regenerate, abstain"]
+    PO --> U["Rendered answer with source links"]
+    PO --> A["Audit record: claim, span, verdict, versions"]
+```
+*Retrieval sonrası grounding pipeline'ı. Cevabın bağlı olduğu tek olasılıksal aşama üretimdir; çözümleme deterministiktir, doğrulama ise kendi hata oranlarına sahip ikinci bir olasılıksal aşamadır.*
+
+Diyagram, çoğu uygulamanın birleştirdiği üç sorumluluğu birbirinden ayırır. Paketleyici, model çalışmadan önce neyin ve ne hassasiyette atıf alabileceğine karar verir. Üretici iddiaları ve işaretçileri üretir; ürettiği hiçbir şeye güvenilmez. Çözümleyici (resolver), doğrulayıcı (verifier) ve politika, üretimden sonra, sistemin sahip olduğu kodda çalışır; işlenmiş cevabın modelin çıktısından daha güçlü bir garanti taşıyabilmesinin nedeni de budur. Alttaki denetim kaydı regüle bir ortamda isteğe bağlı değildir: aylar sonra belirli bir cümlenin hangi dokümanın hangi sürümüne dayandığını yeniden kurmayı mümkün kılan tek kayıt odur.
+
+## Bir Atıf Neyi Garanti Edebilir, Neyi Edemez
+
+Üç özelliğe yaygın olarak "grounded" denir ve neyin zorlanabildiği bakımından birbirlerinden ayrılırlar. Bunları ayrı tutmak ilk tasarım kararıdır; çünkü her biri farklı bir mekanizma ve farklı bir metrik gerektirir.
+
+Birincisi işaretçi geçerliliğidir: atıf, bu isteğin context'inde bulunan bir kaynağa işaret eder ve atıf yapılan aralık o kaynakta vardır. Bu, kodda tamamen karar verilebilir bir özelliktir. Hiç verilmemiş bir kaynak kimliğine yapılan atıf ya da atıf yapılan dokümanda geçmeyen alıntılanmış bir pasaj, bir çözümleyicinin kesinlikle tespit edebileceği bir uydurmadır. Anthropic'in Citations özelliği bu özelliği kendi API'si için açıkça belirtir: API atıfları kendisi ayrıştırdığı ve atıf yapılan metni kendisi çıkardığı için atıfların verilen dokümanlara geçerli işaretçiler içermesi garanti edilir (Aralık 2026 itibarıyla dokümantasyonuna göre). Bu garanti gerçektir ve işe yarar; ama atıf yapılan cümlenin bağlı olduğu iddiayı destekleyip desteklemediği hakkında hiçbir şey söylemez.
+
+İkincisi destektir: atıf yapılan aralık, tek başına okunduğunda iddiayı gerektirir (entail eder). Rashkin ve arkadaşları bunu Attributable to Identified Sources (AIS, *Computational Linguistics*, 2023) olarak formelleştirdi: genel bir okuyucu yalnızca kaynağı gördüğünde "kaynağa göre bu ifade doğrudur" görüşüne katılıyorsa, ifade kaynağa atfedilebilir. Destek anlamsal bir yargıdır. Bir öncülün bir hipotezi gerektirip gerektirmediğini sınıflandıran bir natural language inference (NLI, doğal dil çıkarımı) modeliyle, judge olarak çalışan bir LLM ile ya da bir insan etiketleyiciyle tahmin edilebilir; bunların her birinin false positive ve false negative'leri vardır. Hiçbir uygulama desteği garanti etmez; bir sistemin söyleyebileceği en iyi şey, güven aralığıyla birlikte ölçülmüş bir desteklenmeyen iddia oranıdır.
+
+Üçüncüsü sadakattir (faithfulness): iddiayı modelin üretmesine gerçekten neden olan şey atıf yapılan kanıttır. Bir model, bir iddiayı parametrik belleğinden üretip ardından tesadüfen aynı şeyi söyleyen bir pasaja atıf ekleyebilir. Wallat, Heuss, de Rijke ve Anand buna post-rationalization (sonradan gerekçelendirme) diyor ve inceledikleri atıflı cevaplardaki atıfların %57'ye varan kısmında sadakatin bulunmadığını raporluyor (arXiv preprint, Aralık 2024). Bir cevap doğru olabilir, her atıf kendi iddiasını destekleyebilir ve cevap yine de nedensel anlamda grounded olmayabilir. Bu ayrım, pasaj ile modelin önceliği (prior) bugün örtüşüp yarın ayrıştığında önem kazanır; örneğin politika dokümanı güncellendiğinde ama modelin eğitim verisi güncellenmediğinde.
+
+| Özellik | Yanıtladığı soru | Nasıl zorlanır | Kalan risk |
+|---|---|---|---|
+| İşaretçi geçerliliği | Atıf, verilen kanıttaki gerçek bir aralığı mı gösteriyor? | Deterministik çözümleyici; provider'ın yerel atıfları | İşaretçi için yok; destek hakkında bir şey söylemez |
+| Destek | Atıf yapılan aralık iddiayı gerektiriyor mu? | NLI modeli, LLM judge ya da insan incelemesiyle tahmin edilir | Doğrulayıcı hata oranları; kısmi desteğin tam sayılması |
+| Sadakat | İddiaya kanıt mı neden oldu? | İstek başına gözlemlenemez; offline olarak karşı-olgusal testlerle tahmin edilir | Destek kontrollerinden geçen sonradan gerekçelendirilmiş atıflar |
+| Doğruluk | İddia dünyada doğru mu? | Bu sayfanın mekanizması değildir; doğru bir kaynak, desteğin doğruluğu gerektirmesini sağlar | Yanlış, bayat ya da zehirlenmiş kaynaklar desteklenen iddiaları yanlış yapar |
+
+Son satır, kapsamı belirlemek için en önemli sınırdır. Grounding, bir cevabın doğruluğunu kaynaklarının doğruluğuna devreder. Retrieve edilen doküman güncel değilse, yanlışsa ya da bir saldırgan tarafından yazılmışsa, kusursuz grounded bir cevap kusursuz biçimde yanlıştır ve atıf onu daha ikna edici kılar. Kaynak kalitesi ingestion'a ve güncelliğe, yani [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasına, ve [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasındaki tehdit modeline aittir. Verilmemiş bilgiye karşı grounding, retrieval adımı olmayan cevapların doğrulanması ve genel bir teknik olarak abstention (cevaptan kaçınma) ise [Hallucination Azaltma](/ai-systems-architecture/tr/reliability/output-reliability/hallucination-mitigation/) sayfasının konusudur.
+
+:::caution[Geçerli bir işaretçi, destekleyen bir işaretçi değildir]
+Provider'ın yerel atıfları ve bir çözümleyici, uydurma kaynakları ve icat edilmiş alıntıları ortadan kaldırır. Yanlış atfı, yani gerçek bir dokümandaki gerçek bir cümlenin desteklemediği bir iddiaya bağlanmasını ortadan kaldırmaz. "Her atıf çözümleniyor" durumunu doğrulamanın ön koşulu olarak görün, asla doğrulamanın kendisi olarak değil.
+:::
+
+## Kanıt Paketlemeden Doğrulanmış İddialara
+
+Pipeline beş aşamadan oluşur ve nihai garantinin hassasiyetini en zayıf aşama belirler. Atıflar yalnızca dosyaların tamamını tanımlıyorsa cümle düzeyinde bir doğrulayıcı işe yaramaz; atıf yapılan metin o arada yeniden ingest edildiyse ve offset'ler artık başka bir yeri gösteriyorsa hassas bir atıf değersizdir.
+
+### Kanıtı Atıf Yapılabilir Biçimde Paketlemek
+
+Her kanıt parçası context'e, modelin yeniden üretebileceği ve sistemin çözümleyebileceği bir kimlikle girer. Kimliğin kısa olması gerekir; çünkü model onu her atıfta bir kez üretir ve uzun, opak kimlikler hatalı kopyalanır. Aynı zamanda modelin dışında tam nitelikli bir referansa eşlenmesi gerekir: kaynak doküman, doküman sürümü ya da içerik hash'i ve chunk'ın o sürüm içindeki karakter ya da byte aralığı. Yaygın bir biçim, paketleyicinin sıralama düzeninde atadığı `S1` ile `S12` arası gibi istek başına bir takma addır (alias); takma addan tam referansa giden tablo sunucu tarafında tutulur. Model tam referansı hiç görmediği için onu uyduramaz ve on iki kaynak verilen bir istekte `S13`'e yapılan atıf bir sözlük aramasıyla yakalanır.
+
+Taneciklilik burada seçilir. Bir chunk'a atıf, okuyucuya hangi 500 token'lık pasajı okuması gerektiğini söyler; bir cümleye atıf hangi satırı. Daha ince taneciklilik doğrulamayı ucuzlatır ve doğruluğunu artırır, çünkü doğrulayıcı iddiayı uzun bir öncül yerine kısa bir öncülle karşılaştırır; işlenmiş atıfı da daha kullanışlı yapar. Öte yandan context'i uzatır, çünkü cümle düzeyinde atıf yapılabilirlik cümle sınırlarının işaretlenmesini ya da hesaplanmasını gerektirir; ayrıca üç komşu cümleye dayanan bir iddianın yalnızca birine atıf alma olasılığını artırır. Chunk sınırlarını ingestion pipeline'ı belirler ve bu konu [Chunking Stratejileri](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sayfasında anlatılır; paketleyici bu sınırları yalnızca alt bölümlere ayırabilir.
+
+Kanıtın prompt'ta nerede duracağı [Prompt Mimarisi](/ai-systems-architecture/tr/context-engineering/context-design/prompt-architecture/) sayfasındaki katmanlama kurallarını izler: retrieve edilen metin güvenilmeyen veridir, takma adıyla sarmalanır, talimatlardan ayrılır ve atıf formatını yeniden tanımlamasına asla izin verilmez. Sıralama [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasını izler; o sayfa, context'in ortasına gömülmüş doğru bir pasajın neden komşu bir dikkat dağıtıcıdan daha seyrek atıf aldığını da açıklar.
+
+### Atıf Üretmenin Üç Yolu
+
+Prompt'la istenen atıflarda (prompted citations) modelden, talimatlar aracılığıyla, her iddianın ardından `[S3]` gibi kaynak işaretleri eklemesi istenir ve bu işaretler metinden ayrıştırılır. Bu yöntem her modelle çalışır ve çıktı formatını sistemin kontrolünde tutar. Zayıflığı, işaretlerin sıradan token'lar olmasıdır: atlanabilir, yanlış cümlenin ardına yerleştirilebilir ya da uydurulabilirler; ayrıştırıcı da model sürümleri arasındaki format kaymalarına dayanıklı olmalıdır. Daha katı bir varyant, modelden her iddiadan önce ya da sonra destekleyen metni kelimesi kelimesine alıntılamasını ister; bu durumda çözümleyici alıntıyı atıf yapılan kaynakta substring eşleşmesiyle kontrol edebilir. Bu, destek sorusunun bir kısmını kesin bir string kontrolüne çevirir; bedeli ise her alıntı için harcanan output token'larıdır.
+
+Provider'ın yerel atıfları (native citations), işaretçi üretimini API'ye taşır. Uygulamalar taneciklilik ve döndürdükleri içerik bakımından farklıdır ve bu farklar, sistemin çözümleyicinin ne kadarına hâlâ ihtiyaç duyduğunu belirler (tüm ayrıntılar Aralık 2026 itibarıyla):
+
+- Anthropic'in Citations özelliği doküman başına `citations.enabled` ile açılır ve bir istek, bu özelliğin açık ve kapalı olduğu dokümanları karıştıramaz. Düz metin dokümanlar ve PDF'ler API tarafından cümlelere bölünür; custom content dokümanları ise çağıranın content block'larını başka bölme yapmadan atıf birimi olarak kullanır. Yanıtlar, metin bloklarını `char_location` (0 tabanlı karakter aralıkları), `page_location` (1 tabanlı sayfalar) ya da `content_block_location` (blok indeksleri) türündeki atıf nesneleriyle iç içe verir; her birinde output token'larına sayılmayan bir `cited_text` alanı bulunur. Dokümantasyona göre atıflar structured output ile birlikte kullanılamaz: istek 400 hatasıyla reddedilir.
+- OpenAI'ın file search tool'u, çıktı metni üzerinde her biri metne bir indeks, bir `file_id` ve bir dosya adı taşıyan `file_citation` annotation'ları döndürür. Annotation bir pasajı değil bir dosyayı tanımlar; aranan chunk'ları almak için `file_search_call.results` açıkça istenmelidir ve bir iddiayı bir pasaja eşlemek bundan sonra çağıranın işidir.
+- Google'ın Gemini için Google Search ile grounding özelliği (Vertex AI referansı, Aralık 2026'da alındı), `groundingChunks` (kaynaklar) ve her biri yanıtın bir `segment`'ini onu destekleyen chunk'ların indekslerine bağlayan `groundingSupports` içeren `groundingMetadata` döndürür. Segment offset'leri karakter değil byte cinsindendir ve chunk başına `confidenceScores` listesinin Gemini 2.5 ve sonrası için boş olduğu belgelenmiştir. Gemini Developer API'nin daha yeni Interactions yüzeyi ise bunun yerine başlangıç ve bitiş indeksli `url_citation` annotation'ları döndürür.
+
+Sonradan atıf (post-hoc attribution) iki işi birbirinden ayırır: model bir cevap yazar, ayrı bir adım da her iddia için destekleyen kanıtı bulur; bunu ya verilen context'i iddiayı sorgu olarak kullanıp arayarak ya da corpus üzerinde bir retrieval geçişi çalıştırarak yapar. RARR (Gao ve arkadaşları, ACL 2023) bunu düzeltmeye kadar genişletir ve retrieve edilen hiçbir kanıtın desteklemediği iddiaları düzenler. Sonradan atıf, herhangi bir modelin çıktısına atıf ekleyebilir ve üreticinin gördüğünden daha güçlü bir retriever kullanabilir; ama sonradan gerekçelendirmenin en saf biçimidir: atıf, tanımı gereği iddiadan sonra bulunur, dolayısıyla sadakati asla kanıtlayamaz, yalnızca desteği gösterebilir.
+
+### Çözümleme ve Doğrulama
+
+Çözümleyici deterministiktir ve önce çalışır. Cevabı, tipik olarak olgusal bir önermede bulunan cümleler ya da yan cümleler olan iddialara böler ve her iddia için atıflarını toplar. Her atıf takma ad tablosu üzerinden saklanmış bir aralığa eşlenir; çözümlenemeyen bir atıf uydurma, atıf yapılan aralığın substring'i olmayan bir alıntı yanlış alıntı, atıfsız olgusal bir iddia da atıfsız olarak işaretlenir. İnce olan kısım iddiaların bölünmesidir: "Ücret, 2024'ten önce açılan hesaplar ve öğrenciler için alınmaz" gibi bir cümle, farklı kaynaklarla desteklenebilecek iki iddia içerir; cümlenin tamamını tek bir kaynağa karşı kontrol eden bir doğrulayıcı onu kısmen desteklenmiş, daha kötüsü desteklenmiş olarak işaretler.
+
+Doğrulayıcı ardından çözümlenmiş her (iddia, atıf yapılan aralıklar) çiftini değerlendirir. Standart başlangıç noktası ALCE'nin tanımlarıdır. Citation recall, iddia başına, iddianın en az bir atıfı varsa ve bir NLI modeli atıf yapılan pasajların birleşiminin iddiayı gerektirdiğine karar verirse 1, aksi hâlde 0'dır. Citation precision, atıf başına, alakasız bir atıfı cezalandırır: tek başına iddiayı destekleyemeyen ve çıkarılması kalan atıfların sağladığı desteği zedelemeyen bir atıf. ALCE, judge olarak NLI veri setleri üzerinde fine-tune edilmiş bir T5-11B modeli olan TRUE'yu kullandı; yazarlar NLI modelinin kısmi desteği tespit edemediğini ve bunun ölçülen precision'ı insan yargısına göre düşürdüğünü belirtir. Prodüksiyonda doğrulayıcı ya kendi altyapınızda barındırılacak kadar küçük ve çift başına hızlı, özel bir NLI ya da groundedness modelidir ya da iddia ve aralıklarla prompt'lanan, parafraz ve sayılar konusunda daha esnek ama çok daha yavaş bir LLM judge'dır. LLM judge'ların kalibrasyonu ayrı bir konudur ve [LLM-as-Judge](/ai-systems-architecture/tr/evaluation/measuring-quality/llm-as-judge/) sayfasında ele alınır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Orchestrator
+    participant G as Generator
+    participant R as Resolver
+    participant V as Verifier
+    participant L as Audit log
+    O->>G: question plus evidence S1..S8 with aliases
+    G-->>O: answer text with markers or native citations
+    O->>R: claims and citations
+    R->>R: alias lookup, quote substring check
+    R-->>O: claim 3 cites S11, not supplied, fabricated
+    O->>V: claims 1, 2, 4, 5 with resolved spans
+    V-->>O: 1, 2, 4 supported, 5 not supported
+    alt unsupported share below threshold
+        O->>O: strip claims 3 and 5, mark answer partial
+    else above threshold
+        O->>G: regenerate once with feedback on claims 3 and 5
+        G-->>O: revised answer
+        O->>R: resolve revised claims
+    end
+    O->>L: claims, spans, versions, verdicts, verifier version
+```
+*Çözümleme ve doğrulamadan geçen tek bir istek. Adım 5'teki uydurma atıf deterministik olarak, adım 7'deki desteklenmeyen iddia ise olasılıksal olarak yakalanır.*
+
+Sıralama maliyet argümanını taşır. Adım 3-5'teki çözümleme ucuz ve kesindir; bu yüzden her iddia üzerinde çalışır ve anlamsal yargı gerektirmeyen durumları ayıklar. Adım 6 ve 7'deki doğrulama pahalı, olasılıksal aşamadır ve yalnızca çözümlemeden geçen iddialar üzerinde çalışır. Adım 7'den sonraki dallanma teknik değil, politik bir karardır: desteklenmeyen iddiaları çıkarmak latency'yi sabit tutar ve soruyu artık karşılamayabilecek daha kısa bir cevap üretir; geri bildirimle bir kez yeniden üretmek ise ikinci bir üretim ve ikinci bir doğrulama pahasına bazı cevapları kurtarır. Adım 12 doğrulayıcının kendi sürümünü kaydeder; çünkü doğrulayıcının değişmesi sonraki her metriği değiştirir ve bir iddiayı hangi doğrulayıcının geçirdiğini söyleyemeyen bir denetim o iddiayı savunamaz.
+
+Her iddia küçük bir durum makinesinden geçer; bu durumları açık hâle getirmek, politikanın koda gömülmek yerine route başına yapılandırılabilmesini sağlar.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Extracted
+    Extracted --> Uncited: factual claim, no citation
+    Extracted --> Resolving: has citations
+    Resolving --> Fabricated: id or quote not found
+    Resolving --> Verifying: all citations resolve
+    Verifying --> Supported: entailed by cited spans
+    Verifying --> Partial: some content entailed
+    Verifying --> Unsupported: not entailed
+    Uncited --> Verifying: post-hoc search finds a span
+    Supported --> Shown
+    Partial --> Flagged
+    Unsupported --> Stripped
+    Fabricated --> Stripped
+    Uncited --> Stripped: strict route
+    Flagged --> Shown: lenient route
+    Stripped --> [*]
+    Shown --> [*]
+```
+*Tek bir iddianın yaşam döngüsü. Route'lar yalnızca Uncited, Partial ve Unsupported durumlarından çıkan geçişlerde farklılaşır.*
+
+İki geçiş gerçek seçimleri kodlar. Atıfsız bir iddiayı sonradan doğrulamaya göndermek, işaret koymayı unutan bir modelin desteklenmiş bir iddiayı korumasına izin verir; aynı zamanda o iddia için sonradan gerekçelendirilmiş bir atıfı da kabul eder. Katı bir route ise iddiayı çıkarır. `Partial` durumunu çıkarmak yerine işaretli olarak göstermek, NLI modellerinin bir insan okuyucunun kabul edeceği durumlarda bile sıklıkla kısmen gerektirilmiş saydığı uzun, bileşik iddialar için önemlidir. Bir cevabın çok fazla iddiası çıkarıldığında cevap soruyu yanıtlamaz hâle gelir ve doğru çıktı, verilen kaynakların konuyu kapsamadığını açıkça söyleyen bir ifadedir. Bu abstention da grounded bir cevaptır: kanıt hakkında, kendisi de denetlenebilen bir iddia ("verilen politika dokümanları bu durum için bir ücret belirtmiyor").
+
+### Örnek Hesap: Doğrulama Ne Kazandırır, Neye Mal Olur
+
+Örnek olarak, günde 40.000 soruyu yanıtlayan bir destek asistanı varsayalım. Her cevap ortalama beş olgusal iddia içerir; bu, günde 200.000 iddia demektir. Bir golden set üzerindeki offline değerlendirme, herhangi bir doğrulamadan önce iddiaların %10'unun atıf yapılan aralıklarca desteklenmediğini gösteriyor; günde 20.000 desteklenmeyen iddia. İddialar birbirinden bağımsız başarısız olursa (iyimser bir varsayım, çünkü hatalar zor sorularda kümelenir), bir cevabın en az bir desteklenmeyen iddia içerme olasılığı 1 eksi 0,9'un beşinci kuvveti, yani yaklaşık %41'dir.
+
+Şimdi ölçülmüş duyarlılığı (sensitivity) 0,85 olan (desteklenmeyen iddiaların %85'ini yakalayan) ve false positive oranı 0,04 olan (desteklenen iddiaların %4'ünü işaretleyen) bir doğrulayıcı ve işaretlenen iddiaları çıkaran bir politika ekleyelim. Doğrulayıcı 17.000 desteklenmeyen iddiayı yakalar, 3.000'ini kaçırır. Ayrıca 180.000 desteklenen iddiadan 7.200'ünü çıkarır. Cevaplar artık 175.800 iddia gösterir ve bunların 3.000'i, yaklaşık %1,7'si desteklenmez. Aynı bağımsızlık varsayımıyla, en az bir desteklenmeyen iddia gösteren cevapların payı yaklaşık %41'den yaklaşık %8'e düşer. Bedeli günde 7.200 doğru iddianın, desteklenen içeriğin %4'ünün çıkarılmasıdır; bu kayıp da tam olarak NLI modellerinin en kötü işlediği parafraz edilmiş ve sayısal iddialarda yoğunlaşır.
+
+Token maliyeti doğrulayıcının nasıl çağrıldığına bağlıdır. İddia başına bir kez, iddia ve atıf yapılan aralıklarıyla yaklaşık 900 input ve 30 output token ile çağrılan bir LLM judge, günde 180 milyon input ve 6 milyon output token kullanır. Milyon input token başına 0,25 USD ve milyon output token başına 1,25 USD gibi örnek amaçlı küçük model fiyatlarıyla (varsayımdır, herhangi bir provider'ın liste fiyatı değildir) bu, 45 artı 7,50, yani günde 52,50 USD eder. Bir cevabın tüm iddialarını, ortak aralıklar bir kez dahil edilerek cevap başına yaklaşık 2.500 input ve 150 output token'lık tek bir judge çağrısında toplamak 100 milyon input ve 6 milyon output token kullanır: 25 artı 7,50, yani günde 32,50 USD. Cevap başına varsayılan 8.000 input ve 400 output token ile, milyon başına 3 ve 15 USD fiyatla günde 1.200 USD tutan bir üreticiye göre doğrulama faturaya %2,7 ile %4,4 arasında ekler.
+
+Latency daha zor bütçedir. Doğrulayıcı cevap var olmadan bitemez; dolayısıyla tam latency'sini üretilen son token'dan sonra ekler ve çıkarılabilecek bir cevap üretilirken stream edilemez. Toplu bir judge çağrısının medyanda yaklaşık 600 ms sürdüğünü, kendi altyapınızda çalışan ve 25 iddia-aralık çiftini puanlayan bir NLI cross-encoder'ın ise GPU üzerinde onlarca milisaniye mertebesinde sürdüğünü varsayalım (iki rakam da örnek amaçlıdır ve sistemde ölçülmelidir). Bu fark, birçok prodüksiyon sisteminin her istekte inline olarak küçük, NLI sınıfı bir model çalıştırmasının ve LLM judge'ı bir örneklem üzerinde asenkron çalıştırıp bu örneklemi inline modelin duyarlılığını ve false positive oranını ölçmekte kullanmasının nedenidir. Bu örnekteki sayılar varsayımdır; hesabın yapısı ise değildir. Gösterilen desteklenmeyen oran, taban oranın bir eksi doğrulayıcının duyarlılığıyla çarpımıdır; içerik kaybı ise desteklenen payın false positive oranıyla çarpımıdır. Bu yüzden bir doğrulayıcıyı devreye almak, ancak duyarlılığı sistemin kendi iddiaları üzerinde ölçüldüğünde anlamlıdır.
+
+```mermaid
+xychart-beta
+    title "Illustrative verifier threshold sweep, 200k claims per day"
+    x-axis "Verifier strictness setting" [1, 2, 3, 4, 5, 6]
+    y-axis "Share of claims, percent" 0 --> 14
+    line [6.2, 4.1, 2.6, 1.7, 1.1, 0.7]
+    line [0.5, 1.2, 2.3, 4.0, 7.1, 12.5]
+```
+*Örnek amaçlı eğriler: doğrulayıcı eşiği sıkılaştıkça gösterilen desteklenmeyen pay (düşen çizgi) ve çıkarılan desteklenen iddialar (yükselen çizgi). 4 numaralı ayar örnek hesaba karşılık gelir.*
+
+Eğriler örnek amacıyla uydurulmuştur; ama biçimleri, kapı olarak kullanılan her sınıflandırıcı için tipiktir: katılığın her adımı desteklenmeyen içerikte daha az azalma sağlar ve daha fazla doğru içeriğe mal olur. Çalışma noktası, alandaki iki hatanın maliyetinden seçilir. Bir hak sahipliği asistanı için çıkarılan doğru bir iddia bir takip sorusuna mal olur; gösterilen desteklenmeyen bir iddia ise yanlış bir karara mal olabilir, dolayısıyla 5 ya da 6 numaralı ayar haklı çıkabilir. Kullanıcılarının kaynakları zaten okuduğu bir dahili araştırma asistanı için 2 ya da 3 numaralı ayar cevapları eksiksiz tutar. Eşik taraması her üretici ya da doğrulayıcı değişikliğinden sonra yeniden çalıştırılmalıdır; çünkü iki eğri de kayar.
+
+## Prodüksiyon için Atıf Tasarımı Seçmek
+
+Atıf yaklaşımları, işaretçi üretiminin nerede yaşadığı, işaretçinin ne kadar ince taneli olduğu ve sistemin hangi garantileri ücretsiz elde ettiği bakımından farklılaşır.
+
+| Yaklaşım | İşaretçi tanecikliliği | İşaretçi geçerliliği | Format kontrolü | Ana maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Prompt'la istenen işaretler | Paketleyici neyi tanımlarsa, genellikle chunk | Bir çözümleyiciyle kontrol edilmeli | Tam; structured output ile çalışır | Model sürümleri arasında işaret kayması | Çok provider'lı sistemler; aynı zamanda JSON olması gereken cevaplar |
+| Prompt'la istenen birebir alıntılar | Tam alıntılanan aralık | Substring eşleşmesiyle kontrol edilir | Tam | Her alıntı için output token'ları | Kullanıcıya alıntının gösterildiği yüksek riskli cevaplar |
+| Provider'ın yerel atıfları | Provider'a göre cümle, sayfa, blok ya da dosya | Verilen dokümanlar için API tarafından garanti edilir | Provider'ın yanıt biçimi | Lock-in; structured output'un kullanılamaması gibi özellik etkileşimleri | Ayrıştırma yapmadan hassas aralık isteyen tek provider'lı sistemler |
+| Sonradan atıf | Herhangi biri, atıf adımı seçer | Yapısı gereği kontrol edilir | Tam | Ek retrieval ve doğrulama geçişi; sadakat yok | Atıf yapamayan bir modelin ya da tool'un çıktısına atıf eklemek |
+| Önce alıntı, sonra cevap | Çıkarılan alıntılar tek kanıt olur | Substring eşleşmesiyle kontrol edilir | Tam | İki üretim geçişi | Modelin önce kanıtı daraltması gereken uzun dokümanlar |
+
+Son satır, yalnızca destek tablosunu değil sadakat tablosunu da değiştiren bir desendir. Model önce soruyla ilgili pasajları kelimesi kelimesine çıkarır, bir çözümleyici bunları kaynaklara karşı kontrol eder ve ikinci bir çağrı yalnızca doğrulanmış alıntıları context olarak kullanarak cevap verir. İkinci çağrı corpus'un geri kalanını hiç görmediği için, yaptığı bir iddia ya alıntılardan ya da parametrik bellekten gelir ve doğrulayıcı ilk durumu çok daha küçük bir öncüle karşı test edebilir. Modelin alıntılanmamış bilgi eklemesini engellemez; ama sonradan gerekçelendirmenin saklanabileceği alanı her istekte ikinci bir çağrı pahasına küçültür.
+
+İki provider etkileşimi pratikte tasarımları değiştirir. Structured output ile birleştirilemeyen atıflar, hem atıflı hem de makine tarafından tüketilen cevaplar için bir seçimi zorunlu kılar: ya ayrıştırma ve çözümleme işini kabul ederek bir JSON alanının içinde prompt'la istenen işaretler kullanılır, ya da yerel atıflar kullanılıp alanlar sonradan atıflı metinden çıkarılır; Anthropic'in dokümantasyonu bunu bir ayrıştırma prosedürü olarak tarif eder ve API'nin her alanın bir değere ve bir atıfa sahip olacağını garanti etmediğini açıkça belirtir. Offset birimleri de farklıdır: Gemini'nin segment offset'leri byte offset'idir, Anthropic'in düz metin atıfları ise karakter offset'i kullanır; dolayısıyla aralıkları karakter indeksiyle vurgulayan bir renderer, byte offset'li bir yanıtta ilk ASCII olmayan karakterden sonraki her vurguyu yanlış yere koyar. Türkçe, Almanca ya da aksanlı karakter içeren herhangi bir metinde bu, neredeyse her vurgu demektir. Trade-off'un structured output tarafı [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfasında anlatılır.
+
+### Grounding Politikası Parametreleri
+
+Pipeline'ın davranışını az sayıda parametre belirler ve bunlar bir prompt gibi sürümlenip route'a bağlanmalıdır; çünkü herhangi birinin değişmesi kullanıcılara gösterilen şeyi değiştirir.
+
+```yaml
+# Illustrative grounding policy; keys are this platform's, not a product's
+route: benefits-eligibility
+citation:
+  mode: native            # native | markers | quotes | posthoc
+  granularity: sentence   # chunk | sentence
+  require_on: factual     # every factual claim must cite
+verification:
+  inline: nli-small-v3    # runs on every claim
+  sampled: llm-judge-v2   # runs on 5% of answers, async
+  threshold: 0.80         # entailment score to count as supported
+policy:
+  uncited: strip
+  partial: flag
+  unsupported: strip
+  max_stripped_share: 0.40  # above this, abstain instead of answering
+  regenerate_attempts: 1
+```
+
+En çok dikkati `max_stripped_share` parametresi hak eder. Bu değerin altında cevap, desteklenmeyen iddiaları çıkarılmış olarak gösterilir; üstünde ise sistem cevap vermeyi reddeder ve kaynakların soruyu kapsamadığını söyler. Çok düşük ayarlanırsa asistan doğrulayıcı her emin olmadığında reddeder; çok yüksek ayarlanırsa büyük kısmı çıkarılmış ve artık tutarlı olmayan cevaplar gösterir. Doğru değer akıl yürüterek değil, birkaç ayarda bir cevap örneklemi incelenerek bulunur. `threshold`, yukarıdaki taramadaki çalışma noktasıdır ve belirli bir doğrulayıcı sürümüne aittir; onu yeni bir doğrulayıcıya değiştirmeden taşımak, çıkarılan iddia oranını sessizce değiştirmenin yaygın bir yoludur.
+
+### Bu Sistemde Grounding'i Ölçmek
+
+Farklı sorulara yanıt veren üç metrik ailesine ihtiyaç vardır. ALCE anlamındaki citation recall ve precision desteği ölçer: iddiaların ne kadarının atıflarınca gerektirildiğini ve atıfların ne kadarının katkı sağladığını. Cevap düzeyindeki oranlar kullanıcının deneyimini ölçer: en az bir desteklenmeyen iddia gösteren cevapların payı, abstention yapan cevapların payı ve kısmen budanan cevapların payı. Faithfulness ve context precision gibi RAG metriklerinin genel tasarımı ve nasıl toplulaştırıldıkları [Metrik Tasarımı](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasının konusudur; bu sayfa yalnızca atıflara özgü olanı ekler.
+
+Sadakat istek başına ölçülemez; ama karşı-olgusal testlerle offline olarak tahmin edilebilir. Yanıtlanmış soruların bir örneklemini alın, context'teki atıf yapılan pasajı çıkarın ya da değiştirin ve yeniden üretin. Kanıtı ortadan kalktığında iddia değişmeden kalıyorsa, onu üreten şey atıf değildi. Tamamlayıcı bir test, modelin muhtemel önceliğiyle çelişen bir pasaj ekler, örneğin yaygın olarak yayınlanmış değerlerden farklı güncellenmiş bir ücret, ve cevabın pasajı ne sıklıkla izlediğini ölçer. Cevapları vakaların diyelim ki %98'inde pasajı izleyen bir sistemin risk profili, %80'de kalan bir sistemden farklıdır; ikisinin citation precision'ı aynı olsa bile. Bu testler [CI/CD'de Eval](/ai-systems-architecture/tr/evaluation/evals-in-delivery/evals-in-cicd/) sayfasında anlatılan regression suite'ine aittir ve bir model değişikliğinden sonra yeniden çalıştırılacak ilk şeydir.
+
+Doğrulayıcının kendisi de ölçülmelidir. Sistemin kendi trafiğinden alınmış, insan tarafından etiketlenmiş ve üç ayda bir yenilenen birkaç yüz iddia-aralık çiftlik bir set, doğrulayıcının duyarlılığını ve false positive oranını verir; bu set olmadan her grounding metriği, bilinmeyen bir şeyin bilinmeyen bir şeyle çarpımıdır. Bir regresyon, sabit ya da iyileşen bir doğrulayıcı geçme oranıyla birlikte örneklemde insan tarafından yargılanan desteklenmeyen oranların yükselmesi biçiminde görünür; bu, doğrulayıcının kaydığı anlamına gelir ve yalnızca insan örneklemi çalışmaya devam ederse tespit edilebilir.
+
+## Atıfların Güvenliği ve Yönetişimi
+
+Atıflar saldırı yüzeyini üç yerde genişletir. Birincisi, [Prompt Injection](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında derinlemesine ele alınan, retrieve edilen içerik üzerinden dolaylı prompt injection'dır. Bir pasaj, modele kendisini desteklemediği iddialar için kaynak göstermesini ya da saldırganın kontrolündeki bir URL'yi bir cevabın kaynağı olarak sunmasını söyleyebilir. Bir destek doğrulayıcısı ilk durumu ancak enjekte edilen pasaj iddiayı da içermiyorsa yakalar; yanlış iddiayı ve onun "kanıtını" aynı dokümana yazan bir saldırgan, kusursuz grounded bir yanlış cevap üretir. Atıf bu durumda bir güvenilirlik yükselticisi olarak çalışır: kullanıcılar atıflı bir cevaba atıfsız olandan daha çok güvenir ve atıf saldırganın metnini gösterir. Önlem yukarı akıştadır, kaynak güveninde ve ingestion denetimlerinde; buna ek olarak atıfların yalnızca sistemin kendi çözümlenmiş referanslarına bağlanmasını, model çıktısından alınan URL'lere asla bağlanmamasını şart koşan bir render kuralı gerekir.
+
+İkincisi, atıf metadata'sı üzerinden ifşadır. Bir atıf, doküman başlığını, bir yolu, bir sayfa numarasını ve alıntılanan bir aralığı gösterir. Retrieval adımı yetkilere uyduysa ama renderer başlıkları global bir katalogdan çözümlüyorsa ya da atıflarıyla birlikte cache'lenmiş bir cevap farklı haklara sahip bir kullanıcıya sunuluyorsa, atıf cevabın kendisinin sakladığını sızdırır. Her atıf, işaret ettiği chunk'ın erişim kontrol listesini devralır; bu kural [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında ortaya konur ve renderer bu kontrolü gösterim anında yeniden yapmalıdır.
+
+Üçüncüsü denetlenebilirliktir. Bankacılık ya da sigortacılık gibi regüle alanlarda, bir karara bilgi veren bir cevabın yeniden kurulabilmesi gerekir: hangi iddia, hangi kaynak, hangi sürüm, hangi doğrulayıcı, hangi karar. Bu, atıfların değişebilir dokümanlara değil, değişmez sürümlere işaret etmesini gerektirir. "Ücret Tarifesi, bölüm 4" şeklindeki bir atıf, tarife revize edildikten sonra doğrulanamaz; saklanan bir sürüme içerik hash'i ve offset aralığıyla yapılan bir atıf ise o sürüm saklandığı sürece doğrulanabilir. Kaynak sürümlerini [Event Sourcing](https://gorkemsari.github.io/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-sourcing/) yaklaşımındaki gibi yalnızca eklemeli bir geçmiş olarak saklamak bu yeniden oynatmayı mümkün kılar; bu sürümlerin saklama süresi de onlara atıf yapan cevapların saklama süresinden kısa olmamalıdır. Çıktıları girdilere bağlayan lineage modeli [AI Çıktıları için Data Lineage ve Provenance](/ai-systems-architecture/tr/data-governance/quality-provenance/lineage-provenance/) sayfasının konusudur. Kaynakların ve belirsizliğin kullanıcıya nasıl sunulacağı, kısmen budanmış ve çıkarılmış cevapların nasıl gösterileceği de dahil olmak üzere, [Belirsizliği ve Kaynağı İletmek](/ai-systems-architecture/tr/product-integration/product-surface/uncertainty-sources/) sayfasında ele alınır.
+
+Hukuk alanı, bu güvence eksik olduğunda ne olduğunu gösterir. Magesh ve arkadaşları, yetkili hukuki kaynaklara dayandığı iddiasıyla pazarlanan AI hukuk araştırma araçlarını değerlendirdi ve test ettikleri Lexis+ AI ile Thomson Reuters araçlarının her birinin kendi benchmark'larında zamanın %17'si ile %33'ü arasında hallucination ürettiğini buldu; bu oran genel amaçlı bir chatbot'tan düşüktü ama hallucination'sız olma iddialarından çok uzaktı (*Journal of Empirical Legal Studies*, 2025; preprint Mayıs 2024). Tipolojileri yalnızca yanlış bir cevabı değil, atıf yapılan kaynağın desteklemediği yanlış temellendirilmiş (misgrounded) bir cevabı da hallucination sayar; bu, bu sayfadaki doğrulayıcının yakalamak için var olduğu yanlış atıf hatasıdır.
+
+:::danger[Atıflı yanlış bir cevap, atıfsız olandan daha kötüdür]
+Bir atıf okuyucuya kontrol etmenin gereksiz olduğunu söyler. Atıf yapılan pasaj iddiayı desteklemediğinde ya da pasajın kendisi yanlış veya enjekte edilmiş olduğunda, atıf bir hatayı güvenilen bir hataya dönüştürür. Çözümleyicinin üretmediği bir atfı asla render etmeyin, model çıktısından alınan bir URL'ye asla bağlantı vermeyin ve desteklenmiyor olarak işaretlenmiş bir iddiayı atfı yerinde duracak şekilde asla göstermeyin.
+:::
+
+## Hata Türleri ve Operasyon
+
+Grounding hataları neredeyse hiç hata fırlatmaz. Yanlış atfedilmiş bir atıf, doğru olanla tıpatıp aynı görünür; tek sinyaller doğrulayıcı kararları, örneklenmiş insan incelemesi ve kullanıcı bildirimleridir. Aşağıdaki her hata türü, onu bir kullanıcıdan önce tespit eden adlandırılmış bir sinyale ihtiyaç duyar.
+
+```mermaid
+timeline
+    title Silent grounding regression after a generator upgrade
+    Day 0 : Generator model upgraded, offline answer-quality evals pass
+          : Citation markers now placed after the paragraph, not each sentence
+    Day 1 : Inline verifier pass rate unchanged at 94 percent
+          : Uncited-claim rate rises from 3 to 11 percent, no alert defined
+    Day 4 : Sampled LLM judge shows unsupported shown claims at 6 percent
+    Day 6 : User reports a wrong eligibility answer with a valid-looking citation
+    Day 7 : Rollback, alert added on uncited-claim rate per model version
+```
+*Örnek amaçlı bir incident. Doğrulayıcı yalnızca atıf taşıyan iddiaları kontrol eder; bu yüzden modelin atıfları yerleştirdiği yerin değişmesi iddiaları onun görüş alanının dışına taşıdı.*
+
+Bu incident, grounding metriklerinin neden birlikte okunması gerektiğini gösterir. Inline geçme oranı sabit kaldı, çünkü doğrulayıcı yalnızca atıflı iddiaları kontrol ediyordu ve paragraf düzeyindeki işaretler cümlelerin çoğunu atıfsız bıraktı; atıfsız cümleler hiç doğrulanmadı ve esnek bir route'ta gösterildi. Offline eval'ler geçti, çünkü atıf yerleşimini değil cevap doğruluğunu puanlıyorlardı. Tespit, değişiklikten üç gün sonra, cevapların tamamını puanlayan örneklenmiş judge'dan geldi. Önlemler, üretici sürümü başına atıfsız iddia oranı üzerinde bir alarm, regression suite'inde atıf yerleşimi testleri ve bir route'un davranışındaki her değişiklikte olduğu gibi üretici değişiklikleri için canary rollout'tur; sürüm mekaniği [Prompt, Model ve Konfigürasyon için Değişiklik Yönetimi](/ai-systems-architecture/tr/llmops/operations/change-management/) sayfasında ele alınır.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Uydurma kaynak | Prompt'la istenen işaretler; model bir takma ad ya da alıntı uydurur | Verilmemiş bir kaynağa atıf ya da kaynakta geçmeyen bir alıntı | Çözümleyicinin uydurma atıf oranı | Çıkarmak; takma ad tablosu; yerel atıflar ya da alıntı substring kontrolleri |
+| Yanlış atıf | İddia bir pasajdan çıkarılır, komşu bir pasaja atfedilir | Geçerli işaretçi, atıf yapılan aralık iddiayı desteklemez | Doğrulayıcının desteklenmeyen oranı; örneklenmiş incelemede citation precision | Cümle düzeyinde taneciklilik; doğrula ve çıkar; kanıtı yeniden sırala |
+| Sonradan gerekçelendirilmiş atıf | İddia parametrik bellekten gelir, atıf sonradan eklenir | Doğru, desteklenmiş ve kanıttan kaynaklanmamış; kaynaklar değişince ayrışır | Karşı-olgusal çıkarma ve çelişki testleri | Önce alıntı deseni; yalnızca alıntılardan cevap verme talimatı; abstention |
+| Atıfsız içerik | Model işaretleri paragraf başına koyar ya da atlar | Atıfsız gösterilen cümleler | Model ve prompt sürümü başına atıfsız iddia oranı | Katı route atıfsız iddiaları çıkarır; CI'da yerleşim testleri |
+| Bayat ya da kaymış aralık | Kaynak yeniden ingest edilir; offset'ler ya da sürümler değişir | Vurgular yanlış metni gösterir; denetim yeniden oynatması başarısız olur | Saklanan atıflarda çözümleme hataları; yeniden oynatmada hash uyuşmazlığı | İçerik hash'lerine ve sürümlere atıf; atıf yapılan sürümleri saklamak |
+| Offset birimi uyuşmazlığı | Byte offset'leri karakter offset'i olarak render edilir | Vurgular ilk ASCII olmayan karakterden sonra kayar | ASCII olmayan fixture'larla render testleri | Offset'leri adapter'da normalize etmek; provider başına test |
+| Doğrulayıcı kayması ya da aşırı katılık | Yeni doğrulayıcı sürümü ya da alan kayması | Artan abstention, kısalan cevaplar ya da insan örnekleminde artan desteklenmeyen oran | Doğrulayıcı sürümü başına çıkarılan ve abstention oranları; insan etiketli set | Eşiği doğrulayıcı sürümü başına yeniden kalibre etmek; yeni doğrulayıcıyı önce gölgede çalıştırmak |
+| Grounded injection | Saldırgan iddiayı ve kanıtını ingest edilen bir kaynağa yazar | Desteklenmiş, atıflı, yanlış cevap | Kaynak güveni sinyalleri; yeni ingest edilen kaynaklarda anomali tespiti | Ingestion denetimleri; yüksek riskli route'lar için güvenilir kaynak allowlist'leri |
+
+Tespit sütunu iddia başına telemetri varsayar. Her cevabın trace'i, iddia başına atıf takma adlarını, çözümlenmiş kaynak sürümlerini, çözümleyici sonucunu, doğrulayıcı puanını ve sürümünü ve politika eylemini taşımalıdır. Bu alanlar [LLM Observability Temelleri: Trace, Token ve Maliyet](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında anlatıldığı gibi trace'te bulunduğunda ve [Dağıtık İzleme](https://gorkemsari.github.io/distributed-systems/tr/observability/logs-metrics-traces/distributed-tracing/) sayfasındaki gibi diğer span attribute'ları gibi yayıldığında, her satırın sinyali model, prompt ve doğrulayıcı sürümüne göre kırılmış sıradan bir dashboard'a dönüşür. Grounding başarısız olduğunda retrieval'ın kanıtı mı kaçırdığı, yoksa üretimin onu mu görmezden geldiği sorusu kendi başına bir teşhis problemidir ve [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasında ele alınır.
+
+Yeni bir doğrulayıcı sürümü asla doğrudan inline konuma geçmemelidir. Onu, kullanıcıların gördüğünü etkilemeden mevcut doğrulayıcıyla aynı iddiaları puanlayarak shadow modda çalıştırmak, [Gölge Dağıtım](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/shadow-deployment/) sayfasındaki gibi, çıkarılan iddia ve abstention oranlarını kullanıcıya görünür olmadan önce gerçek trafikte ortaya çıkarır; iki doğrulayıcı arasındaki anlaşmazlık kümesi de insan etiketlemesine göndermek için en verimli örneklemdir.
+
+:::tip[Doğrulayıcının hiç görmediğini sayın]
+Doğrulayıcı geçme oranları yalnızca doğrulayıcıya ulaşan iddiaları tanımlar. Paydayı izleyin: çıkarılan iddialar, atıflı iddialar, çözümlenen iddialar, doğrulanan iddialar. Doğrulanan iddia payı düşerken sabit kalan bir geçme oranı bir grounding regresyonudur ve bir model ya da prompt değişikliğinden sonra en sık görülen regresyon budur.
+:::
+
+## Katı Grounding Ne Zaman Değer
+
+Cevaplar finansal, hukuki, tıbbi ya da hak sahipliğine ilişkin sonuçları olan kararlara bilgi veriyorsa, corpus yetkili bir kaynaksa ve modelin önceliğinin onunla çelişmesi muhtemelse (dahili politikalar, güncel fiyatlar, yeni regülasyonlar) ve bir denetçi daha sonra bir cevabın neye dayandığını sorabilecekse, çözümleyicili ve inline doğrulayıcılı iddia düzeyinde atıflar kullanın. Bu ortamlarda desteklenmeyen iddiaları çıkarın, çıkarılan pay eşiğinin üzerinde abstention yapın, değişmez sürümlere atıf yapın ve insan tarafından etiketlenmiş bir doğrulayıcı kalibrasyon seti tutun.
+
+Kullanıcıların kaynakları okuması bekleniyorsa ve atıfın işi gezinmeyse, örneğin bir doküman koleksiyonu üzerindeki araştırma asistanında, inline doğrulayıcı olmadan ve örneklenmiş offline doğrulamayla atıflar kullanın. Burada citation precision iddia başına güvenceden daha önemlidir ve sonradan atıf ya da chunk düzeyinde atıflar çoğu zaman yeterlidir. Bu tür cevapları doğrulanmış olarak sunmayın.
+
+Dokümanlar uzun, sorular dar ve sadakat latency'den daha önemliyse, örneğin sözleşme ya da regülasyon soru-cevaplarında, önce alıntı desenini kullanın. Birçok pasaj gerektiren sentez soruları için kullanmayın; orada alıntı çıkarma adımı darboğaz olur ve kanıt düşürür.
+
+Kanıtla ilgili olmayan üretim görevleri için iddia düzeyinde grounding kurmayın: taslak yazma, yeniden yazma, kullanıcının verdiği ve görebildiği metni özetleme ya da yaratıcı işler. Atıfları kaynak kalitesinin yerine koymayın: bir doğrulayıcı doğruluğu değil desteği kanıtlar ve denetlenmemiş kaynaklardan retrieval yapan bir route atıflardan doğruluk değil ikna gücü kazanır. Retrieval olmadan üretilmiş bir cevaba, sonradan yapılan bir arama onunla örtüşen pasajlar bulsa bile, arayüz kaynakların sonradan bulunduğunu ve cevabı temellendirmek yerine teyit ettiğini açıkça belirtmedikçe atıf eklemeyin.
+
+## İleri Okuma
+
+- Tianyu Gao, Howard Yen, Jiatong Yu, and Danqi Chen, *Enabling Large Language Models to Generate Text with Citations*, EMNLP, 2023.
+- Nelson F. Liu, Tianyi Zhang, and Percy Liang, *Evaluating Verifiability in Generative Search Engines*, Findings of EMNLP, 2023.
+- Hannah Rashkin, Vitaly Nikolaev, Matthew Lamm, Lora Aroyo, Michael Collins, Dipanjan Das, Slav Petrov, Gaurav Singh Tomar, Iulia Turc, and David Reitter, *Measuring Attribution in Natural Language Generation Models*, Computational Linguistics, 2023.
+- Luyu Gao, Zhuyun Dai, Panupong Pasupat, Anthony Chen, Arun Tejasvi Chaganty, Yicheng Fan, Vincent Y. Zhao, Ni Lao, Hongrae Lee, Da-Cheng Juan, and Kelvin Guu, *RARR: Researching and Revising What Language Models Say, Using Language Models*, ACL, 2023.
+- Jonas Wallat, Maria Heuss, Maarten de Rijke, and Avishek Anand, *Correctness is not Faithfulness in RAG Attributions*, arXiv:2412.18004, 2024.
+- Varun Magesh, Faiz Surani, Matthew Dahl, Mirac Suzgun, Christopher D. Manning, and Daniel E. Ho, *Hallucination-Free? Assessing the Reliability of Leading AI Legal Research Tools*, Journal of Empirical Legal Studies, 2025.
