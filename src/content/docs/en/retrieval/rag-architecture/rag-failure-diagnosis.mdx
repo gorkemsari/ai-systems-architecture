@@ -1,3 +1,268 @@
 ---
 title: "Diagnosing RAG Failures: Retrieval or Generation?"
+description: How to attribute each wrong RAG answer to the stage that lost it, using evidence lineage, oracle-context replays, and judges corrected for their error rates.
+lastUpdated: 2026-12-21
 ---
+
+Diagnosing a RAG failure means assigning a wrong answer to the earliest stage of the pipeline whose correction would have produced a correct answer: the corpus that never contained the fact, the parser that destroyed it, the index that held a stale copy, the search that did not find it, the ranker that cut it, the context assembler that dropped it, or the generator that had it in front of it and still answered wrongly. The classification is per answer, and its aggregate is the only reliable input for deciding where engineering effort goes. A team that sees "answer correctness 81%" on a dashboard knows that something is wrong; it does not know whether to re-chunk the corpus, change the reranker, or rewrite the prompt, and these fixes have nothing in common.
+
+The problem is that every failure looks the same from the outside. A fluent wrong answer produced from a missing chunk and a fluent wrong answer produced from a present but ignored chunk have the same text, the same latency, and often the same confident tone. Without a method, teams tend to attribute failures to whichever component they own or understand best, usually the prompt, because it is the cheapest thing to change. Prompt changes then move aggregate scores by small amounts in both directions while the actual cause, often an ingestion or ranking defect, remains in place. The general argument that a retrieval pipeline's quality is bounded by its recall is made in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/); this page is about measuring, per answer and per route, where the bound was hit.
+
+The core trade-off is between causal certainty and coverage. Observational signals, such as an LLM judge scoring whether the retrieved context was relevant, can run on every production answer, but they estimate correlation and carry their own error rates. Counterfactual interventions, such as replaying a failed question with the correct evidence injected into the context, establish what would have fixed the answer, but they need a labeled notion of the correct evidence, pinned versions of every component, and human time. A diagnosis program uses the cheap signals to decide which answers deserve the expensive treatment, and uses the expensive treatment to measure how wrong the cheap signals are.
+
+## The Evidence Chain: Where a Correct Answer Can Be Lost
+
+Every correct RAG answer depends on a chain of custody for its evidence. The fact must exist in a source document, survive parsing and chunking intact, be present in the index version that served the request, appear among the search candidates, survive reranking into the final top k, survive context assembly (deduplication, authorization filtering, token budgeting), and finally be used correctly by the generator. Each link either passes the evidence forward or loses it, and the gold evidence (the minimal set of source passages that a careful human would need to answer the question correctly) can be traced through the chain for any single request.
+
+```mermaid
+flowchart TD
+    S["Source systems: does the fact exist?"] --> P["Parsed and chunked: is it intact in a chunk?"]
+    P --> I["Index version used: is the chunk present and current?"]
+    I --> C["Candidates, e.g. top 50: was it found?"]
+    C --> K["Reranked final k, e.g. 8: did it survive?"]
+    K --> A["Assembled context: was it kept after filters and budget?"]
+    A --> G["Generator output: was it used, and used faithfully?"]
+    S -.->|"lost here"| F1["Missing content"]
+    P -.-> F2["Ingestion loss"]
+    I -.-> F3["Stale or absent in index"]
+    C -.-> F4["Retrieval miss"]
+    K -.-> F5["Ranking miss"]
+    A -.-> F6["Assembly loss"]
+    G -.-> F7["Generation failure"]
+```
+*The evidence chain for one request. Each checkpoint is a yes-or-no question about the gold evidence, and the first "no" names the failure class.*
+
+The diagram encodes the attribution rule: a failure belongs to the first checkpoint where the gold evidence is absent. The rule follows from the pipeline's structure. Every stage can only pass forward what it received, so a later stage cannot recover evidence lost earlier, and a fix applied downstream of the loss point cannot raise recall for that question. Fixing the reranker does nothing for a fact the parser turned into garbage; rewriting the prompt does nothing for a chunk that was never retrieved. The rule also gives each class a different owner: content gaps go to the people who maintain the corpus, ingestion and index classes to the data pipeline, retrieval and ranking classes to the search configuration, assembly to the orchestrator, and generation to the prompt, the model choice, and the grounding controls.
+
+The rule has one deliberate exception. The generator can produce a correct answer without the evidence, from its parametric knowledge, and the opposite: it can produce a wrong answer even when the context is fine. Joren and colleagues (*Sufficient Context*, ICLR 2025) found that the models they studied answered correctly 35-62% of the time when the context was judged insufficient, which means that "the answer was correct" is not proof that retrieval worked. For a corpus of private documents, a correct answer without evidence is usually a guess that happened to land, and it is a latent failure: the same question about a figure that changed next quarter will be answered with the old figure. A diagnosis program therefore samples correct answers as well as wrong ones and checks the chain for both.
+
+### Barnett's Failure Points Mapped to Checkpoints
+
+Barnett and colleagues (*Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN 2024) named seven failure points from three deployed systems, summarized in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/). The chain above refines their retrieval side in two places that matter operationally. It splits their "missing content" into content that never existed and content that existed but was lost in parsing, because the first is fixed by writing documents and the second by fixing a parser. And it separates the index version from the search, because a stale or half-rebuilt index produces failures that look like retrieval misses but are fixed by an operational action, not by tuning search. The generation side keeps their distinction between "not extracted" and wrong format or specificity, and adds two classes that grounding work made visible: unsupported additions (claims the evidence does not contain) and source conflicts (two retrieved passages disagree and the generator picks the wrong one).
+
+### What the Trace Must Record
+
+The chain can only be walked after the fact if each checkpoint left a record. For every answer, the trace needs the original question and every query actually issued (after rewriting or decomposition), the index identifier and version, the full candidate list with identifiers, ranks, and scores before reranking, the reranked list with scores, the identifiers of the chunks placed in the final prompt and their positions, the identifiers of chunks removed by authorization filters or budget truncation with the reason, the model identifier and sampling parameters, the prompt template version, and the answer with its citations. Storing identifiers rather than chunk text keeps the record small, but only works if the chunk store is versioned, so that an identifier still resolves to the exact text the model saw after the index has been rebuilt.
+
+Standard tooling has converged on most of these fields. The OpenInference conventions used by Arize Phoenix define `RETRIEVER` and `RERANKER` span kinds, with `retrieval.documents` carrying each document's `document.id`, `document.score`, and content, and `reranker.input_documents`, `reranker.output_documents`, and `reranker.top_k` on the reranker span. The OpenTelemetry GenAI conventions list `retrieval` as a well-known `gen_ai.operation.name` value with attributes such as `gen_ai.retrieval.query.text` and `gen_ai.retrieval.documents`, at development stability and in the process of moving to a dedicated GenAI conventions repository (both as of December 2026). Neither convention records the pre-filter candidate list or the reason a chunk was dropped during assembly, and those are the two fields that separate ranking misses from assembly losses; they have to be added as custom attributes. The span model and its propagation are described in [OpenTelemetry for GenAI](/ai-systems-architecture/en/llmops/observability/otel-genai/) and, for the underlying mechanism, [Distributed Tracing](https://gorkemsari.github.io/distributed-systems/en/observability/logs-metrics-traces/distributed-tracing/).
+
+:::caution[A chunk identifier without a version is not evidence]
+If the trace stores only `chunk_id` and the index is rebuilt with new chunk boundaries, the identifier resolves to different text, or to nothing. Every diagnosis after the rebuild then reads the wrong evidence and misclassifies the failure. Store an index version and a content hash with each identifier, and retain old chunk versions for at least as long as the diagnosis window, subject to the retention limits discussed below.
+:::
+
+## Locating the Gold Evidence, Then Intervening
+
+The procedure has three steps for each failing answer: establish what evidence a correct answer required, walk the chain to find where that evidence was lost, and, where the walk alone cannot decide, run an intervention that changes one stage and observes whether the answer becomes correct.
+
+### Establishing the Gold Evidence
+
+A reviewer reads the question, the wrong answer, and the expected answer, and identifies the source passages that support the expected answer. This is the most expensive step, and it has a bias that corrupts the whole classification if left alone. Reviewers searching for the gold passage with the production search interface find what the production retriever finds; when it fails to surface the passage, they conclude that the corpus lacks it, and a retrieval miss is recorded as missing content. The labeling search must be stronger than the system under diagnosis: exhaustive keyword search over the raw source files, exact nearest-neighbor search over all chunks, and direct access to the source systems, so that "not in the corpus" means the reviewer looked somewhere the retriever cannot.
+
+Questions that need several facts have several gold passages, and partial retrieval is a retrieval failure even if the answer is half right. Claim-level accounting handles this better than document-level accounting. RAGChecker (Ru and colleagues, NeurIPS 2024 Datasets and Benchmarks Track) splits the reference answer into claims and measures claim recall, the share of reference claims entailed by the retrieved chunks; a question whose answer has four claims and whose context entails three of them has a claim recall of 0.75, which locates the missing quarter precisely. The gold evidence set for a golden dataset question is maintained as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and it must be re-validated when source documents change, or the diagnosis will measure recall against passages that no longer exist.
+
+### Walking the Chain
+
+With the gold evidence identified, most failures are classified by lookups in the trace, without any model call. The decision tree below is the order of those lookups.
+
+```mermaid
+flowchart TD
+    Q["Failing answer with gold evidence identified"] --> E1{"Gold fact in any source?"}
+    E1 -->|"no"| MC["Missing content"]
+    E1 -->|"yes"| E2{"Intact in a chunk of the served index version?"}
+    E2 -->|"no, garbled or split"| IL["Ingestion loss"]
+    E2 -->|"no, old or absent version"| ST["Stale index"]
+    E2 -->|"yes"| E3{"In candidate list?"}
+    E3 -->|"no"| X{"Exact kNN or keyword search finds it?"}
+    X -->|"exact kNN yes"| AN["Retrieval miss: ANN or filter"]
+    X -->|"keyword only"| EM["Retrieval miss: representation"]
+    X -->|"neither"| QF["Retrieval miss: query formulation"]
+    E3 -->|"yes"| E4{"In final top k?"}
+    E4 -->|"no"| RK["Ranking miss"]
+    E4 -->|"yes"| E5{"In assembled prompt?"}
+    E5 -->|"no"| AS["Assembly loss"]
+    E5 -->|"yes"| GEN["Generation side: run interventions"]
+```
+*The diagnostic decision tree. Every branch above the last is decided from trace data and the gold evidence; only the generation side needs replays.*
+
+The retrieval-miss branch is split three ways because the three causes have different fixes. If an exact nearest-neighbor search over the same embeddings ranks the gold chunk within the candidate depth but the production approximate search did not return it, the loss is in the index: the approximate nearest neighbor (ANN) parameters trade recall for speed, or a metadata filter applied after the graph search removed it, both covered in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/) and, for permission filters, [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/). If exact search on embeddings also misses but a keyword search finds the passage, the query and the passage are close lexically and far apart in embedding space, typically product codes, regulation article numbers, or internal jargon; the fix is [hybrid search](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/) or a different [embedding model](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/). If neither finds it from the issued query, but the reviewer's own query does, the query was the problem, and the fix lives in [Query Transformation](/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/).
+
+Assembly losses are the class most often misattributed, because they are invisible unless the trace records what was removed. A chunk can be in the reranked top k and never reach the model: a deduplication step drops it as a near-duplicate of a less useful chunk, a token budget truncates the evidence block from the bottom, or an authorization filter applied late removes it for a user who is, in fact, entitled to it. The budget policies that cause most of these are designed in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/).
+
+### Interventions on the Generation Side
+
+When the gold evidence was in the prompt and the answer was still wrong, the trace cannot say why, because the cause is in how the generator responded to that particular context. Interventions answer the question by changing one input and replaying. The replays run against pinned versions of the model, prompt template, and sampling parameters recorded in the trace, and each configuration is sampled several times, because a single replay of a sampled generator can land on either side of a borderline answer by chance.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Replay harness
+    participant T as Trace store
+    participant C as Versioned chunk store
+    participant L as Generator, pinned version
+    participant J as Judge
+    H->>T: load failing trace
+    T-->>H: question, chunk ids, versions, prompt version
+    H->>C: resolve chunk ids at recorded versions
+    C-->>H: exact context as sent
+    loop 5 samples per arm
+        H->>L: A, original context
+        H->>L: B, gold evidence only
+        H->>L: C, gold evidence plus original distractors reordered
+    end
+    L-->>H: 15 answers
+    H->>J: grade answers against reference and evidence
+    J-->>H: correctness and support per answer
+    Note over H: Classify from the pattern of arm outcomes
+```
+*The replay harness for generation-side failures. Arm A reproduces the failure, arm B removes all noise, arm C keeps the noise but moves the gold evidence.*
+
+The pattern of outcomes across the three arms names the subclass. If arm A reproduces the failure and arm B, the oracle-context arm, answers correctly, the generator can use the evidence when it stands alone, so the failure is interference from the other chunks; the oracle-context test from [Prompting vs. RAG vs. Fine-Tuning](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) applied to a single production trace. Arm C then separates position from content: if moving the gold chunk to the beginning or end of the evidence block fixes the answer, the cause is positional, consistent with the lost-in-the-middle effect that Liu and colleagues measured (*Lost in the Middle*, TACL 2024); if it does not, the distractors themselves pull the answer, which is what RAGChecker calls relevant noise sensitivity, a wrong claim entailed by a retrieved chunk that is on topic. If arm B also fails, the generator cannot produce the answer even from clean evidence: the question needs reasoning the model does not perform reliably, the evidence is ambiguous, or the expected answer is wrong, and the reviewer has to read the evidence to tell which.
+
+Two more subclasses are read from the answer's claims rather than from the arms. An unsupported addition is a claim in the answer that no retrieved chunk entails; the claim-level support check from [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/) detects it, and RAGChecker reports it as its hallucination metric. A source conflict is a failure where two retrieved chunks disagree, for example an old and a current version of a fee schedule, and the answer follows the wrong one; the generator behaved reasonably and the real defect is in the corpus or in the freshness of the index, so the reviewer reassigns it upstream. Format and specificity failures (a correct answer too vague to act on, or in the wrong shape) close the list; they are prompt and output-contract problems and are usually visible without replay.
+
+:::note[Stochastic outcomes are a class of their own]
+If the oracle arm answers correctly in three of five samples, the honest classification is unstable generation, not "generation works". Record the per-arm success rate instead of a binary verdict. A failure that reproduces in one sample of five is a different engineering problem, usually solved by stronger instructions, a support check, or a different model, from one that reproduces in five of five.
+:::
+
+### Worked Example: From 300 Labeled Failures to a Work Plan
+
+Assume, for illustration, an internal policy assistant answering 40,000 questions a week, of which reviewers estimate 8% are wrong, about 3,200 wrong answers a week. A team draws 300 failing answers, half from user thumbs-down and half from a random sample graded by reviewers, and runs each through the chain and, where needed, the replay harness. The resulting distribution, also illustrative, is shown below.
+
+```mermaid
+xychart-beta
+    title "Illustrative failure attribution, 300 labeled failures"
+    x-axis ["Missing", "Ingestion", "Stale", "Retrieval", "Ranking", "Assembly", "Interference", "Unsupported", "Conflict", "Format"]
+    y-axis "Failures" 0 --> 70
+    bar [33, 24, 15, 63, 45, 12, 54, 30, 15, 9]
+```
+*Counts per failure class in the illustrative sample. The six classes on the left lose the evidence before generation; the four on the right are generation-side.*
+
+The six retrieval-side classes account for 192 of 300 failures, 64%, and the generation side for 108, 36%. The first reading is that the prompt, which the team had been iterating on, can address at most about a third of failures, and the single largest class, retrieval misses at 21%, is untouched by any prompt change. The second reading is about uncertainty. With 300 samples, the 95% confidence interval for a 21% share is about plus or minus 4.6 percentage points, from roughly 16% to 26%, which is tight enough to rank the large classes but not to rank assembly (4%) against stale index (5%), whose intervals overlap almost entirely. If the team wants to compare a route that contributes only 40 of the 300 failures, the interval on a 21% share widens to about plus or minus 12.6 points, and segment-level conclusions need a larger targeted sample.
+
+The distribution becomes a work plan once each class is paired with an expected recovery rate. Suppose the search team expects a deeper candidate list and a reranker change to recover 60% of ranking misses, and hybrid search to recover half of retrieval misses; at 3,200 failures a week, those are about 3,200 x 0.15 x 0.6 = 288 and 3,200 x 0.21 x 0.5 = 336 recovered answers a week. A prompt change targeting interference, if it recovered 40% of that class, would recover about 3,200 x 0.18 x 0.4 = 230. The ranking is driven by the attribution, but the recovery rates are guesses until each fix is evaluated on the labeled failures it targets, which is the main reason to keep the 300 labeled cases: they become the regression set for each fix. The interaction also has to be measured: raising the candidate depth and the final k can lift recall while adding the on-topic distractors that cause interference, a trade-off RAGChecker's authors observed as rising noise sensitivity with rising claim recall across all generators they tested.
+
+The costs are lopsided. The replay harness ran on the 108 generation-side failures with 15 generator calls each; at an illustrative 8,000 input and 400 output tokens per call, priced at an illustrative 3 USD per million input and 15 USD per million output tokens, each call costs 0.030 USD and the whole replay about 49 USD. Exact nearest-neighbor search over a few million chunks is a batch job measured in minutes. The reviewers, at an assumed 6 minutes per failure for gold evidence labeling and classification, spent 30 hours. Human attention is the scarce resource, and every automation below exists to spend it on the failures where it changes a decision.
+
+## Automating the Diagnosis at Production Scale
+
+Manual diagnosis on a few hundred failures a quarter answers "where should we invest", but it cannot detect a regression introduced on Tuesday. Production needs signals computed on every answer, or on a large sample, that approximate the checkpoints of the chain without gold evidence.
+
+### Reference-Free Signals and What They Can Locate
+
+Three judgments can be made without a reference answer, and together they approximate the split between retrieval and generation. Context relevance asks whether the retrieved chunks bear on the question. Faithfulness, sometimes called groundedness, asks whether the answer's claims are entailed by the retrieved chunks. Answer relevance asks whether the answer addresses the question. TruLens popularized these three as the "RAG triad"; ARES (Saad-Falcon and colleagues, NAACL 2024) trains small judge models for the same three dimensions on synthetic data; Ragas implements them among a broader set that includes context precision, context recall, noise sensitivity, faithfulness, and response relevancy (per its metrics documentation as of December 2026). Context recall in Ragas and claim recall in RAGChecker need a reference answer; the others do not.
+
+The mapping from these signals to the chain is partial, and the gaps matter. Low context relevance with any answer points to the retrieval side, but it cannot distinguish missing content from a retrieval miss, because both produce irrelevant chunks. High context relevance with low faithfulness points to the generation side: the evidence was on topic and the answer went beyond it. High relevance and high faithfulness with a wrong answer is the hardest case: the answer faithfully restates a relevant but wrong or outdated chunk, a source conflict or a stale index that no reference-free signal can see. The sufficient-context autorater from Joren and colleagues adds a useful fourth judgment, whether the context contains enough to answer at all; their best rater, Gemini 1.5 Pro with one example, reached 93% accuracy on a 115-question human-labeled set, and a context judged insufficient followed by a confident answer is the signature of a retrieval failure masked by a guess.
+
+| Signal | Reference needed | What a low score points to | Blind spot | When to prefer |
+|---|---|---|---|---|
+| Context relevance | No | Retrieval side: miss, ranking, missing content | Cannot separate missing content from search failure | Always-on triage on all traffic |
+| Sufficient context | No | Evidence incomplete for this question | Partial sufficiency on multi-part questions | Detecting confident answers built on thin evidence |
+| Faithfulness, claim support | No | Generation side: unsupported additions | Faithful restatement of a wrong chunk | Gating answers in regulated domains |
+| Answer relevance | No | Off-topic or evasive answers | Says nothing about correctness | Detecting over-abstention and evasion |
+| Claim recall, context recall | Yes | Which reference claims never reached the context | Only on questions with references | Golden-set regression runs |
+| Counterfactual replay | Gold evidence | Interference, position, model capability | Cost and human labeling per case | Root-causing generation-side failures |
+
+### Correcting Judge Error Before Reading the Dashboard
+
+Every signal in the table except the replay is produced by a classifier, usually an LLM judge, and its error rates distort the distribution it reports. The distortion is worst exactly where diagnosis matters: in segments where the true failure class is rare. Assume a judge labels a failure "generation-side" with a sensitivity of 0.80 and a specificity of 0.85 against human labels. On a route where the true generation-side share among failures is 36%, the judge reports 0.36 x 0.80 + 0.64 x 0.15, about 38%, close to the truth. On a route where the true share is 10%, it reports 0.10 x 0.80 + 0.90 x 0.15, about 21.5%, more than double. A team reading the raw dashboard would invest in the generator for a route whose failures are overwhelmingly retrieval failures.
+
+The correction is standard. Given the judge's sensitivity and specificity measured on a human-labeled sample, the Rogan-Gladen estimator recovers the true share as the apparent share plus the specificity minus one, divided by the sensitivity plus the specificity minus one: (0.215 + 0.85 - 1) / (0.80 + 0.85 - 1) = 0.065 / 0.65 = 0.10. ARES takes a more general route, prediction-powered inference, which combines judge outputs on many examples with human labels on a few hundred to produce confidence intervals that account for judge error. Either way, the judge's error rates must be measured on the system's own traffic and re-measured whenever the judge model, the generator, or the corpus changes; how to build and calibrate such judges is covered in [LLM-as-Judge](/ai-systems-architecture/en/evaluation/measuring-quality/llm-as-judge/) and the human labeling side in [Human Evaluation](/ai-systems-architecture/en/evaluation/measuring-quality/human-evaluation/).
+
+:::tip[Sample failures from more than one source]
+User thumbs-down over-represents failures users can detect: obviously wrong or evasive answers. Confident, plausible, wrong answers, usually stale or conflicting evidence, are rarely reported. Draw diagnosis samples from three pools: explicit feedback, low automated scores, and a uniform random sample of all answers. Only the random pool estimates the true distribution; the other two find failures faster.
+:::
+
+### Configuring a Diagnosis Pipeline
+
+A production diagnosis pipeline runs judges on a sample of live traffic, routes suspicious answers to a review queue, and runs the replay harness on reviewed generation-side failures. Its configuration decides how much is caught and what it costs, and it should be versioned like the RAG pipeline itself. The keys below are illustrative, not a product's format.
+
+```yaml
+# Illustrative diagnosis policy; keys are this platform's, not a product's
+sampling:
+  random_rate: 0.02          # uniform sample: the only unbiased pool
+  feedback: all              # every thumbs-down
+  low_score_threshold: 0.5   # faithfulness or sufficiency below this
+judges:
+  context_relevance: judge-2026-12      # pinned; re-calibrate on change
+  sufficiency: judge-2026-12
+  faithfulness: nli-claims-v4
+calibration:
+  human_sample_per_month: 300           # refreshes sensitivity, specificity
+  correct_shares: rogan_gladen          # never chart raw judge shares
+replay:
+  samples_per_arm: 5
+  arms: [original, oracle, oracle_plus_distractors]
+retention:
+  chunk_versions_days: 90               # bounded by erasure obligations
+```
+
+The `random_rate` sets statistical power. At 40,000 answers a week, a 2% sample yields 800 answers, of which about 64 are wrong at an 8% error rate: enough to see a step change in the dominant class within one or two weeks, not enough to see a shift in a 5% class. The `human_sample_per_month` sets how fast judge drift is noticed; a judge whose sensitivity falls after a model update corrupts every chart until the next calibration. The `retention` value is bounded from both sides: shorter than the time it takes for a complaint to arrive and be investigated, and the failing trace cannot be replayed; longer than a source document's erasure deadline, and the chunk store holds content it was obliged to delete.
+
+### Measuring Whether a Fix Worked
+
+A fix is evaluated on two sets. The labeled failures of the class it targets measure recovery: if a reranker change was expected to recover 60% of 45 ranking misses, re-run those 45 questions and count. The full golden set measures collateral damage, because a fix for one class can create failures in another; the interference effect of a larger k is the common case. Both runs belong in the regression suite from [Evals in CI/CD](/ai-systems-architecture/en/evaluation/evals-in-delivery/evals-in-cicd/). In production, the corrected class shares from the diagnosis pipeline should move in the expected direction within the sampling interval; a fix whose class share does not move either did not work or targeted a class that was mis-measured. Longer-term drift in the class mix, as documents age and the question distribution shifts, is a quality-drift signal in the sense of [Detecting Quality Drift](/ai-systems-architecture/en/llmops/observability/quality-drift/).
+
+## Failure Modes of the Diagnosis Itself
+
+A diagnosis program fails quietly. It keeps producing charts after its inputs have become wrong, and the charts steer investment. The timeline below shows the most common pattern: an infrastructure change invalidates the evidence trail and the team spends weeks optimizing the wrong stage.
+
+```mermaid
+timeline
+    title Illustrative misattribution after a chunking change
+    Week 1 : Ingestion switches to a new chunker, full re-index
+           : Old chunk ids reused for new chunk boundaries
+    Week 2 : Correctness drops 6 points on the policy route
+           : Judges show faithfulness down, relevance flat
+    Week 3 : Team iterates on the prompt, three versions shipped
+           : Correctness moves within noise
+    Week 5 : Reviewer replays a trace, chunk text differs from what was sent
+    Week 5 : Gold evidence found split across two chunks by the new chunker
+    Week 6 : Chunk versioning added, split tables fixed, correctness restored
+```
+*An illustrative incident timeline. The judges were correct about the symptom and wrong about the cause, because the evidence they graded was not the evidence the model saw.*
+
+The judges in this incident did their job. Faithfulness fell because the new chunker split tables across chunk boundaries, so the generator saw half a table and filled the other half from parametric knowledge, which the faithfulness check correctly marked as unsupported. Context relevance stayed flat because both halves were on topic. The signal pattern, relevance flat and faithfulness down, points to the generation side, and the decision tree would have overruled it at the second checkpoint ("intact in a chunk of the served index version?"), but only if someone walked the tree with chunk text that matched what was sent. Reused identifiers made every replay read the new chunks, which happened to contain the full table in some cases, so the replays did not reproduce the failure either. The structural fix was chunk versioning; the process fix was to treat any ingestion change as an event that invalidates diagnosis baselines, recorded in the change log like a model update.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Unreproducible evidence | Re-index without chunk versioning | Replays do not reproduce failures | Hash of resolved chunk text differs from the hash in the trace | Version chunks; store content hashes; keep old versions for the diagnosis window |
+| Labeler search bias | Gold evidence searched with the production retriever | Missing-content share inflated, retrieval share deflated | Audit a sample with exhaustive search; compare class shares | Labeling tools stronger than production search |
+| Uncorrected judge error | Raw judge shares charted | Generation share overstated in low-prevalence segments | Judge sensitivity and specificity per segment | Rogan-Gladen correction or prediction-powered intervals |
+| Judge drift | Judge or generator model update | Class mix shifts with no pipeline change | Monthly human calibration sample; judge version on every score | Pin judge versions; re-calibrate before trusting new shares |
+| Single-sample replay | One replay per arm on a sampled generator | Classes flip between runs | Agreement between repeated replays of the same trace | Several samples per arm; report per-arm success rates |
+| Feedback-only sampling | Diagnosis drawn only from thumbs-down | Confident wrong answers under-counted | Compare class mix of feedback pool and random pool | Mandatory uniform random pool |
+| Lucky correct answers ignored | Only failures diagnosed | Retrieval failures hidden behind parametric guesses | Sufficiency judge on correct answers; correct-but-unsupported rate | Sample correct answers; treat unsupported correctness as a failure |
+| Stale gold evidence | Source document updated, gold set not | Retrieval of the current passage counted as a miss | Gold passage hash no longer present in corpus | Re-validate gold evidence on source change |
+
+The detection column relies on the same trace fields as the diagnosis itself, which is the argument for building them first. A team that adds the candidate list, the assembly drop reasons, and versioned chunk identifiers to its traces before it has a quality problem can classify the first serious incident in hours; a team that adds them after the incident can only classify the next one. The broader operational handling of quality incidents, including when a failure distribution shift is an incident, is in [Incident Management for AI Systems](/ai-systems-architecture/en/llmops/operations/incident-management/), and the practice of writing up what the diagnosis found follows [Blameless Postmortems](https://gorkemsari.github.io/distributed-systems/en/observability/alerting-incident-response/blameless-postmortems/).
+
+### Security and Governance of Diagnostic Data
+
+The diagnosis program creates a second copy of the most sensitive data the RAG system touches: user questions, retrieved restricted content, and answers, retained longer than the request and shown to reviewers who were not the original user. Three controls follow. Reviewers see retrieved content only if they would be entitled to see it in the source system, or through a review role whose access is itself approved and audited; the authorization model is the one from [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), applied to the review tool rather than to the assistant. Replays re-resolve chunks under the original user's permissions at the original time, so a replay cannot surface content that was correctly filtered from the original request and then misread the filter as an assembly loss. And retained questions and chunk versions fall under the same retention and erasure rules as the sources, covered in [Logging and Privacy](/ai-systems-architecture/en/llmops/observability/logging-privacy/) and [Retention and Erasure](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/); a document erased from the corpus must also be erased from the versioned chunk store, which ends the replayability of traces that used it.
+
+The diagnostic pool is also a poisoning target with a delayed effect. If labeled failures become regression tests and, later, few-shot examples or fine-tuning data, an attacker who can submit questions and feedback can shape what the system is optimized for. Labeled failures that enter any training or example set pass the review described in [Reusing Production Data](/ai-systems-architecture/en/data-governance/data-lifecycle/reusing-production-data/).
+
+:::danger[Replaying without the original permissions leaks data and corrupts the diagnosis]
+A replay harness that resolves chunk identifiers with a service account reads every chunk, including those the original user could not see. If an evaluator then flags "relevant chunk filtered from context" as an assembly loss and someone loosens the filter to fix it, the diagnosis has produced a data leak. Resolve every replay under the original principal and the permission snapshot recorded in the trace, and treat a chunk removed by authorization as a correct removal, never a failure class.
+:::
+
+## Choosing How Deep to Diagnose
+
+Diagnosis depth is a cost decision, and the right depth depends on traffic, risk, and how often the pipeline changes.
+
+Run the manual chain walk on a few hundred failures before any significant investment in a RAG system's quality: before choosing between a reranker, a new embedding model, and a prompt rewrite, and before deciding that the system needs a loop pattern. This is the step most teams skip, and it is the cheapest way to avoid months of work on the wrong stage. Do it again after every structural change to ingestion, chunking, embedding, or the index, because those changes move the class mix more than anything else.
+
+Run the replay harness when generation-side failures are a material share of the labeled sample, above roughly a fifth in practice, or when the domain makes unsupported claims expensive. Do not run it on retrieval-side failures; replaying a generator on a context that did not contain the evidence measures parametric knowledge, not the pipeline.
+
+Run always-on judges on sampled traffic when the system serves enough volume that weekly regressions matter and the team will act on them, and only together with a monthly human calibration sample. Do not chart uncorrected judge shares, and do not gate releases on a reference-free judge that has never been compared with human labels on this system's traffic.
+
+Do not build an automated diagnosis pipeline for a low-volume internal tool with a few hundred questions a week; a monthly manual review of all failures is cheaper and more accurate. Do not use the diagnosis as a substitute for evaluation: diagnosis explains why answers fail, while the golden-set evaluation in [Metric Design](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/) measures how often they do. And do not stretch the decision tree beyond RAG: when a wrong answer has no retrieval step, the relevant taxonomy is the general one in [A Taxonomy of AI Failure Modes](/ai-systems-architecture/en/foundations/failure-and-fit/failure-mode-taxonomy/), and the mitigation is in [Hallucination Mitigation](/ai-systems-architecture/en/reliability/output-reliability/hallucination-mitigation/).
+
+## Further Reading
+
+- Scott Barnett et al., *Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN, 2024.
+- Dongyu Ru et al., *RAGChecker: A Fine-grained Framework for Diagnosing Retrieval-Augmented Generation*, NeurIPS Datasets and Benchmarks Track, 2024.
+- Hailey Joren et al., *Sufficient Context: A New Lens on Retrieval Augmented Generation Systems*, ICLR, 2025.
+- Jon Saad-Falcon, Omar Khattab, Christopher Potts, and Matei Zaharia, *ARES: An Automated Evaluation Framework for Retrieval-Augmented Generation Systems*, NAACL, 2024.
+- Nelson F. Liu et al., *Lost in the Middle: How Language Models Use Long Contexts*, Transactions of the ACL, 2024.
+- Arize AI, *OpenInference Semantic Conventions*, OpenInference specification.

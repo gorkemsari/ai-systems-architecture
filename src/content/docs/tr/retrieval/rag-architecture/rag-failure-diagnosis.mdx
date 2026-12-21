@@ -1,3 +1,268 @@
 ---
 title: "RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?"
+description: Yanlış RAG yanıtlarını kanıtı kaybeden aşamaya bağlamak için evidence lineage, oracle-context replay ve hata oranı düzeltilmiş judge'lar nasıl kullanılır.
+lastUpdated: 2026-12-21
 ---
+
+Bir RAG hatasını teşhis etmek, yanlış bir yanıtı pipeline'ın düzeltildiğinde doğru yanıtı üretecek olan en erken aşamasına atamak demektir: olguyu hiç içermeyen corpus, onu bozan parser, eski bir kopyasını tutan index, onu bulamayan arama, onu eleyen ranker, onu düşüren context assembler ya da kanıt önündeyken yine de yanlış yanıt veren generator. Sınıflandırma yanıt başına yapılır ve bunun toplamı, mühendislik emeğinin nereye harcanacağına karar vermek için tek güvenilir girdidir. Dashboard'da "yanıt doğruluğu %81" gören bir ekip bir şeylerin yanlış olduğunu bilir; ama corpus'u yeniden chunk'lamak mı, reranker'ı değiştirmek mi, yoksa prompt'u yeniden yazmak mı gerektiğini bilmez ve bu düzeltmelerin birbiriyle hiçbir ortak noktası yoktur.
+
+Sorun, her hatanın dışarıdan aynı görünmesidir. Eksik bir chunk'tan üretilmiş akıcı bir yanlış yanıt ile mevcut ama göz ardı edilmiş bir chunk'tan üretilmiş akıcı bir yanlış yanıt aynı metne, aynı latency'ye ve çoğu zaman aynı kendinden emin tona sahiptir. Bir yöntem olmadığında ekipler hataları kendi sahip oldukları ya da en iyi anladıkları bileşene bağlama eğilimindedir; bu genellikle prompt'tur, çünkü değiştirilmesi en ucuz şey odur. Ardından prompt değişiklikleri toplam skorları iki yönde de küçük miktarlarda oynatır, asıl neden ise, çoğu zaman bir ingestion ya da ranking kusuru, yerinde kalır. Bir retrieval pipeline'ının kalitesinin recall ile sınırlı olduğu argümanı [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasında kurulur; bu sayfa, bu sınıra yanıt başına ve route başına nerede takıldığını ölçmekle ilgilidir.
+
+Temel trade-off, nedensel kesinlik ile kapsam arasındadır. Gözleme dayalı sinyaller, örneğin getirilen context'in ilgili olup olmadığını puanlayan bir LLM judge, her production yanıtında çalışabilir; ama korelasyonu tahmin ederler ve kendi hata oranlarını taşırlar. Karşı-olgusal (counterfactual) müdahaleler, örneğin başarısız bir soruyu doğru kanıt context'e enjekte edilmiş halde yeniden oynatmak, yanıtı neyin düzelteceğini ortaya koyar; ama doğru kanıtın etiketlenmiş bir tanımını, her bileşenin sabitlenmiş sürümlerini ve insan zamanını gerektirir. Bir teşhis programı, hangi yanıtların pahalı işlemi hak ettiğine karar vermek için ucuz sinyalleri, ucuz sinyallerin ne kadar yanıldığını ölçmek için de pahalı işlemi kullanır.
+
+## Kanıt Zinciri: Doğru Bir Yanıt Nerede Kaybolabilir
+
+Her doğru RAG yanıtı, kanıtı için bir gözetim zincirine dayanır. Olgu bir kaynak dokümanda bulunmalı, parsing ve chunking'den bozulmadan geçmeli, isteğe hizmet eden index sürümünde yer almalı, arama adayları arasında çıkmalı, reranking'den sağ çıkıp son top k'ya girmeli, context assembly'den (tekilleştirme, yetkilendirme filtresi, token bütçelemesi) geçmeli ve sonunda generator tarafından doğru kullanılmalıdır. Her halka kanıtı ya ileri aktarır ya da kaybeder; gold evidence (dikkatli bir insanın soruyu doğru yanıtlamak için ihtiyaç duyacağı en küçük kaynak pasajı kümesi) herhangi bir tek istek için zincir boyunca izlenebilir.
+
+```mermaid
+flowchart TD
+    S["Source systems: does the fact exist?"] --> P["Parsed and chunked: is it intact in a chunk?"]
+    P --> I["Index version used: is the chunk present and current?"]
+    I --> C["Candidates, e.g. top 50: was it found?"]
+    C --> K["Reranked final k, e.g. 8: did it survive?"]
+    K --> A["Assembled context: was it kept after filters and budget?"]
+    A --> G["Generator output: was it used, and used faithfully?"]
+    S -.->|"lost here"| F1["Missing content"]
+    P -.-> F2["Ingestion loss"]
+    I -.-> F3["Stale or absent in index"]
+    C -.-> F4["Retrieval miss"]
+    K -.-> F5["Ranking miss"]
+    A -.-> F6["Assembly loss"]
+    G -.-> F7["Generation failure"]
+```
+*Tek bir istek için kanıt zinciri. Her kontrol noktası gold evidence hakkında evet-hayır sorusudur ve ilk "hayır" hata sınıfını belirler.*
+
+Diyagram atama kuralını kodlar: bir hata, gold evidence'ın bulunmadığı ilk kontrol noktasına aittir. Kural pipeline'ın yapısından çıkar. Her aşama yalnızca aldığını ileri aktarabilir; dolayısıyla sonraki bir aşama daha önce kaybedilmiş kanıtı geri getiremez ve kayıp noktasının aşağısında uygulanan bir düzeltme o soru için recall'u yükseltemez. Reranker'ı düzeltmek, parser'ın çöpe çevirdiği bir olgu için hiçbir şey yapmaz; prompt'u yeniden yazmak, hiç getirilmemiş bir chunk için hiçbir şey yapmaz. Kural ayrıca her sınıfa farklı bir sahip verir: içerik boşlukları corpus'u yönetenlere, ingestion ve index sınıfları veri pipeline'ına, retrieval ve ranking sınıfları arama konfigürasyonuna, assembly orchestrator'a, generation ise prompt'a, model seçimine ve grounding kontrollerine gider.
+
+Kuralın bilinçli bir istisnası vardır. Generator kanıt olmadan, parametrik bilgisinden doğru bir yanıt üretebilir; tersi de olur: context sorunsuzken bile yanlış yanıt üretebilir. Joren ve arkadaşları (*Sufficient Context*, ICLR 2025), inceledikleri modellerin context yetersiz değerlendirildiğinde zamanın %35-62'sinde doğru yanıt verdiğini buldu; bu da "yanıt doğruydu" ifadesinin retrieval'ın çalıştığının kanıtı olmadığı anlamına gelir. Özel dokümanlardan oluşan bir corpus'ta kanıtsız doğru bir yanıt genellikle tutmuş bir tahmindir ve gizli bir hatadır: bir sonraki çeyrekte değişmiş bir rakamla ilgili aynı soru eski rakamla yanıtlanacaktır. Bu nedenle bir teşhis programı yanlış yanıtların yanı sıra doğru yanıtlardan da örnek alır ve ikisi için de zinciri kontrol eder.
+
+### Barnett'in Hata Noktalarının Kontrol Noktalarına Eşlenmesi
+
+Barnett ve arkadaşları (*Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN 2024), production'daki üç sistemden yedi hata noktası adlandırdı; özetleri [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasındadır. Yukarıdaki zincir, onların retrieval tarafını operasyonel açıdan önemli iki yerde inceltir. "Eksik içerik" sınıfını, hiç var olmamış içerik ile var olup parsing'de kaybolmuş içerik olarak ikiye ayırır; çünkü ilki doküman yazarak, ikincisi parser'ı düzelterek giderilir. Index sürümünü de aramadan ayırır; çünkü eski ya da yarım yeniden kurulmuş bir index, retrieval kaçırması gibi görünen ama aramayı ayarlayarak değil operasyonel bir aksiyonla giderilen hatalar üretir. Generation tarafı, onların "çıkarılmadı" (not extracted) ile yanlış biçim ya da yanlış ayrıntı düzeyi arasındaki ayrımını korur ve grounding çalışmasının görünür kıldığı iki sınıf ekler: desteksiz eklemeler (kanıtın içermediği iddialar) ve kaynak çatışmaları (getirilen iki pasaj birbiriyle çelişir ve generator yanlış olanı seçer).
+
+### Trace'in Kaydetmesi Gerekenler
+
+Zincirin olaydan sonra yürünebilmesi için her kontrol noktasının bir kayıt bırakmış olması gerekir. Her yanıt için trace'te şunlar bulunmalıdır: orijinal soru ve gerçekte gönderilen her sorgu (rewriting ya da decomposition sonrasında), index kimliği ve sürümü, reranking öncesi kimlikleri, sıraları ve skorlarıyla tam aday listesi, skorlarıyla reranking sonrası liste, son prompt'a yerleştirilen chunk'ların kimlikleri ve konumları, yetkilendirme filtreleri ya da bütçe kesmesi tarafından çıkarılan chunk'ların kimlikleri ve gerekçesi, model kimliği ve sampling parametreleri, prompt şablonu sürümü ve citation'larıyla birlikte yanıt. Chunk metni yerine kimlik saklamak kaydı küçük tutar; ama yalnızca chunk deposu sürümlendiyse işe yarar, böylece bir kimlik index yeniden kurulduktan sonra da modelin gördüğü metnin tam kendisine çözülür.
+
+Standart araçlar bu alanların çoğunda birleşmiştir. Arize Phoenix'in kullandığı OpenInference convention'ları `RETRIEVER` ve `RERANKER` span türlerini tanımlar; `retrieval.documents` her dokümanın `document.id`, `document.score` ve içeriğini taşır, reranker span'inde ise `reranker.input_documents`, `reranker.output_documents` ve `reranker.top_k` bulunur. OpenTelemetry GenAI convention'ları `retrieval` değerini iyi bilinen bir `gen_ai.operation.name` değeri olarak listeler ve `gen_ai.retrieval.query.text` ile `gen_ai.retrieval.documents` gibi attribute'lar tanımlar; bunlar development kararlılık düzeyindedir ve ayrı bir GenAI convention repository'sine taşınma sürecindedir (ikisi de Aralık 2026 itibarıyla). Hiçbir convention filtre öncesi aday listesini ya da bir chunk'ın assembly sırasında neden düşürüldüğünü kaydetmez; oysa ranking kaçırmalarını assembly kayıplarından ayıran iki alan tam olarak bunlardır ve custom attribute olarak eklenmeleri gerekir. Span modeli ve yayılımı [OpenTelemetry GenAI Semantic Convention'ları](/ai-systems-architecture/tr/llmops/observability/otel-genai/) sayfasında, temel mekanizma ise [Dağıtık İzleme: Span, Trace ve Baggage Yayılımı](https://gorkemsari.github.io/distributed-systems/tr/observability/logs-metrics-traces/distributed-tracing/) sayfasında anlatılır.
+
+:::caution[Sürümü olmayan bir chunk kimliği kanıt değildir]
+Trace yalnızca `chunk_id` saklıyorsa ve index yeni chunk sınırlarıyla yeniden kurulursa, kimlik farklı bir metne ya da hiçbir şeye çözülür. Yeniden kurulumdan sonraki her teşhis yanlış kanıtı okur ve hatayı yanlış sınıflandırır. Her kimlikle birlikte bir index sürümü ve içerik hash'i saklayın, eski chunk sürümlerini de en az teşhis penceresi kadar, aşağıda ele alınan saklama sınırlarına bağlı kalarak tutun.
+:::
+
+## Önce Gold Evidence'ı Bulmak, Sonra Müdahale Etmek
+
+Prosedürün her başarısız yanıt için üç adımı vardır: doğru bir yanıtın hangi kanıtı gerektirdiğini belirlemek, o kanıtın kaybolduğu yeri bulmak için zinciri yürümek ve yürüyüşün tek başına karar veremediği yerde tek bir aşamayı değiştirip yanıtın doğru hale gelip gelmediğini gözleyen bir müdahale çalıştırmak.
+
+### Gold Evidence'ı Belirlemek
+
+Bir reviewer soruyu, yanlış yanıtı ve beklenen yanıtı okur, beklenen yanıtı destekleyen kaynak pasajları belirler. Bu en pahalı adımdır ve kendi haline bırakılırsa bütün sınıflandırmayı bozan bir bias taşır. Gold pasajı production arama arayüzüyle arayan reviewer'lar, production retriever'ın bulduğunu bulur; retriever pasajı getiremediğinde corpus'ta olmadığı sonucuna varırlar ve bir retrieval kaçırması eksik içerik olarak kaydedilir. Etiketleme araması teşhis edilen sistemden güçlü olmalıdır: ham kaynak dosyalar üzerinde kapsamlı keyword araması, tüm chunk'lar üzerinde tam (exact) nearest-neighbor araması ve kaynak sistemlere doğrudan erişim; böylece "corpus'ta yok" ifadesi, reviewer'ın retriever'ın bakamadığı bir yere baktığı anlamına gelir.
+
+Birden çok olgu gerektiren soruların birden çok gold pasajı vardır ve yanıt yarı doğru olsa bile kısmi retrieval bir retrieval hatasıdır. İddia düzeyinde muhasebe bunu doküman düzeyindekinden daha iyi ele alır. RAGChecker (Ru ve arkadaşları, NeurIPS 2024 Datasets and Benchmarks Track) referans yanıtı iddialara böler ve claim recall'u, yani referans iddialarından getirilen chunk'ların entail ettiği payı ölçer; yanıtı dört iddiadan oluşan ve context'i bunların üçünü entail eden bir sorunun claim recall'u 0,75'tir ve bu, eksik çeyreği tam olarak konumlandırır. Golden dataset sorusu için gold evidence kümesi [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi sürdürülür ve kaynak dokümanlar değiştiğinde yeniden doğrulanmalıdır; aksi halde teşhis, recall'u artık var olmayan pasajlara karşı ölçer.
+
+### Zinciri Yürümek
+
+Gold evidence belirlendikten sonra hataların çoğu, hiçbir model çağrısı olmadan trace'teki aramalarla sınıflandırılır. Aşağıdaki karar ağacı bu aramaların sırasıdır.
+
+```mermaid
+flowchart TD
+    Q["Failing answer with gold evidence identified"] --> E1{"Gold fact in any source?"}
+    E1 -->|"no"| MC["Missing content"]
+    E1 -->|"yes"| E2{"Intact in a chunk of the served index version?"}
+    E2 -->|"no, garbled or split"| IL["Ingestion loss"]
+    E2 -->|"no, old or absent version"| ST["Stale index"]
+    E2 -->|"yes"| E3{"In candidate list?"}
+    E3 -->|"no"| X{"Exact kNN or keyword search finds it?"}
+    X -->|"exact kNN yes"| AN["Retrieval miss: ANN or filter"]
+    X -->|"keyword only"| EM["Retrieval miss: representation"]
+    X -->|"neither"| QF["Retrieval miss: query formulation"]
+    E3 -->|"yes"| E4{"In final top k?"}
+    E4 -->|"no"| RK["Ranking miss"]
+    E4 -->|"yes"| E5{"In assembled prompt?"}
+    E5 -->|"no"| AS["Assembly loss"]
+    E5 -->|"yes"| GEN["Generation side: run interventions"]
+```
+*Teşhis karar ağacı. Sonuncusu dışındaki her dal trace verisinden ve gold evidence'tan karara bağlanır; yalnızca generation tarafı replay gerektirir.*
+
+Retrieval kaçırması dalı üçe ayrılır, çünkü üç nedenin düzeltmesi farklıdır. Aynı embedding'ler üzerinde tam bir nearest-neighbor araması gold chunk'ı aday derinliği içinde sıralıyorsa ama production'daki yaklaşık arama onu döndürmediyse, kayıp index'tedir: approximate nearest neighbor (ANN, yaklaşık en yakın komşu) parametreleri recall'u hız karşılığında takas eder ya da graph aramasından sonra uygulanan bir metadata filtresi onu çıkarmıştır; ikisi de [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında, yetki filtreleri ise [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında ele alınır. Embedding'ler üzerindeki tam arama da kaçırıyor ama bir keyword araması pasajı buluyorsa, sorgu ile pasaj sözcük düzeyinde yakın, embedding uzayında uzaktır; tipik olarak ürün kodları, mevzuat madde numaraları ya da kuruma özgü jargon söz konusudur ve düzeltme [hybrid search](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) ya da farklı bir [embedding modeli](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) olur. Gönderilen sorgudan ikisi de bulamıyor ama reviewer'ın kendi sorgusu buluyorsa, sorun sorgudur ve düzeltme [Query Dönüşümü](/ai-systems-architecture/tr/retrieval/search-ranking/query-transformation/) alanındadır.
+
+Assembly kayıpları en sık yanlış atanan sınıftır, çünkü trace neyin çıkarıldığını kaydetmedikçe görünmezdir. Bir chunk reranking sonrası top k'da olup modele hiç ulaşmayabilir: bir tekilleştirme adımı onu daha az faydalı bir chunk'ın neredeyse aynısı diye düşürür, bir token bütçesi kanıt bloğunu alttan keser ya da geç uygulanan bir yetkilendirme filtresi onu aslında erişim hakkı olan bir kullanıcı için çıkarır. Bunların çoğuna yol açan bütçe politikaları [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasında tasarlanır.
+
+### Generation Tarafında Müdahaleler
+
+Gold evidence prompt'taysa ve yanıt yine de yanlışsa, trace nedenini söyleyemez; çünkü neden, generator'ın o belirli context'e nasıl tepki verdiğindedir. Müdahaleler soruyu tek bir girdiyi değiştirip yeniden oynatarak yanıtlar. Replay'ler trace'te kaydedilen modelin, prompt şablonunun ve sampling parametrelerinin sabitlenmiş sürümlerine karşı çalışır ve her konfigürasyondan birkaç kez örnek alınır; çünkü sampling yapan bir generator'ın tek bir replay'i, sınırda bir yanıtın şans eseri iki tarafından birine de düşebilir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Replay harness
+    participant T as Trace store
+    participant C as Versioned chunk store
+    participant L as Generator, pinned version
+    participant J as Judge
+    H->>T: load failing trace
+    T-->>H: question, chunk ids, versions, prompt version
+    H->>C: resolve chunk ids at recorded versions
+    C-->>H: exact context as sent
+    loop 5 samples per arm
+        H->>L: A, original context
+        H->>L: B, gold evidence only
+        H->>L: C, gold evidence plus original distractors reordered
+    end
+    L-->>H: 15 answers
+    H->>J: grade answers against reference and evidence
+    J-->>H: correctness and support per answer
+    Note over H: Classify from the pattern of arm outcomes
+```
+*Generation tarafı hataları için replay harness. A kolu hatayı yeniden üretir, B kolu tüm gürültüyü kaldırır, C kolu gürültüyü korur ama gold evidence'ın yerini değiştirir.*
+
+Üç koldaki sonuçların örüntüsü alt sınıfı adlandırır. A kolu hatayı yeniden üretiyor ve oracle-context kolu olan B doğru yanıt veriyorsa, generator kanıt tek başına durduğunda onu kullanabiliyordur; demek ki hata diğer chunk'ların girişiminden (interference) kaynaklanır. Bu, [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) sayfasındaki oracle-context testinin tek bir production trace'ine uygulanmış halidir. C kolu ardından konumu içerikten ayırır: gold chunk'ı kanıt bloğunun başına ya da sonuna taşımak yanıtı düzeltiyorsa, neden konumsaldır ve Liu ve arkadaşlarının ölçtüğü lost-in-the-middle etkisiyle tutarlıdır (*Lost in the Middle*, TACL 2024); düzeltmiyorsa, yanıtı çeleldiriciler (distractor) çekiyordur ve RAGChecker buna relevant noise sensitivity der: konuyla ilgili getirilmiş bir chunk'ın entail ettiği yanlış bir iddia. B kolu da başarısızsa, generator yanıtı temiz kanıttan bile üretemiyordur: soru modelin güvenilir biçimde yapmadığı bir akıl yürütme gerektiriyordur, kanıt belirsizdir ya da beklenen yanıt yanlıştır; hangisi olduğunu anlamak için reviewer'ın kanıtı okuması gerekir.
+
+İki alt sınıf daha kollardan değil, yanıtın iddialarından okunur. Desteksiz ekleme, yanıtta getirilen hiçbir chunk'ın entail etmediği bir iddiadır; [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) sayfasındaki iddia düzeyinde destek kontrolü bunu yakalar ve RAGChecker bunu hallucination metriği olarak raporlar. Kaynak çatışması, getirilen iki chunk'ın birbiriyle çeliştiği, örneğin bir ücret tarifesinin eski ve güncel sürümünün birlikte geldiği ve yanıtın yanlış olanı izlediği hatadır; generator makul davranmıştır ve asıl kusur corpus'ta ya da index'in güncelliğindedir, bu yüzden reviewer hatayı yukarı akışa yeniden atar. Biçim ve ayrıntı düzeyi hataları (eyleme dönüştürülemeyecek kadar belirsiz doğru bir yanıt ya da yanlış biçimde bir yanıt) listeyi kapatır; bunlar prompt ve çıktı sözleşmesi sorunlarıdır ve genellikle replay olmadan görülür.
+
+:::note[Stokastik sonuçlar kendi başına bir sınıftır]
+Oracle kolu beş örnekten üçünde doğru yanıt veriyorsa, dürüst sınıflandırma "generation çalışıyor" değil, kararsız generation'dır. İkili bir hüküm yerine kol başına başarı oranını kaydedin. Beş örnekten birinde yeniden üretilen bir hata, beşte beş yeniden üretilen bir hatadan farklı bir mühendislik problemidir ve genellikle daha güçlü talimatlar, bir destek kontrolü ya da farklı bir modelle çözülür.
+:::
+
+### Uygulamalı Örnek: 300 Etiketli Hatadan bir İş Planına
+
+Örnek olarak, haftada 40.000 soru yanıtlayan ve reviewer'ların yanıtların %8'inin yanlış olduğunu tahmin ettiği, yani haftada yaklaşık 3.200 yanlış yanıt üreten bir kurum içi politika asistanı varsayın. Bir ekip yarısı kullanıcıların olumsuz geri bildirimlerinden, yarısı reviewer'ların puanladığı rastgele bir örneklemden olmak üzere 300 başarısız yanıt çeker ve her birini zincirden, gerektiğinde replay harness'ten geçirir. Ortaya çıkan, yine örnek niteliğindeki dağılım aşağıdadır.
+
+```mermaid
+xychart-beta
+    title "Illustrative failure attribution, 300 labeled failures"
+    x-axis ["Missing", "Ingestion", "Stale", "Retrieval", "Ranking", "Assembly", "Interference", "Unsupported", "Conflict", "Format"]
+    y-axis "Failures" 0 --> 70
+    bar [33, 24, 15, 63, 45, 12, 54, 30, 15, 9]
+```
+*Örnek örneklemde hata sınıfı başına sayılar. Soldaki altı sınıf kanıtı generation'dan önce kaybeder; sağdaki dört sınıf generation tarafıdır.*
+
+Retrieval tarafındaki altı sınıf 300 hatanın 192'sini, yani %64'ünü, generation tarafı ise 108'ini, yani %36'sını oluşturur. İlk çıkarım şudur: ekibin üzerinde iterasyon yaptığı prompt, hataların en fazla üçte birine dokunabilir ve %21 ile en büyük tek sınıf olan retrieval kaçırmaları hiçbir prompt değişikliğinden etkilenmez. İkinci çıkarım belirsizlikle ilgilidir. 300 örnekle %21'lik bir payın %95 güven aralığı yaklaşık artı eksi 4,6 yüzde puandır, yani kabaca %16 ile %26 arası; bu, büyük sınıfları sıralamaya yetecek kadar dardır, ama aralıkları neredeyse tamamen örtüşen assembly (%4) ile eski index (%5) sınıflarını sıralamaya yetmez. Ekip 300 hatanın yalnızca 40'ını üreten bir route'u karşılaştırmak isterse, %21'lik bir payın aralığı yaklaşık artı eksi 12,6 puana genişler ve segment düzeyindeki sonuçlar daha büyük, hedefli bir örneklem gerektirir.
+
+Dağılım, her sınıf beklenen bir kurtarma oranıyla eşleştirildiğinde bir iş planına dönüşür. Arama ekibinin daha derin bir aday listesi ve bir reranker değişikliğiyle ranking kaçırmalarının %60'ını, hybrid search ile de retrieval kaçırmalarının yarısını kurtarmayı beklediğini varsayın; haftada 3.200 hata üzerinden bunlar haftada yaklaşık 3.200 x 0,15 x 0,6 = 288 ve 3.200 x 0,21 x 0,5 = 336 kurtarılmış yanıttır. Girişimi hedefleyen bir prompt değişikliği o sınıfın %40'ını kurtarırsa yaklaşık 3.200 x 0,18 x 0,4 = 230 yanıt kurtarır. Sıralamayı atama belirler; ama her düzeltme hedeflediği etiketli hatalar üzerinde değerlendirilene kadar kurtarma oranları tahmindir ve 300 etiketli vakayı saklamanın asıl nedeni budur: her düzeltme için regression set'i olurlar. Etkileşimin de ölçülmesi gerekir: aday derinliğini ve son k'yı artırmak recall'u yükseltirken girişime yol açan konuyla ilgili çeldiricileri de ekleyebilir; RAGChecker'ın yazarları bu trade-off'u, test ettikleri tüm generator'larda claim recall arttıkça artan noise sensitivity olarak gözlemledi.
+
+Maliyetler dengesizdir. Replay harness, 108 generation tarafı hatası üzerinde her biri için 15 generator çağrısıyla çalıştı; çağrı başına örnek olarak 8.000 input ve 400 output token, milyon input token başına örnek 3 USD ve milyon output token başına örnek 15 USD fiyatla her çağrı 0,030 USD ve tüm replay yaklaşık 49 USD tutar. Birkaç milyon chunk üzerinde tam nearest-neighbor araması dakikalarla ölçülen bir batch işidir. Reviewer'lar ise gold evidence etiketleme ve sınıflandırma için hata başına varsayılan 6 dakikayla 30 saat harcadı. Kıt kaynak insan dikkatidir ve aşağıdaki her otomasyon, bu dikkati bir kararı değiştirdiği hatalara harcamak için vardır.
+
+## Teşhisi Production Ölçeğinde Otomatikleştirmek
+
+Çeyrekte birkaç yüz hata üzerinde manuel teşhis "nereye yatırım yapmalıyız" sorusunu yanıtlar, ama salı günü girmiş bir regression'ı yakalayamaz. Production, her yanıtta ya da geniş bir örneklemde hesaplanan, gold evidence olmadan zincirin kontrol noktalarına yaklaşan sinyallere ihtiyaç duyar.
+
+### Referanssız Sinyaller ve Neyi Konumlandırabildikleri
+
+Üç değerlendirme referans yanıt olmadan yapılabilir ve birlikte retrieval ile generation arasındaki ayrıma yaklaşır. Context relevance, getirilen chunk'ların soruyla ilgili olup olmadığını sorar. Faithfulness, bazen groundedness olarak da anılır, yanıtın iddialarının getirilen chunk'lar tarafından entail edilip edilmediğini sorar. Answer relevance, yanıtın soruyu karşılayıp karşılamadığını sorar. TruLens bu üçünü "RAG triad" adıyla yaygınlaştırdı; ARES (Saad-Falcon ve arkadaşları, NAACL 2024) aynı üç boyut için sentetik veri üzerinde küçük judge modelleri eğitir; Ragas bunları context precision, context recall, noise sensitivity, faithfulness ve response relevancy dahil daha geniş bir küme içinde uygular (Aralık 2026 itibarıyla metrik dokümantasyonuna göre). Ragas'taki context recall ile RAGChecker'daki claim recall referans yanıt gerektirir; diğerleri gerektirmez.
+
+Bu sinyallerden zincire eşleme kısmidir ve boşluklar önemlidir. Yanıt ne olursa olsun düşük context relevance retrieval tarafını gösterir, ama eksik içeriği retrieval kaçırmasından ayıramaz, çünkü ikisi de ilgisiz chunk'lar üretir. Yüksek context relevance ile düşük faithfulness generation tarafını gösterir: kanıt konuyla ilgiliydi ve yanıt onun ötesine geçti. Yüksek relevance ve yüksek faithfulness ile yanlış bir yanıt en zor durumdur: yanıt, ilgili ama yanlış ya da güncelliğini yitirmiş bir chunk'ı sadakatle yeniden ifade eder; bu, hiçbir referanssız sinyalin göremediği bir kaynak çatışması ya da eski index'tir. Joren ve arkadaşlarının sufficient-context autorater'ı faydalı bir dördüncü değerlendirme ekler: context'in yanıt vermeye yetecek kadar bilgi içerip içermediği. En iyi rater'ları, tek örnekli Gemini 1.5 Pro, 115 soruluk insan etiketli bir kümede %93 doğruluğa ulaştı; yetersiz değerlendirilen bir context'in ardından gelen kendinden emin bir yanıt, bir tahminle maskelenmiş retrieval hatasının imzasıdır.
+
+| Sinyal | Referans gerekir mi | Düşük skor neyi gösterir | Kör nokta | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Context relevance | Hayır | Retrieval tarafı: kaçırma, ranking, eksik içerik | Eksik içeriği arama hatasından ayıramaz | Tüm trafikte sürekli triyaj |
+| Sufficient context | Hayır | Bu soru için kanıt eksik | Çok parçalı sorularda kısmi yeterlilik | İnce kanıt üzerine kurulmuş kendinden emin yanıtları yakalamak |
+| Faithfulness, iddia desteği | Hayır | Generation tarafı: desteksiz eklemeler | Yanlış bir chunk'ın sadık yeniden ifadesi | Regüle alanlarda yanıtları kapılamak |
+| Answer relevance | Hayır | Konu dışı ya da kaçamak yanıtlar | Doğruluk hakkında hiçbir şey söylemez | Aşırı abstention'ı ve kaçamağı yakalamak |
+| Claim recall, context recall | Evet | Hangi referans iddiaları context'e hiç ulaşmadı | Yalnızca referansı olan sorularda | Golden set regression koşuları |
+| Counterfactual replay | Gold evidence | Girişim, konum, model yeteneği | Vaka başına maliyet ve insan etiketlemesi | Generation tarafı hatalarının kök nedenini bulmak |
+
+### Dashboard'u Okumadan Önce Judge Hatasını Düzeltmek
+
+Tablodaki replay dışındaki her sinyal bir sınıflandırıcı, genellikle bir LLM judge tarafından üretilir ve onun hata oranları raporladığı dağılımı bozar. Bozulma tam da teşhisin önemli olduğu yerde, gerçek hata sınıfının nadir olduğu segmentlerde en kötüdür. Bir judge'ın bir hatayı insan etiketlerine göre 0,80 sensitivity ve 0,85 specificity ile "generation tarafı" olarak etiketlediğini varsayın. Hatalar arasında gerçek generation tarafı payının %36 olduğu bir route'ta judge 0,36 x 0,80 + 0,64 x 0,15, yani yaklaşık %38 raporlar ve gerçeğe yakındır. Gerçek payın %10 olduğu bir route'ta 0,10 x 0,80 + 0,90 x 0,15, yani yaklaşık %21,5 raporlar; bu, iki katından fazladır. Ham dashboard'u okuyan bir ekip, hataları ezici çoğunlukla retrieval hatası olan bir route için generator'a yatırım yapardı.
+
+Düzeltme standarttır. İnsan etiketli bir örneklemde ölçülmüş sensitivity ve specificity verildiğinde, Rogan-Gladen tahmincisi gerçek payı, görünen pay artı specificity eksi bir, bölü sensitivity artı specificity eksi bir olarak geri kazanır: (0,215 + 0,85 - 1) / (0,80 + 0,85 - 1) = 0,065 / 0,65 = 0,10. ARES daha genel bir yol izler: prediction-powered inference, çok sayıda örnekteki judge çıktılarını birkaç yüz örnekteki insan etiketleriyle birleştirerek judge hatasını hesaba katan güven aralıkları üretir. Her iki durumda da judge'ın hata oranları sistemin kendi trafiğinde ölçülmeli, judge modeli, generator ya da corpus her değiştiğinde yeniden ölçülmelidir; bu tür judge'ların nasıl kurulup kalibre edileceği [LLM-as-Judge: Kullanım, Bias ve Kalibrasyon](/ai-systems-architecture/tr/evaluation/measuring-quality/llm-as-judge/), insan etiketleme tarafı ise [İnsan Değerlendirmesi ve Annotation](/ai-systems-architecture/tr/evaluation/measuring-quality/human-evaluation/) sayfasında ele alınır.
+
+:::tip[Hataları birden fazla kaynaktan örnekleyin]
+Kullanıcıların olumsuz geri bildirimi, kullanıcıların fark edebildiği hataları, yani bariz yanlış ya da kaçamak yanıtları fazla temsil eder. Kendinden emin, makul görünen yanlış yanıtlar, genellikle eski ya da çelişen kanıttan gelenler, nadiren bildirilir. Teşhis örneklemlerini üç havuzdan çekin: açık geri bildirim, düşük otomatik skorlar ve tüm yanıtlardan tekdüze rastgele bir örneklem. Gerçek dağılımı yalnızca rastgele havuz tahmin eder; diğer ikisi hataları daha hızlı bulur.
+:::
+
+### Bir Teşhis Pipeline'ını Yapılandırmak
+
+Bir production teşhis pipeline'ı canlı trafiğin bir örnekleminde judge'ları çalıştırır, şüpheli yanıtları bir inceleme kuyruğuna yönlendirir ve incelenmiş generation tarafı hatalarında replay harness'i çalıştırır. Konfigürasyonu ne kadarının yakalanacağına ve maliyetine karar verir; RAG pipeline'ının kendisi gibi sürümlenmelidir. Aşağıdaki anahtarlar örnek niteliğindedir, bir ürünün formatı değildir.
+
+```yaml
+# Illustrative diagnosis policy; keys are this platform's, not a product's
+sampling:
+  random_rate: 0.02          # uniform sample: the only unbiased pool
+  feedback: all              # every thumbs-down
+  low_score_threshold: 0.5   # faithfulness or sufficiency below this
+judges:
+  context_relevance: judge-2026-12      # pinned; re-calibrate on change
+  sufficiency: judge-2026-12
+  faithfulness: nli-claims-v4
+calibration:
+  human_sample_per_month: 300           # refreshes sensitivity, specificity
+  correct_shares: rogan_gladen          # never chart raw judge shares
+replay:
+  samples_per_arm: 5
+  arms: [original, oracle, oracle_plus_distractors]
+retention:
+  chunk_versions_days: 90               # bounded by erasure obligations
+```
+
+`random_rate` istatistiksel gücü belirler. Haftada 40.000 yanıtta %2'lik bir örneklem 800 yanıt verir; %8 hata oranında bunların yaklaşık 64'ü yanlıştır: baskın sınıftaki ani bir değişimi bir iki hafta içinde görmeye yeter, %5'lik bir sınıftaki kaymayı görmeye yetmez. `human_sample_per_month` judge drift'inin ne kadar hızlı fark edileceğini belirler; bir model güncellemesinden sonra sensitivity'si düşen bir judge, bir sonraki kalibrasyona kadar her grafiği bozar. `retention` değeri iki taraftan sınırlıdır: bir şikâyetin gelip incelenmesi için gereken süreden kısa olursa başarısız trace yeniden oynatılamaz; bir kaynak dokümanın silme süresinden uzun olursa chunk deposu silmekle yükümlü olduğu içeriği tutar.
+
+### Bir Düzeltmenin İşe Yarayıp Yaramadığını Ölçmek
+
+Bir düzeltme iki küme üzerinde değerlendirilir. Hedeflediği sınıfın etiketli hataları kurtarmayı ölçer: bir reranker değişikliğinin 45 ranking kaçırmasının %60'ını kurtarması bekleniyorsa, o 45 soruyu yeniden çalıştırın ve sayın. Tam golden set yan hasarı ölçer, çünkü bir sınıf için yapılan düzeltme başka bir sınıfta hata yaratabilir; daha büyük bir k'nın girişim etkisi yaygın örnektir. İki koşu da [CI/CD'de Eval: Regression Suite'leri ve Quality Gate'ler](/ai-systems-architecture/tr/evaluation/evals-in-delivery/evals-in-cicd/) sayfasındaki regression suite'e aittir. Production'da teşhis pipeline'ından gelen düzeltilmiş sınıf payları örnekleme aralığı içinde beklenen yönde hareket etmelidir; sınıf payı kımıldamayan bir düzeltme ya işe yaramamıştır ya da yanlış ölçülmüş bir sınıfı hedeflemiştir. Dokümanlar eskidikçe ve soru dağılımı kaydıkça sınıf karışımında görülen uzun vadeli kayma, [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) anlamında bir kalite drift sinyalidir.
+
+## Teşhisin Kendi Hata Modları
+
+Bir teşhis programı sessizce başarısız olur. Girdileri yanlış hale geldikten sonra da grafik üretmeye devam eder ve grafikler yatırımı yönlendirir. Aşağıdaki zaman çizelgesi en yaygın örüntüyü gösterir: bir altyapı değişikliği kanıt izini geçersiz kılar ve ekip haftalarca yanlış aşamayı optimize eder.
+
+```mermaid
+timeline
+    title Illustrative misattribution after a chunking change
+    Week 1 : Ingestion switches to a new chunker, full re-index
+           : Old chunk ids reused for new chunk boundaries
+    Week 2 : Correctness drops 6 points on the policy route
+           : Judges show faithfulness down, relevance flat
+    Week 3 : Team iterates on the prompt, three versions shipped
+           : Correctness moves within noise
+    Week 5 : Reviewer replays a trace, chunk text differs from what was sent
+    Week 5 : Gold evidence found split across two chunks by the new chunker
+    Week 6 : Chunk versioning added, split tables fixed, correctness restored
+```
+*Örnek bir incident zaman çizelgesi. Judge'lar semptom konusunda haklı, neden konusunda yanılıyordu; çünkü puanladıkları kanıt, modelin gördüğü kanıt değildi.*
+
+Bu incident'ta judge'lar işlerini yaptı. Faithfulness düştü, çünkü yeni chunker tabloları chunk sınırları boyunca böldü; generator tablonun yarısını gördü ve diğer yarısını parametrik bilgisinden doldurdu, faithfulness kontrolü de bunu doğru biçimde desteksiz olarak işaretledi. Context relevance sabit kaldı, çünkü iki yarı da konuyla ilgiliydi. Sinyal örüntüsü, relevance sabit ve faithfulness düşük, generation tarafını gösterir; karar ağacı bunu ikinci kontrol noktasında ("hizmet veren index sürümünün bir chunk'ında bozulmadan duruyor mu?") geçersiz kılardı, ama yalnızca biri ağacı gönderilen metinle eşleşen chunk metniyle yürüseydi. Yeniden kullanılan kimlikler her replay'in yeni chunk'ları okumasına yol açtı; bunlar bazı durumlarda tablonun tamamını içerdiğinden replay'ler de hatayı yeniden üretmedi. Yapısal düzeltme chunk sürümlemesiydi; süreç düzeltmesi ise her ingestion değişikliğini teşhis baseline'larını geçersiz kılan bir olay olarak ele almak ve bunu bir model güncellemesi gibi değişiklik kaydına yazmaktı.
+
+| Hata | Tetikleyici | Semptom | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Yeniden üretilemeyen kanıt | Chunk sürümlemesi olmadan yeniden indexleme | Replay'ler hataları yeniden üretmiyor | Çözülen chunk metninin hash'i trace'teki hash'ten farklı | Chunk'ları sürümleyin; içerik hash'i saklayın; eski sürümleri teşhis penceresi boyunca tutun |
+| Etiketleyici arama bias'ı | Gold evidence production retriever ile aranıyor | Eksik içerik payı şişkin, retrieval payı düşük | Bir örneklemi kapsamlı aramayla denetleyin; sınıf paylarını karşılaştırın | Production aramasından güçlü etiketleme araçları |
+| Düzeltilmemiş judge hatası | Ham judge payları grafiğe dökülüyor | Düşük yaygınlıklı segmentlerde generation payı abartılı | Segment başına judge sensitivity ve specificity | Rogan-Gladen düzeltmesi ya da prediction-powered aralıklar |
+| Judge drift'i | Judge ya da generator model güncellemesi | Pipeline değişmeden sınıf karışımı kayıyor | Aylık insan kalibrasyon örneklemi; her skorda judge sürümü | Judge sürümlerini sabitleyin; yeni paylara güvenmeden önce yeniden kalibre edin |
+| Tek örnekli replay | Sampling yapan generator'da kol başına tek replay | Sınıflar koşudan koşuya değişiyor | Aynı trace'in tekrarlanan replay'leri arasındaki uyum | Kol başına birkaç örnek; kol başına başarı oranları raporlayın |
+| Yalnızca geri bildirimden örnekleme | Teşhis yalnızca olumsuz geri bildirimden çekiliyor | Kendinden emin yanlış yanıtlar eksik sayılıyor | Geri bildirim havuzu ile rastgele havuzun sınıf karışımını karşılaştırın | Zorunlu tekdüze rastgele havuz |
+| Şanslı doğru yanıtların göz ardı edilmesi | Yalnızca hatalar teşhis ediliyor | Retrieval hataları parametrik tahminlerin arkasında gizleniyor | Doğru yanıtlarda sufficiency judge; doğru ama desteksiz oranı | Doğru yanıtları örnekleyin; desteksiz doğruluğu hata sayın |
+| Eski gold evidence | Kaynak doküman güncellenmiş, gold set güncellenmemiş | Güncel pasajın getirilmesi kaçırma sayılıyor | Gold pasaj hash'i artık corpus'ta yok | Kaynak değişiminde gold evidence'ı yeniden doğrulayın |
+
+Tespit sütunu teşhisin kendisiyle aynı trace alanlarına dayanır ve bu, onları önce kurmanın gerekçesidir. Bir kalite sorunu yaşamadan önce aday listesini, assembly düşürme gerekçelerini ve sürümlenmiş chunk kimliklerini trace'lerine ekleyen bir ekip ilk ciddi incident'ı saatler içinde sınıflandırabilir; bunları incident'tan sonra ekleyen bir ekip ancak bir sonrakini sınıflandırabilir. Kalite incident'larının, bir hata dağılımı kaymasının ne zaman incident sayılacağı dahil daha geniş operasyonel yönetimi [AI Incident Yönetimi](/ai-systems-architecture/tr/llmops/operations/incident-management/) sayfasındadır; teşhisin bulduklarını yazıya dökme pratiği ise [Suçlamasız Postmortem'ler: Hatalardan Öğrenmek](https://gorkemsari.github.io/distributed-systems/tr/observability/alerting-incident-response/blameless-postmortems/) sayfasını izler.
+
+### Teşhis Verisinin Güvenliği ve Yönetişimi
+
+Teşhis programı, RAG sisteminin dokunduğu en hassas verinin ikinci bir kopyasını oluşturur: kullanıcı soruları, getirilen kısıtlı içerik ve yanıtlar; istekten daha uzun süre saklanır ve orijinal kullanıcı olmayan reviewer'lara gösterilir. Bundan üç kontrol çıkar. Reviewer'lar getirilen içeriği yalnızca kaynak sistemde görmeye yetkili olacakları durumda ya da erişimi onaylanmış ve denetlenen bir inceleme rolü üzerinden görür; yetkilendirme modeli [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındakiyle aynıdır, yalnızca asistana değil inceleme aracına uygulanır. Replay'ler chunk'ları orijinal kullanıcının orijinal andaki yetkileriyle yeniden çözer; böylece bir replay, orijinal istekten doğru biçimde filtrelenmiş içeriği ortaya çıkarıp ardından o filtreyi bir assembly kaybı olarak yanlış okuyamaz. Saklanan sorular ve chunk sürümleri de kaynaklarla aynı saklama ve silme kurallarına tabidir; bunlar [Gizlilik Kısıtları Altında Prompt ve Yanıt Loglama](/ai-systems-architecture/tr/llmops/observability/logging-privacy/) ve [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfalarında ele alınır. Corpus'tan silinen bir doküman sürümlenmiş chunk deposundan da silinmelidir ve bu, onu kullanmış trace'lerin yeniden oynatılabilirliğini sona erdirir.
+
+Teşhis havuzu, etkisi gecikmeli bir poisoning hedefidir de. Etiketli hatalar regression testlerine, daha sonra da few-shot örneklerine ya da fine-tuning verisine dönüşüyorsa, soru ve geri bildirim gönderebilen bir saldırgan sistemin neye göre optimize edildiğini şekillendirebilir. Herhangi bir eğitim ya da örnek kümesine giren etiketli hatalar, [Production Verisini Yeniden Kullanmak](/ai-systems-architecture/tr/data-governance/data-lifecycle/reusing-production-data/) sayfasında anlatılan incelemeden geçer.
+
+:::danger[Orijinal yetkiler olmadan replay yapmak veri sızdırır ve teşhisi bozar]
+Chunk kimliklerini bir servis hesabıyla çözen bir replay harness, orijinal kullanıcının göremediği chunk'lar dahil her chunk'ı okur. Ardından bir değerlendirici "ilgili chunk context'ten filtrelenmiş" durumunu bir assembly kaybı olarak işaretler ve biri bunu düzeltmek için filtreyi gevşetirse, teşhis bir veri sızıntısı üretmiş olur. Her replay'i orijinal principal ve trace'te kaydedilen yetki anlık görüntüsü altında çözün; yetkilendirme tarafından çıkarılan bir chunk'ı bir hata sınıfı olarak değil, her zaman doğru bir çıkarma olarak ele alın.
+:::
+
+## Teşhisin Ne Kadar Derin Olacağını Seçmek
+
+Teşhis derinliği bir maliyet kararıdır ve doğru derinlik trafiğe, riske ve pipeline'ın ne sıklıkla değiştiğine bağlıdır.
+
+Bir RAG sisteminin kalitesine ciddi bir yatırım yapmadan önce birkaç yüz hata üzerinde manuel zincir yürüyüşünü çalıştırın: bir reranker, yeni bir embedding modeli ve bir prompt yeniden yazımı arasında seçim yapmadan önce ve sistemin bir döngü desenine ihtiyacı olduğuna karar vermeden önce. Ekiplerin en çok atladığı adım budur ve yanlış aşama üzerinde aylarca çalışmaktan kaçınmanın en ucuz yoludur. Ingestion, chunking, embedding ya da index'teki her yapısal değişiklikten sonra tekrarlayın, çünkü sınıf karışımını en çok bu değişiklikler oynatır.
+
+Generation tarafı hataları etiketli örneklemde kayda değer bir pay oluşturduğunda, pratikte kabaca beşte birin üzerinde, ya da alan desteksiz iddiaları pahalı kıldığında replay harness'i çalıştırın. Retrieval tarafı hatalarında çalıştırmayın; kanıtı içermeyen bir context üzerinde generator'ı yeniden oynatmak pipeline'ı değil parametrik bilgiyi ölçer.
+
+Sistem haftalık regression'ların önemli olduğu kadar hacme hizmet ediyorsa ve ekip bunlara göre aksiyon alacaksa, örneklenmiş trafikte sürekli judge'lar çalıştırın; bunu yalnızca aylık bir insan kalibrasyon örneklemiyle birlikte yapın. Düzeltilmemiş judge paylarını grafiğe dökmeyin ve bu sistemin trafiğinde hiç insan etiketleriyle karşılaştırılmamış referanssız bir judge'a dayanarak release'leri kapılamayın.
+
+Haftada birkaç yüz soru alan düşük hacimli bir kurum içi araç için otomatik bir teşhis pipeline'ı kurmayın; tüm hataların aylık manuel incelemesi daha ucuz ve daha doğrudur. Teşhisi değerlendirmenin yerine koymayın: teşhis yanıtların neden başarısız olduğunu açıklar, [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındaki golden set değerlendirmesi ise ne sıklıkla başarısız olduklarını ölçer. Karar ağacını RAG'in ötesine de esnetmeyin: yanlış bir yanıtın retrieval adımı yoksa ilgili taksonomi [AI Hata Türlerinin Taksonomisi](/ai-systems-architecture/tr/foundations/failure-and-fit/failure-mode-taxonomy/) sayfasındaki genel taksonomidir ve azaltma yöntemi [Hallucination Azaltma: Grounding, Doğrulama, Abstention](/ai-systems-architecture/tr/reliability/output-reliability/hallucination-mitigation/) sayfasındadır.
+
+## İleri Okuma
+
+- Scott Barnett et al., *Seven Failure Points When Engineering a Retrieval Augmented Generation System*, CAIN, 2024.
+- Dongyu Ru et al., *RAGChecker: A Fine-grained Framework for Diagnosing Retrieval-Augmented Generation*, NeurIPS Datasets and Benchmarks Track, 2024.
+- Hailey Joren et al., *Sufficient Context: A New Lens on Retrieval Augmented Generation Systems*, ICLR, 2025.
+- Jon Saad-Falcon, Omar Khattab, Christopher Potts, and Matei Zaharia, *ARES: An Automated Evaluation Framework for Retrieval-Augmented Generation Systems*, NAACL, 2024.
+- Nelson F. Liu et al., *Lost in the Middle: How Language Models Use Long Contexts*, Transactions of the ACL, 2024.
+- Arize AI, *OpenInference Semantic Conventions*, OpenInference specification.
