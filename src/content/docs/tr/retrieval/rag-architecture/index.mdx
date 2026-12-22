@@ -1,3 +1,91 @@
 ---
 title: RAG Mimarisi
+description: RAG pipeline'larının nasıl kurulduğu, çağıranın yetkileri içinde nasıl tutulduğu, doğrulanabilir atıflara nasıl bağlandığı ve kanıtı kaybeden aşamanın teşhisi.
+lastUpdated: 2026-12-22
 ---
+
+Retrieval-augmented generation (RAG) sistemi, istek anında bulduğu kanıttan yanıt üretir; bu yüzden kalitesi, model daha tek bir token yazmadan belirlenir: yanıtın ihtiyaç duyduğu pasajın context window'a ulaşıp ulaşmadığıyla, çağıranın o pasajı görmeye yetkili olup olmadığıyla ve dönen yanıtın gerçekten ona dayanıp dayanmadığıyla. Bu bölüm o kanıt yolunu bir bütün olarak ele alır: aşamalarının nasıl bağlandığını, her çağıranın yetkileri içinde nasıl tutulduğunu, her iddianın denetlenebilir bir kaynak aralığına (span) nasıl bağlandığını ve yanlış bir yanıtın kanıtı kaybeden aşamaya kadar nasıl geri izlendiğini. Yolun içindeki bileşenler sonraki iki bölümün konusudur; bu bölüm onların nasıl bir araya getirileceğine ve nasıl yönetileceğine karar verir.
+
+Bölüm boyunca süren gerilim, olasılıksal bir bileşene neyin emanet edilebileceği ile deterministik kodun onun etrafında neyi zorunlu kılması gerektiği arasındadır. Doğru yanıt olasılığını artıran her desen modele daha fazla kontrol devreder: yeniden arama yapılıp yapılmayacağına karar veren bir grader, kendi sorgularını yazan bir agent, kendi kaynak atıflarını ekleyen bir generator. Bu kararların her birinin bir hata oranı, bir maliyeti ve bir latency kuyruğu vardır ve hiçbiri bir garanti taşıyamaz. Dört sayfa da aynı iş bölümüne varır. Model seçer, birleştirir ve ifade eder; hangi pasajların uygun olduğuna, hangi atıfların çözümlendiğine, bir döngünün ne zaman durduğuna ve neyin kaydedildiğine ise kod karar verir. Bu çizgi yanlış çekildiğinde hata sessiz kalır: kullanıcının okuyamayacağı bir chunk'tan kurulmuş bir yanıt ya da iddiayı desteklemeyen gerçek bir cümleye yapılmış bir atıf.
+
+Sağlayıcı özellikleri, makaleler ve benchmark sonuçları konu sayfalarında Aralık 2026'da doğrulanmış tarihli örnekler olarak geçer; tasarımlar Aralık 2026 itibarıyla geçerlidir ve oradaki her sayı ya kaynaklıdır ya da açıklayıcı (illustrative) olarak etiketlenmiştir.
+
+## Dört Konu Birbirine Nasıl Bağlanır
+
+Desenler sayfası diğer bütün sayfaların üzerinde çalıştığı pipeline'ı ve retrieval kalitesinin yanıt kalitesini neden sınırladığını söyleyen recall sınırını tanımlar. Yetkilendirme, o pipeline'a hangi pasajların girebileceğini en baştan kısıtlar. Grounding, kanıt context'e girdiği anda devralır ve her iddia çözümlenip denetlendiğinde biter. Teşhis ise aynı pipeline'ı yanlış bir yanıttan geriye doğru yürür ve bunu diğer üç sayfanın zorunlu kıldığı kayıtlarla yapar.
+
+```mermaid
+flowchart LR
+    CTX["Long context vs. retrieval"] --> PAT
+    PAT["RAG patterns: pipeline shape and recall bound"] -->|"stages that filters must sit inside"| AUTH
+    PAT -->|"evidence set placed in context"| GRD
+    PAT -->|"stage list and evidence chain"| DIAG
+    AUTH["Retrieval authorization"] -->|"citations only to permitted spans"| GRD
+    AUTH -->|"assembly losses from filtering"| DIAG
+    GRD["Grounding and citation"] -->|"support verdicts per claim"| DIAG
+    DIAG["RAG failure diagnosis"] -->|"which stage to fix first"| PAT
+    ING["Ingestion and indexing"] --> PAT
+    SR["Search and ranking"] --> PAT
+    DIAG --> EVAL["Evaluation: metrics and judges"]
+```
+*Bölümün dört konusu ve komşuları arasındaki bağımlılıklar. Kenar etiketleri bir sayfanın diğerine ne devrettiğini adlandırır; teşhisten desenlere dönen kenar iyileştirme döngüsünü kapatır.*
+
+Diyagramdaki döngü bölümün sırasını açıklar: desenler sayfası, gerekçesi ölçülmüş bir recall açığı olan bir tasarım kararı verir; teşhis sayfası ise bu açığı gerçek hatalar üzerinde ölçen yöntemdir. Yetkilendirme erken gelir, çünkü çalışan bir pipeline'a sonradan eklenen bir özellik değildir: filtreleri aramanın içinde, ranking'den önce çalışır; bu yüzden filtreler olmadan ayarlanmış bir pipeline yanlış aday kümesi üzerinde ayarlanmış olur. Grounding ona daha dar bir biçimde bağlıdır: bir atıf yalnızca çağıranın okumaya yetkili olduğu bir span'i gösterebilir.
+
+## Konular
+
+[RAG Mimari Desenleri: Naive'den Agentic ve Graph RAG'e](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/), retrieval ile generation'ın nasıl bağlanması gerektiğini yanıtlar: sabit bir hat olarak, generation'dan önce kararlaştırılan dallarla, düzeltici (corrective) ya da öz-yansıtmalı (self-reflective) bir döngüde, bir agent'ın çağırdığı arama tool'u olarak ya da korpus düzeyindeki sorular için bir graph index üzerinde. Her adımı çağrı, token ve latency kuyruğu cinsinden fiyatlar ve recall'u yanıt doğruluğuna bağlayan sınırı verir. Önemlidir, çünkü her desen maliyeti bir dağılım olan, model tarafından belirlenen bir kontrol akışı ekler ve doğru seçimi en yeni desenin adı değil, route'un kendi soruları üzerinde ölçülen recall açıkları belirler.
+
+[Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/), bir modelin context'ine konan her pasajın, istekte bulunan kullanıcının o anda okuyabileceği bir pasaj olmasının nasıl garanti edileceğini yanıtlar. Tenant izolasyon modellerini, chunk metadata'sına yansıtılan yetkileri, aramanın içinde filtrelemeyi, yetki iptalindeki gecikmeyi ve türetilmiş artefaktların yetkilerini ele alır. Önemlidir, çünkü bir retrieval servisi tek bir kullanıcı adına herkesin yetkilerinin birleşimiyle arama yapar ve yasaklı bir pasaj context'e bir kez girdikten sonra hiçbir sonraki aşama onu yanıttan güvenilir biçimde uzak tutamaz.
+
+[Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/), bir yanıttaki her iddianın belirli bir kaynak sürümünün doğrulanabilir bir span'ine nasıl bağlanacağını ve bu bağın ne kadarının zorunlu kılınabileceğini yanıtlar. Kodun karar verebileceği şeyi (atıf, sağlanmış gerçek bir span'i gösteriyor) yalnızca tahmin edilebilen şeylerden (span iddiayı destekliyor ya da iddiaya yol açtı) ayırır; doğrulamayı ve desteklenmeyen iddiaları çıkaran ya da yanıttan kaçınan (abstain) politikaları anlatır. Önemlidir, çünkü iddiaları üreten modelin ürettiği atıflar, iddiaları desteklesin ya da desteklemesin aynı görünür ve süs niteliğindeki bir atıf, okurun dikkatini tam da en yüksek olması gereken yerde düşürür.
+
+[RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/), yanlış bir yanıtı hangi aşamanın kaybettiğini yanıtlar: corpus, parser, index sürümü, arama, ranker, context assembler ya da generator. Gold evidence'ı bu zincir boyunca izler, generation hatalarını ayırmak için karşı-olgusal (counterfactual) replay'ler kullanır ve otomatik judge'ları kendi hata oranlarına göre düzeltir. Önemlidir, çünkü her hata dışarıdan aynı görünür ve ekipler suçu değiştirmesi en ucuz bileşene yükleme eğilimindedir.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| RAG Mimari Desenleri | Bu route'un soruları hangi pipeline biçimini haklı çıkarır ve her ek adım neye mal olur? | Yeni bir RAG route'u tasarlanırken; ölçülen darboğaz recall olduğunda; düzeltici bir döngü, arama tool'lu bir agent ya da graph index düşünülürken |
+| Retrieval'da Yetkilendirme ve Tenant İzolasyonu | Getirilen her pasaj, bir yetki iptalinden sonra da dahil olmak üzere çağıranın tenant ve doküman yetkileri içinde nasıl tutulur? | Doküman başına yetkileri olan kaynaklar indexlenirken; tek bir store'dan birden çok müşteriye hizmet verilirken; bir yetki değişikliğinin hızla etkili olması gerektiğinde; özetler ya da birleştirilmiş chunk'lar üretilirken |
+| Grounding ve Kaynak Gösterme | Her iddia denetlenebilir bir kaynak span'ine nasıl bağlanır ve desteklenmeyen iddialarla ne yapılır? | Yanıtlar finansal, hukuki ya da uygunluk kararlarını etkilediğinde; bir denetçi yanıtın neye dayandığını sorabilecekse; kullanıcılar yanıtın iddia ettiğini söylemeyen atıflar bildirdiğinde |
+| RAG Hatalarını Teşhis Etmek | Bu yanlış yanıtın kanıtı hangi aşamada kayboldu ve hataların ne kadarını hangi aşama üretiyor? | Kalite belirgin bir neden olmadan düştüğünde; reranker, yeni bir embedding modeli ve prompt değişikliği arasında seçim yapılırken; ingestion, chunking ya da index'teki her değişiklikten sonra |
+
+## Tek Kanıt Yolu, Dört Kontrol
+
+Birlikte okunduğunda sayfalar tek bir istek yolunu anlatır: arama, çağıranın kimliğinden derlenen filtrelerle çalışır, desen kaç kez arama yapılacağına karar verir, context kararlı span tanımlayıcıları taşır, atıflar bunlara göre çözümlenip denetlenir ve teşhis bütün bunların kaydını yeniden oynatır.
+
+```mermaid
+flowchart TD
+    REQ["Request with authenticated principal"] --> FLT["Filter compiler: tenant and ACL tokens"]
+    FLT --> SRCH["Search and rerank inside the filter"]
+    SRCH --> LOOP{"Pattern: done, retry, or abstain"}
+    LOOP -->|"retry, budget left"| SRCH
+    LOOP -->|"evidence sufficient"| ASM["Context assembly with span ids"]
+    LOOP -->|"budget exhausted"| ABS["Abstain"]
+    ASM --> GEN["Generation with citations"]
+    GEN --> VER["Resolve and verify citations"]
+    VER --> OUT["Answer: shown, stripped, or refused"]
+    ASM --> REC["Evidence record: index version, chunk ids, ACL snapshot, verdicts"]
+    VER --> REC
+    REC --> DIAG["Diagnosis and evaluation"]
+```
+*Bölüm tek bir istek yolu olarak. Generation'dan önceki ve sonraki dikdörtgenler deterministik koddur; eşkenar dörtgen ve generator, model çıktısının kontrol akışına ya da içeriğe karar verdiği yerlerdir.*
+
+Diyagram, sayfaların paylaştığı ilk sonucu görünür kılar: zorlama (enforcement) modelin içinde değil, her zaman sınırlarında yaşar. Yetkilendirme sayfası, bir system prompt talimatını yetki kontrolü olarak reddeder, çünkü modelin yetki verisine erişimi yoktur ve talimata uyumu olasılıksaldır; grounding sayfası da "model bir kaynak gösterdi" ifadesini aynı nedenle destek kanıtı olarak kabul etmez. Desenler sayfası döngüler için aynı noktaya varır: model yeniden arama yapmaya karar verebilir, ama üst sınır, deadline ve tükenen bir bütçede abstention'a yönlendirme, kodun zorunlu kıldığı konfigürasyondur. Model yalnızca kodun önceden güvenli hale getirdiği seçenekler arasından seçim yapar.
+
+İkincisi, kanıt kaydının bölümün ortak artefaktı olmasıdır. Her yanıt için onu sunan index sürümü, her adayın ve her context chunk'ının tanımlayıcıları, bunların filtrelendiği yetki anlık görüntüsü (snapshot), çözümlenmiş atıflar ve doğrulayıcının (verifier) kararları gerekir. Yetkilendirme bu kaydı bir ifşanın izinli olduğunu sonradan kanıtlamak için, grounding değişmez sürümlere atıf yapmak için kullanır; teşhis ise index yeniden kurulduktan sonra yanlış bir yanıtı bu kayıt olmadan retrieval'a ya da generation'a bağlayamaz. Düzenlemeye tabi ortamlarda aynı kayıt, denetçinin tartışmalı bir yanıtın neye dayandığı sorusunu da yanıtlar; bu alanların span'ler üzerinde nasıl taşındığı, [Dağıtık İzleme](https://gorkemsari.github.io/distributed-systems/tr/observability/logs-metrics-traces/distributed-tracing/) sayfasındaki yayılım modelinin üzerine kurulu olarak [LLM Observability Temelleri](/ai-systems-architecture/tr/llmops/observability/llm-observability/) sayfasında anlatılır.
+
+Üçüncüsü, bölümün garantilerinin ilk bozulduğu yerin türetilmiş artefaktlar olmasıdır. Bir graph index, birçok dokümandan aynı anda topluluk özetleri (community summary) yazar; deduplication, erişim listeleri farklı dosyalardan gelen chunk'ları birleştirir; bir semantic cache, bir kullanıcı için üretilmiş yanıtı benzer bir soru soran başka bir kullanıcıya döndürür. Yetkilendirme sayfası hepsi için kuralı koyar: türetilmiş bir birimi yalnızca onun geldiği her kaynağı okuyabilen biri okuyabilir ve bir kaynağın silinmesi, ondan türetilen her şey geçersiz kılınana ya da yeniden kurulana kadar tamamlanmış sayılmaz. Grounding sayfası aynı artefaktlarla öbür taraftan karşılaşır: grounding bir yanıtın doğruluğunu kaynaklarının doğruluğuna devreder; bu yüzden destek denetiminden geçen eski bir artefakt, desteklenmiş ama yanlış bir yanıt üretir. Türetilmiş bir artefaktın yetkileri, güncelliği ve kaynaklara uzanan kökeni (lineage) yayına çıkmadan önce kararlaştırılmalıdır.
+
+Dördüncüsü, her yapısal kararın toplam bir skorla değil, aşama ve route başına bir ölçümle gerekçelendirilmesidir. Bir döngü maliyetini yalnızca ölçülen darboğazın recall olduğu ve grader'ın kaçırılanları yakaladığı yerde hak eder; sıkı doğrulama latency'sini yalnızca yanlış bir iddianın pahalı olduğu yerde hak eder; filtreleme ise erişim kohortu başına yanıt kalitesi ölçülerek denetlenir, çünkü bir filtre ortalama recall'u korurken dar erişimli kullanıcılar için onu çökertebilir. Ölçüm aracını teşhis sayfası sağlar; metrik tanımları [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındadır.
+
+## Önerilen Okuma Sırası
+
+Sayfaları kenar çubuğundaki sırayla okuyun. Desenler sayfası ilk sıradadır, çünkü diğer üçünün kullandığı aşamaları, recall sınırını ve döngü kavramlarını tanımlar. Yetkilendirme ikinci gelir, çünkü filtreleri sonraki her aşamanın gördüğü aday kümesini değiştirir. Grounding üçüncü gelir, çünkü kanıtın zaten context'te olduğu noktadan başlar. Teşhis en sonda gelir, çünkü bütün zinciri yürür ve önceki sayfaların getirdiği kayıtları ve kararları kullanır.
+
+İki kısayol makuldür. RAG kalitesi bilinen bir neden olmadan düşen bir ekip, birkaç yüz etiketli hatayı bir iş planına dönüştüren çalışılmış örneğiyle teşhis sayfasından başlayabilir, ardından teşhisin işaret ettiği aşamanın sahibi olan sayfayı açabilir. Doküman düzeyinde yetkileri olan kaynaklar üzerinde kurumsal bir yaygınlaştırmaya hazırlanan bir ekip ise herhangi bir pipeline çalışmasından önce yetkilendirme sayfasını okumalıdır, çünkü yetkileri aslına uygun biçimde eşlenemeyen bir kaynak hiç indexlenmemelidir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm daha önce verilmiş iki kararı varsayar. [Prompting, RAG ve Fine-Tuning: Bir Karar Çerçevesi](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/), bir kalite açığı için retrieval'ın doğru kaldıraç olup olmadığına karar verir; [Long Context ve Retrieval: Kalite, Maliyet ve Latency](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) ise bir korpusun sorgu başına mı retrieve edileceğine yoksa bütün olarak mı okunacağına karar verir. Kaç chunk'ın sığacağını ve window'da nerede duracaklarını [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) belirler. Yetkiler açısından, son kullanıcı kimliğinin retrieval servisine genel olarak nasıl taşındığı, yardımcı el kitabındaki [Son Kullanıcı Kimliğinin Yayılımı](https://gorkemsari.github.io/distributed-systems/tr/security/authentication-authorization/identity-propagation/) sayfasındadır.
+
+Sonraki iki bölüm, bu bölümün bir araya getirdiği bileşenlerin sahibidir. [Ingestion ve Indexing](/ai-systems-architecture/tr/retrieval/ingestion-indexing/), dokümanların nasıl chunk'lara, embedding'lere ve index sürümlerine dönüştüğünü anlatır; teşhis sayfasının bulduğu hataların birçoğu buradan kaynaklanır. [Arama ve Sıralama](/ai-systems-architecture/tr/retrieval/search-ranking/), kesim noktasındaki recall'u belirleyen index'leri, hybrid search'ü, reranking'i ve query dönüşümünü ele alır. Kitabın bu kısmının ötesinde, agentic desen [Agent Döngü Desenleri](/ai-systems-architecture/tr/agents/agent-patterns/agent-loops/) üzerinde çalışır; retrieve edilen içerik yoluyla gelen tehditler [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) ve [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfalarındadır; retrieval adımı olmayan yanıtlar için abstention ve doğrulama [Hallucination Azaltma](/ai-systems-architecture/tr/reliability/output-reliability/hallucination-mitigation/) sayfasındadır; golden set'ler [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulur; bu seçimlerin eksiksiz bir birleşimi ise [Referans Mimari: Kurumsal RAG Asistanı](/ai-systems-architecture/tr/reference/reference-architectures/enterprise-rag/) sayfasındadır.

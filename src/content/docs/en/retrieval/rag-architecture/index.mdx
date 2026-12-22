@@ -1,3 +1,91 @@
 ---
 title: RAG Architecture
+description: How RAG pipelines are wired, kept inside each caller's permissions, bound to verifiable citations, and debugged to the stage that lost the evidence.
+lastUpdated: 2026-12-22
 ---
+
+A retrieval-augmented generation (RAG) system answers from evidence it finds at request time, so its quality is decided before the model writes a token: by whether the passage the answer needs reaches the context window, whether the caller was allowed to see that passage, and whether the answer that comes back actually rests on it. This chapter covers that evidence path as a whole: how its stages are wired, how it is kept inside each caller's permissions, how each claim is tied to a checkable source span, and how a wrong answer is traced to the stage that lost the evidence. The components inside the path belong to the next two chapters; this one decides how they are assembled and governed.
+
+The tension that runs through the chapter is between what a probabilistic component can be trusted with and what deterministic code has to enforce around it. Every pattern that raises the probability of a correct answer hands more control to the model: a grader that decides whether to search again, an agent that writes its own queries, a generator that attaches its own citations. Each of those decisions has an error rate, a cost, and a latency tail, and none can carry a guarantee. All four pages reach the same division of labor. The model selects, combines, and phrases; code decides which passages are eligible, which citations resolve, when a loop stops, and what is recorded. Where that line is drawn wrongly, the failure is silent: an answer built from a chunk the user may not read, or a citation to a real sentence that does not support the claim.
+
+Provider features, papers, and benchmark results appear in the topic pages as dated examples verified in December 2026; the designs hold as of December 2026, and every number there is sourced or labeled as illustrative.
+
+## How the Four Topics Fit Together
+
+The patterns page defines the pipeline every other page operates on, and the recall bound that says why retrieval quality caps answer quality. Authorization constrains which passages may enter that pipeline at all. Grounding takes over once the evidence is in the context and ends with each claim resolved and checked. Diagnosis walks the same pipeline backwards from a wrong answer, using the records the other three pages require.
+
+```mermaid
+flowchart LR
+    CTX["Long context vs. retrieval"] --> PAT
+    PAT["RAG patterns: pipeline shape and recall bound"] -->|"stages that filters must sit inside"| AUTH
+    PAT -->|"evidence set placed in context"| GRD
+    PAT -->|"stage list and evidence chain"| DIAG
+    AUTH["Retrieval authorization"] -->|"citations only to permitted spans"| GRD
+    AUTH -->|"assembly losses from filtering"| DIAG
+    GRD["Grounding and citation"] -->|"support verdicts per claim"| DIAG
+    DIAG["RAG failure diagnosis"] -->|"which stage to fix first"| PAT
+    ING["Ingestion and indexing"] --> PAT
+    SR["Search and ranking"] --> PAT
+    DIAG --> EVAL["Evaluation: metrics and judges"]
+```
+*Dependencies between the chapter's four topics and their neighbors. Edge labels name what one page hands to another; the edge from diagnosis back to patterns closes the improvement loop.*
+
+The loop in the diagram explains the chapter's order: the patterns page makes a design decision whose justification is a measured recall gap, and the diagnosis page is the method that measures it on real failures. Authorization appears early because it is not added to a working pipeline afterwards: its filters run inside the search, before ranking, so a pipeline tuned without them is tuned on the wrong candidate set. Grounding depends on it in a narrower way: a citation may only point at a span the caller was entitled to read.
+
+## The Topics
+
+[RAG Architecture Patterns: From Naive to Agentic and Graph RAG](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) answers how retrieval and generation should be wired: in a fixed line, with branches decided before generation, in a corrective or self-reflective loop, as a search tool an agent calls, or over a graph index for corpus-level questions. It prices each step in calls, tokens, and latency tail, and gives the bound that relates recall to answer correctness. It matters because each pattern adds model-decided control flow whose cost is a distribution, and the right choice is set by measured recall gaps on the route's own questions, not by the newest pattern's name.
+
+[Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/) answers how to guarantee that every passage placed in a model's context is one the requesting user may read at that moment. It covers tenant isolation models, permissions mirrored into chunk metadata, filtering inside the search, revocation lag, and the permissions of derived artifacts. It matters because a retrieval service searches with the union of everyone's rights on behalf of one user, and once a forbidden passage is in the context, nothing downstream can reliably keep it out of the answer.
+
+[Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/) answers how each claim in an answer is bound to a verifiable span of a specific source version, and how much of that binding can be enforced. It separates what code can decide (the citation points at a real supplied span) from what can only be estimated (the span supports, or caused, the claim), and describes verification and the policies that strip unsupported claims or abstain. It matters because citations generated by the same model that generated the claims look identical whether or not they support them, and a decorative citation lowers the reader's guard where it should be highest.
+
+[Diagnosing RAG Failures: Retrieval or Generation?](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/) answers which stage lost a wrong answer: the corpus, the parser, the index version, the search, the ranker, the context assembler, or the generator. It traces the gold evidence through that chain, uses counterfactual replays to isolate generation failures, and corrects automated judges for their own error rates. It matters because every failure looks the same from outside, and teams tend to blame the component that is cheapest to change.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| RAG Architecture Patterns | Which pipeline shape do this route's questions justify, and what does each extra step cost? | Designing a new RAG route; recall is the measured bottleneck; considering a corrective loop, an agent with a search tool, or a graph index |
+| Retrieval Authorization and Tenant Isolation | How is every retrieved passage kept inside the caller's tenant and document permissions, including after a revocation? | Indexing sources with per-document permissions; serving several customers from one store; a permission change must take effect quickly; building summaries or merged chunks |
+| Grounding and Citation | How is each claim tied to a checkable source span, and what is done with claims that are not supported? | Answers inform financial, legal, or eligibility decisions; an auditor may ask what an answer was based on; users report citations that do not say what the answer claims |
+| Diagnosing RAG Failures | At which stage was the evidence for this wrong answer lost, and what share of failures does each stage cause? | Quality falls with no obvious cause; choosing between a reranker, a new embedding model, and a prompt change; after any change to ingestion, chunking, or the index |
+
+## One Evidence Path, Four Controls
+
+Read together, the pages describe one request path: the search runs with filters compiled from the caller's identity, the pattern decides how many times to search, the context carries stable span identifiers, citations are resolved and checked against them, and diagnosis replays the record of all of it.
+
+```mermaid
+flowchart TD
+    REQ["Request with authenticated principal"] --> FLT["Filter compiler: tenant and ACL tokens"]
+    FLT --> SRCH["Search and rerank inside the filter"]
+    SRCH --> LOOP{"Pattern: done, retry, or abstain"}
+    LOOP -->|"retry, budget left"| SRCH
+    LOOP -->|"evidence sufficient"| ASM["Context assembly with span ids"]
+    LOOP -->|"budget exhausted"| ABS["Abstain"]
+    ASM --> GEN["Generation with citations"]
+    GEN --> VER["Resolve and verify citations"]
+    VER --> OUT["Answer: shown, stripped, or refused"]
+    ASM --> REC["Evidence record: index version, chunk ids, ACL snapshot, verdicts"]
+    VER --> REC
+    REC --> DIAG["Diagnosis and evaluation"]
+```
+*The chapter as one request path. Rectangles before and after generation are deterministic code; the diamond and the generator are where model output decides control flow or content.*
+
+The diagram makes the first shared conclusion visible: enforcement lives at the boundaries of the model, never inside it. The authorization page rejects a system prompt instruction as a permission control, because the model has no access to permission data and its compliance is probabilistic, and the grounding page rejects "the model cited a source" as evidence of support for the same reason. The patterns page makes the matching point about loops: a model can decide to search again, but the cap, the deadline, and the route to abstention on an exhausted budget are configuration enforced by code. The model chooses only among options that code has already made safe.
+
+The second is that the evidence record is the chapter's common artifact. Each answer needs the index version that served it, the identifiers of every candidate and context chunk, the permission snapshot they were filtered against, the resolved citations, and the verifier's verdicts. Authorization needs it to prove after the fact that a disclosure was permitted, grounding needs it to cite immutable versions, and diagnosis cannot attribute a wrong answer to retrieval or generation without it once the index has been rebuilt. In regulated settings it also answers the auditor's question of what a disputed answer relied on; how those fields travel on spans is in [LLM Observability Fundamentals](/ai-systems-architecture/en/llmops/observability/llm-observability/), on top of the propagation model in [Distributed Tracing](https://gorkemsari.github.io/distributed-systems/en/observability/logs-metrics-traces/distributed-tracing/).
+
+The third is that derived artifacts are where the chapter's guarantees break first. A graph index writes community summaries from many documents at once; deduplication merges chunks from files with different access lists; a semantic cache returns an answer generated for one user to another who asks a similar question. The authorization page states the rule for all of them: a derived unit may be read only by someone who may read every source it came from, and deleting a source is complete only when everything derived from it has been invalidated or rebuilt. The grounding page meets the same artifacts from the other side: grounding transfers the truth of an answer to the truth of its sources, so a stale artifact that passes a support check yields an answer that is supported and wrong. A derived artifact needs its permissions, freshness, and lineage to sources decided before it ships.
+
+The fourth is that every structural decision is justified by a per-stage, per-route measurement rather than an aggregate score. A loop earns its cost only where recall is the measured bottleneck and the grader detects the misses; strict verification earns its latency only where a wrong claim is expensive; filtering is checked by measuring answer quality per access cohort, because a filter can preserve average recall and collapse it for users with narrow access. The diagnosis page supplies the instrument, and the metric definitions are in [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/).
+
+## Suggested Reading Order
+
+Read the pages in sidebar order. The patterns page comes first because it defines the stages, the recall bound, and the loop vocabulary the other three use. Authorization comes second because its filters change the candidate set every later stage sees. Grounding comes third because it starts where the evidence is already in the context. Diagnosis comes last because it walks the whole chain and uses the records and verdicts the earlier pages introduce.
+
+Two shortcuts are reasonable. A team whose RAG quality is falling for no known reason can start with the diagnosis page, whose worked example turns a few hundred labeled failures into a work plan, and then open the page that owns the stage it names. A team preparing an enterprise rollout over sources with document-level permissions should read the authorization page before any pipeline work, because a source whose permissions cannot be mapped faithfully should not be indexed at all.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes two earlier decisions. [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) decides whether retrieval is the right lever for a quality gap at all, and [Long Context vs. Retrieval: Quality, Cost, and Latency](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/) decides whether a corpus is retrieved per query or read whole. How many chunks fit, and where they sit in the window, is set by [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/). For permissions, the general propagation of end-user identity to the retrieval service is in [End-User Identity Propagation](https://gorkemsari.github.io/distributed-systems/en/security/authentication-authorization/identity-propagation/) in the companion handbook.
+
+The next two chapters own the components this chapter assembles. [Ingestion and Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/) covers how documents become chunks, embeddings, and index versions, where many of the failures the diagnosis page finds originate. [Search and Ranking](/ai-systems-architecture/en/retrieval/search-ranking/) covers the indexes, hybrid search, reranking, and query transformation that decide recall at the cut-off. Beyond the part, the agentic pattern runs on [Agent Loop Patterns](/ai-systems-architecture/en/agents/agent-patterns/agent-loops/); threats arriving through retrieved content are in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/) and [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/); abstention and verification for answers without a retrieval step are in [Hallucination Mitigation](/ai-systems-architecture/en/reliability/output-reliability/hallucination-mitigation/); golden sets are built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/); and a complete assembly of these choices is in [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).

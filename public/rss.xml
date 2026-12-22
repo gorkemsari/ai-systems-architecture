@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Mon, 21 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 22 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>RAG Architecture</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/rag-architecture/</link>
+      <guid isPermaLink="false">retrieval/rag-architecture#2026-12-22</guid>
+      <pubDate>Tue, 22 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How RAG pipelines are wired, kept inside each caller&#x27;s permissions, bound to verifiable citations, and debugged to the stage that lost the evidence.</description>
+    </item>
     <item>
       <title>Diagnosing RAG Failures: Retrieval or Generation?</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/</link>

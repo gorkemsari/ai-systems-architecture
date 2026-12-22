@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Mon, 21 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 22 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>RAG Mimarisi</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/rag-architecture/</link>
+      <guid isPermaLink="false">retrieval/rag-architecture#2026-12-22</guid>
+      <pubDate>Tue, 22 Dec 2026 06:00:00 +0000</pubDate>
+      <description>RAG pipeline&#x27;larının nasıl kurulduğu, çağıranın yetkileri içinde nasıl tutulduğu, doğrulanabilir atıflara nasıl bağlandığı ve kanıtı kaybeden aşamanın teşhisi.</description>
+    </item>
     <item>
       <title>RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/</link>
