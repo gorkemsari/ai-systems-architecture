@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Tue, 22 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Wed, 23 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Ingestion Pipelines: Parsing, OCR, Cleaning, and Enrichment</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/</link>
+      <guid isPermaLink="false">retrieval/ingestion-indexing/ingestion-pipeline#2026-12-23</guid>
+      <pubDate>Wed, 23 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How RAG ingestion turns PDFs, scans, and HTML into a canonical document model, routes pages across parsers and OCR, cleans and enriches, and fails silently.</description>
+    </item>
     <item>
       <title>RAG Architecture</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/rag-architecture/</link>

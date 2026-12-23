@@ -1,3 +1,276 @@
 ---
 title: "Ingestion Pipeline'ları: Parsing, OCR, Temizleme ve Zenginleştirme"
+description: RAG ingestion'ı PDF, tarama ve HTML'i kanonik doküman modeline nasıl çevirir, sayfaları parser ve OCR'a nasıl yönlendirir, nasıl temizler ve sessizce bozulur.
+lastUpdated: 2026-12-23
 ---
+
+Ingestion pipeline'ı, bir retrieval sisteminin kaynak dosyaları (PDF'ler, taramalar, Office dokümanları, HTML sayfaları, e-postalar, wiki dışa aktarımları) chunking ve embedding'in tüketebileceği temiz, yapılandırılmış ve kaynağı belli metne çeviren offline yarısıdır. Her dosyanın gerçekte ne içerdiğini tespit eder; metni ve yapıyı bir parser, bir OCR (optical character recognition, optik karakter tanıma) motoru, bir layout modeli ya da bir vision-language model ile çıkarır; sonucu normalize eder ve tekilleştirir; metadata ve üretilmiş bağlam ekler ve indexleme aşamalarına sürümlenmiş bir doküman temsili teslim eder. Bir RAG sisteminin verdiği her cevap, bu pipeline'ın çıkardığıyla sınırlıdır: parser'ın düşürdüğü bir olgu, birbiriyle ilgisiz sayılardan oluşan tek bir sütuna yassılaştırdığı bir tablo ya da her chunk'a kopyaladığı bir sayfa altlığı, aşağı akıştaki hiçbir retriever, reranker ya da prompt tarafından onarılamaz.
+
+Sorun, dokümanların metin çıkarımı için değil insan gözü için üretilmiş olmasıdır. Bir PDF paragrafları değil, koordinatlara yerleştirilmiş glifleri saklar; iki sütunlu bir sayfanın okuma sırası diye bir kavramı yoktur; taranmış bir sözleşmede hiç metin yoktur; bir tablo, her hücrenin anlamı üstündeki başlığa bağlı olan, konumlandırılmış string'lerden oluşan bir ızgaradır. Bilinçli bir pipeline olmadan ekipler her şeyin üzerinden tek bir kütüphane geçirir ve index sessizce karışmış sütunlar, boş taranmış sayfalar, bozuk heceleme, çerez bildirimleri ve kopyalanmış boilerplate ile dolar. Bu kusurlar hata fırlatmaz. Haftalar sonra, [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasının ingestion kaybı olarak sınıflandırdığı retrieval ıskaları olarak ortaya çıkarlar; arama ayarı ne kadar iyileştirilirse iyileştirilsin düzelmeyen sınıf budur.
+
+Temel trade-off, bir yanda doğruluk, öbür yanda maliyet ve denetlenebilirlik arasındadır ve corpus başına değil sayfa başına karara bağlanır. Gömülü bir metin katmanından ucuz çıkarım, katmanın doğru olduğu yerde kesindir, geri kalan her yerde kördür. OCR ve layout modelleri taramaları, okuma sırasını ve tabloları kurtarır; bunu sayfa başına bir ila iki kat büyüklük mertebesi daha fazla maliyetle yapar ve güven skoru ölçülebilen tanıma hataları getirir. Vision-language model'ler en çeşitli dokümanları ve bozulmuş taramaları okur; maliyetleri en yüksektir ve hataları, yanında hiçbir güven skoru olmayan akıcı metindir. İkinci bir trade-off temizleme ve zenginleştirme boyunca uzanır: metni retrieval için iyileştiren her dönüşüm (normalizasyon, boilerplate temizliği, üretilmiş özetler) onu kaynaktan biraz daha uzaklaştırır; oysa atıflar, denetimler ve silme işlemleri kaynağın tam byte'larına geri giden bir yola ihtiyaç duyar.
+
+```mermaid
+flowchart LR
+    SRC["Source connectors: files, wiki, mail, web"] --> DET["Type and content detection"]
+    DET --> RT["Per-page parser routing"]
+    RT --> PAR["Parse: text layer, OCR, layout, VLM"]
+    PAR --> CDM["Canonical document model, versioned"]
+    CDM --> CLN["Clean: normalize, dedupe, strip boilerplate"]
+    CLN --> ENR["Enrich: metadata, ACL, generated context"]
+    ENR --> GATE{"Quality gates pass?"}
+    GATE -->|"yes"| OUT["Hand-off to chunking and embedding"]
+    GATE -->|"no"| Q["Quarantine with reason"]
+    DET -->|"encrypted, corrupt, oversized"| Q
+```
+*Bir ingestion pipeline'ının aşamaları. Kanonik doküman modeli, parsing ile sonrasındaki her şey arasında saklanan sözleşmedir; karantina, index'e girmemesi gereken dokümanları toplar.*
+
+Bu akışın üç özelliği tasarımı taşır. Yönlendirme tespitten sonra ve sayfa başına yapılır; çünkü tek bir PDF dijital olarak üretilmiş sayfaları, taranmış ekleri ve yoğun tablolardan oluşan bir sayfayı bir arada barındırabilir ve tüm dosya için tek bir yol, ya sayfaların çoğu için fazla öder ya da bazılarını eksik okur. Kanonik doküman modeli ortada kalıcı bir artefakt olarak durur; böylece temizleme, zenginleştirme, chunking ve embedding, en pahalı aşama olan parsing yeniden çalıştırılmadan tekrar koşturulabilir. Teslimattan önceki kapı ise bir çökme yakalayıcısı değil, bir kalite kararıdır: hatasız parse edilmiş ama 30 sayfalık bir dosyadan 40 karakter üretmiş bir doküman index'lenmez, karantinaya alınır.
+
+## Pipeline Aşamaları: Byte'lardan Kanonik Dokümana
+
+### Bir Dosyanın Gerçekte Ne İçerdiğini Tespit Etmek
+
+Tespit, yolu belirler ve dosya uzantıları eldeki en zayıf sinyaldir. Bir `.pdf` dijital doğumlu (bir kelime işlemcinin ürettiği, kesin bir metin katmanı olan), taranmış (sayfa başına bir görüntü, metin katmanı yok), yıllar önce bir fotokopi makinesi ya da başka bir sistem tarafından OCR katmanı eklenmiş bir tarama ya da bunların karışımı olabilir. Bu nedenle tespit içeriğe bakar: magic byte'lardan MIME türü, sayfa başına metin katmanının varlığı ve kapsamı, sayfa alanının görüntülerle kaplı payı, gömülü fontların varlığı ve şifreleme ya da bozulma işaretleri. Sayfa başına kullanışlı bir istatistik metin kapsamıdır: sayfa başına çıkarılan karakter sayısının, sayfa alanının ve font boyutunun öngöreceği sayıyla karşılaştırılması. Alanının çoğunu bir görüntünün kapladığı ve birkaç düzineden az karakter çıkarılan bir sayfa, uzantısı ne derse desin bir taramadır.
+
+En zor durum önceden var olan OCR katmanıdır. Fotokopi makineleri ve doküman yönetim sistemleri, birlikte geldikleri OCR motoru neyse onunla üretilmiş görünmez bir metin katmanını sık sık ekler ve saf bir dedektör metin içeren bir sayfa görüp onu ucuz çıkarıma yönlendirir. Bu durumda metin, o motorun belki yıllar önce, ulaşabildiği kalitede okuduğu şeydir ve yanında hiçbir güven skoru yoktur. Tespit, tam sayfa bir görüntünün üzerindeki görünmez metin katmanını ayrı bir sınıf olarak ele almalı; ya yeniden OCR'dan geçirmeli ya da aynı bölgenin taze bir tanımasıyla karakter örnekleri karşılaştırarak doğrulamalıdır.
+
+:::caution[Var olan bir metin katmanı, metnin doğru olduğunun kanıtı değildir]
+Bir tarayıcının yerleşik OCR'ının eklediği metin katmanı, bir çıkarım kütüphanesine dijital doğumlu bir PDF'in kesin metniyle aynı görünür. "Görünmez metinli tam sayfa görüntü"yü kendi başına bir yol olarak ele alın, çöp oranını (sözlük kelimesi, sayı ya da bilinen bir tanımlayıcı olmayan token'ların payı) ölçün ve bir eşiğin üzerindeki sayfaları yeniden tanıyın. Aksi takdirde index, dokümanın geçmişinde herhangi birinin kullandığı en kötü OCR motorunu miras alır.
+:::
+
+### Parsing Yolları: Metin Katmanı, OCR, Layout Modelleri ve VLM'ler
+
+Dört extractor ailesi neredeyse her sayfayı kapsar ve hatalarının nerede ortaya çıktığı bakımından birbirinden ayrılır.
+
+Metin katmanından çıkarım, dijital doğumlu bir PDF'in sakladığı karakterleri koordinatları ve font bilgisiyle birlikte okur. Karakter düzeyinde kesindir ve maliyeti yuvarlama hatası düzeyinde kalacak kadar ucuzdur. Zayıflığı yapıdır. Bir PDF içerik akışı, glifleri onu üreten uygulamanın yaydığı sırayla çizer; dolayısıyla extractor kelimeleri, satırları, sütunları ve okuma sırasını geometriden çıkarmak zorundadır. İki sütunlu yerleşimler, kenar kutuları, dipnotlar ve metin kutuları düzenli olarak iç içe geçmiş halde çıkar: sol sütunun ilk satırının ardından sağ sütunun ilk satırı gelir. Tablolar, ızgarası kaybolmuş bir hücre string'leri dizisi olarak çıkar. Office formatları (DOCX, PPTX, XLSX) ve HTML işaretlemelerinde gerçek bir yapı taşır, bu da onları kolaylaştırır; ama HTML kendi sorununu ekler: bir web sayfasındaki byte'ların çoğu içerik değil, navigasyon, banner ve script'tir.
+
+OCR sayfa görüntülerini metne çevirir. Tesseract gibi klasik motorlar (LSTM tanıyıcısı 4. sürümle gelmiştir; page segmentation modları tam otomatik yerleşim analizinden görüntüyü tek bir satır ya da tek bir kelime olarak ele almaya kadar uzanır) bounding box'ları ve kelime başına güven skorlarıyla kelimeler üretir. Mimari açıdan değerli olan güven skorudur: bir validator ortalama güveni düşmüş bir sayfayı işaretleyebilir ve düşük güvenli kelimelerden çıkarılmış bir alan incelemeye yönlendirilebilir. OCR kalitesi büyük ölçüde girdi çözünürlüğüne, eğikliğe, gürültüye ve alfabeye bağlıdır; hataları makul görünen düzyazı olarak değil, çöp karakterler olarak görünür.
+
+Layout modelleri sayfa görüntüsü üzerinde bölgeleri (başlık, paragraf, liste, tablo, şekil, şekil açıklaması, üstbilgi, altbilgi, dipnot) tespit eder ve bir okuma sırası atar; ardından her bölgeyi metin katmanından ya da OCR'dan gelen metinle eşleştirir. Tablo yapı modelleri satırlardan, sütunlardan ve birleşik hücrelerden oluşan ızgarayı yeniden kurar. IBM Research'ün açık kaynak aracı Docling tasarımı iyi gösterir: teknik raporu (arXiv 2408.09869, Aralık 2024'te revize edilmiş) RT-DETR'den türetilmiş ve DocLayNet veri setiyle eğitilmiş bir layout dedektörünü, tablo yapısı için bir TableFormer modelini, isteğe bağlı OCR'ı ve JSON ya da Markdown çıktısını tarif eder. Yönetilen servisler aynı fikri paketler: Azure AI Document Intelligence'ın layout modeli (Aralık 2026 itibarıyla güncel olan 2024-11-30 API sürümü) `title`, `sectionHeading`, `pageHeader`, `pageFooter`, `footnote` ve `pageNumber` gibi rollerle paragrafları, birleşik hücreli tabloları, seçim işaretlerini, şekilleri ve isteğe bağlı bir Markdown çıktısını döndürür; Amazon Textract'ın AnalyzeDocument'ı layout, tablo ve form özelliklerini ayrı fiyatlandırılan özellikler olarak sunar. Unstructured'ın açık kaynak kütüphanesi maliyet kararını doğrudan partitioning stratejileriyle açığa çıkarır: `fast` layout tespiti yapmadan metni çıkarır, `hi_res` tablo ve görüntüleri daha iyi işlemek için nesne tespitine dayalı bir layout modeli çalıştırır, `ocr_only` Tesseract'ı çalıştırır, `auto` ise gömülü görüntü ya da tablo içermeyen PDF'ler için `fast`'i, diğerleri için `hi_res`'i seçer (Aralık 2026 itibarıyla dokümantasyonuna göre).
+
+Vision-language model'ler (VLM) işlenmiş sayfa görüntüsünü okur ve doğrudan metin, Markdown ya da yapılandırılmış çıktı üretir. Diğer yolların zorlandığı şeyleri halleder: el yazısı notlar, sunum slaytları, alışılmadık yerleşimler, bozulmuş taramalar. OmniDocBench benchmark'ı (Ouyang ve arkadaşları, CVPR 2025; dokuz doküman türünde 981 sayfa) değerlendirme tarihinde MinerU ve Mathpix gibi pipeline araçlarının metin, formül ve tablo tanımada genel olarak en iyi sonucu aldığını, GPT-4o ve Qwen2-VL gibi genel VLM'lerin rekabetçi olduğunu ve slaytlara, el yazısı notlara ve bozulmuş sayfalara daha iyi genelleştiğini, tüm yöntemlerin ise çok sütunlu ve karmaşık yerleşimlerde okuma sırası doğruluğunu kaybettiğini buldu. Hatanın biçimi [Multimodal Model'ler](/ai-systems-architecture/tr/model-strategy/model-landscape/multimodal-models/) sayfasında anlatılandır: okunamayan bir bölge makul görünen bir metin olarak çıkar, kelime başına güven skoru yoktur ve çıktı model sürümleri arasında kayabilir. Bir VLM ayrıca sayfada basılı talimatlara da uyabilir; hiçbir OCR motoru bunu yapmaz.
+
+```mermaid
+flowchart TD
+    P["Page after detection"] --> T{"Text layer present and native?"}
+    T -->|"yes"| L{"Tables, multi-column, or figures detected?"}
+    L -->|"no"| FAST["Text-layer extraction"]
+    L -->|"yes"| LAY["Layout and table model over text layer"]
+    T -->|"no, or invisible OCR layer"| IMG{"Print quality and script supported?"}
+    IMG -->|"yes"| OCR["OCR with layout model"]
+    IMG -->|"no: handwriting, slides, degraded"| VLM["VLM page transcription"]
+    FAST --> V{"Validation: coverage, garbage rate, confidence"}
+    LAY --> V
+    OCR --> V
+    VLM --> V
+    V -->|"pass"| C["Canonical document model"]
+    V -->|"fail once"| ESC["Escalate to next route"]
+    V -->|"fail on last route"| Q["Quarantine"]
+```
+*Sayfa başına yönlendirme. Önce ucuz yollar çalışır; doğrulama hataları, kötü bir parse'ı index'lemek yerine sayfayı daha yetenekli bir yola yükseltir.*
+
+Yönlendirme ağacı ekonomik bir argümanı kodlar. Çoğu kurumsal corpus'ta dijital doğumlu sayfalar baskındır ve bu sayfalar için mevcut en doğru kaynak metin katmanıdır; onları OCR'a ya da bir VLM'e göndermek daha kötü bir sonuç için daha fazla ödemek demektir. Layout modellerine yalnızca geometrinin anlam taşıdığı yerlerde harcama yapılır. VLM'ler, diğer yolların başa çıkamadığı kanıtlanmış sayfalara ayrılır; bu da maliyetlerini ve sessiz hata biçimlerini corpus'un küçük ve etiketli bir payıyla sınırlı tutar. Ağacı güvenli kılan yükseltme kenarıdır: bir yola çalıştığı için değil, çıktısı doğrulamadan geçtiği için güvenilir. Doğrulama adımı her yolun sağladığı sinyalleri kullanır: metin katmanından çıkarım için metin kapsamı, OCR için ortalama güven, layout modelleri için tespit edilen ızgara çizgileriyle uyuşan tablo hücre sayıları. Güven skoru olmayan VLM çıktısında kontrol çapraz uyumdur: aynı sayfa için bir metin katmanı ya da bir OCR geçişi varsa, ikisi arasındaki büyük bir edit distance sayfayı işaretler.
+
+| Yol | Sayfa başına maliyet | Güçlü yanlar | Hata biçimi | Ne zaman tercih edilir |
+|---|---|---|---|---|
+| Metin katmanından çıkarım | İhmal edilebilir compute | Dijital doğumlu dosyalarda karakter düzeyinde kesin, hızlı | Karışık okuma sırası, yassılaşmış tablolar, taramalara kör | Basit yerleşimli dijital doğumlu düzyazı |
+| OCR motoru | Düşük (CPU ya da yönetilen API) | Taramaları kurtarır, kelime başına güven, incelenebilir | Yanlış tanınmış karakterler, çöp olarak görünür | Desteklenen alfabelerde temiz basılı taramalar |
+| Layout ve tablo modeli | Orta | Okuma sırası, bölge rolleri, tablo ızgaraları | Bölge yanlış sınıflandırması, birleşen ya da bölünen hücreler | Çok sütunlu sayfalar, finansal ve düzenleyici tablolar, formlar |
+| VLM transkripsiyonu | En yüksek (görüntü ve çıktı token'ları) | El yazısı, slaytlar, alışılmadık ve bozulmuş sayfalar | Akıcı uydurma metin, güven skoru yok, sürüm kayması | Daha ucuz yollarda başarısız olan kalan sayfalar |
+| VLM artı metin katmanı ya da OCR | En yüksek artı OCR | Bağımsız okumalar arasında çapraz kontrol | Uyuşmazlıkların karara bağlanması gerekir | Yanlış bir değerin bedeli olduğu yüksek riskli sayfalar |
+
+### Kanonik Doküman Modeli
+
+Her yol tek bir temsile yazar: her biri metnini, kaynaktaki konumunu ve kökenini taşıyan, sıralı ve tipli bir eleman listesi. Parser çıktısından doğrudan chunk'lara gitmek yerine bu temsili kalıcı olarak saklamak, bir ingestion pipeline'ındaki en değerli tek tasarım kararıdır. Chunking stratejileri, embedding modelleri ve zenginleştirme prompt'ları dokümanlardan çok daha sık değişir; saklanmış bir kanonik modelle bu değişikliklerin her biri, corpus'un yeniden parse edilmesi yerine yapılandırılmış metin üzerinde yeniden bir çalıştırmaya dönüşür.
+
+```json
+{
+  "doc_id": "contracts/2026/A-1187.pdf",
+  "content_hash": "sha256:9f2c...",
+  "pipeline_version": "ingest-4.2.0",
+  "elements": [
+    {
+      "id": "e17", "type": "table", "page": 4, "order": 17,
+      "bbox": [72, 310, 540, 488],
+      "section_path": ["Schedule B", "Fees"],
+      "text": "| Service | Fee |\n| Early repayment | 2.0% |",
+      "source_span": { "layer": "ocr", "char_start": 10422, "char_end": 10571 },
+      "route": "ocr+layout", "parser": "layout-model-1.6", "confidence": 0.93
+    }
+  ]
+}
+```
+
+Kayıt tutma ayrıntısı gibi görünen alanlar, sonraki aşamaların dayandığı alanlardır. `section_path`, chunking'in bölüm sınırlarına uymasını ve bir chunk'ın başlık bağlamını taşımasını sağlar; bu konu [Chunking Stratejileri](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sayfasında ele alınır. `page`, `bbox` ve `source_span`, bir atfın kaynağın tam bölgesine işaret etmesini sağlar; [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) işaretçi geçerliliği için buna ihtiyaç duyar. `route`, `parser` ve `confidence`, operasyon ekibinin sonradan hatalı çıkan bir parser sürümünün ürettiği her elemanı bulmasını sağlar. `content_hash` ve `pipeline_version` birlikte bir parse'ın kimliğini oluşturur; operasyon bölümü bunu idempotency için kullanır. Tablolar ızgarayı koruyan bir biçimde (Markdown ya da HTML) saklanır, çünkü bir hücre string'leri akışına yassılaştırılmış bir tablo sonradan yeniden birleştirilemez.
+
+## Kanıtı Kaybetmeden Temizlemek
+
+Temizleme, retrieval'a zarar vereni ayıklar ve aksi takdirde aynı metni farklı token'lara bölecek olanı normalize eder. İş gösterişsizdir ve retrieval kalitesinin ölçülebilir bir payını belirler; çünkü boilerplate embedding benzerliği için içerikle yarışır ve her yakın kopya, top k içinde farklı bir pasajın kullanabileceği bir yeri işgal eder.
+
+Önce Unicode normalizasyonu gelir. PDF'ler ve OCR çıktısı ligatürler (tek bir glif olarak saklanan `fi`), bölünmez ve sıfır genişlikli boşluklar, yumuşak tireler, tam genişlikli rakamlar ve farklı alfabelerden görsel olarak aynı karakterler içerir. NFKC normalizasyon biçimi bunların çoğunu kanonik eşdeğerlerine indirger; böylece "financial" araması `fi` ligatürünü saklamış bir dokümanla eşleşir. NFKC kayıplıdır; indirgenen ayrımın anlam taşıdığı dillerde ve alanlarda (örneğin formüllerdeki üst simgelerde) bu önemlidir; bu nedenle normalize edilmiş metin kaynağın yerine geçen metin değil, index biçimidir. Kodlama onarımı da buraya aittir: yanlış kod sayfasıyla çözülmüş metin mojibake üretir, yani `ü` yerine `Ã¼` gibi diziler; bu, sistemler arasında taşınmış Türkçe ve ASCII dışı diğer corpus'larda yaygındır ve doküman başına bu tür dizilerin oranı ucuz bir dedektördür.
+
+Satır düzeyindeki onarım, satır sonlarında tireyle bölünmüş kelimeleri birleştirir, layout modelinin yapmadığı yerlerde satırları paragraflarda birleştirir ve sayfa donanımını kaldırır. Üstbilgiler, altbilgiler, sayfa numaraları ve sayfa üstü başlıklar ya layout modelinin bölge rollerinden ya da istatistiksel olarak, bir dokümanın sayfalarının çoğunda aynı konumda tekrarlanan metin blokları olarak belirlenir. Yerinde bırakılırsa 200 sayfada tekrarlanan bir gizlilik altbilgisi, 200 chunk'ın içinde aynı cümlenin 200 kopyasına dönüşür; hukuki boilerplate'e benzeyen her sorgu da onları retrieve eder. HTML ana içerik çıkarımına ihtiyaç duyar: navigasyon, çerez bildirimleri, ilgili makale listeleri ve altbilgiler DOM sezgileriyle ya da bir içerik çıkarım kütüphanesiyle ayıklanır ve sayfanın kendi başlık yapısı `section_path` olarak korunur.
+
+Tekilleştirme iki düzeyde çalışır. Birebir kopyalar, yani üç klasöre yüklenmiş aynı dosya, içerik hash'iyle tespit edilir ve tüm konumlarıyla birlikte bir kez saklanır; bu, yetkilendirme açısından önemlidir, çünkü saklanan birimin yetkisi geldiği her konumu hesaba katmak zorundadır; [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) bunu açıklar. Yakın kopyalar, yani bir politikanın ardışık sürümleri, karşı tarafın adı farklı aynı sözleşme ya da şablonlu raporlar, shingling ve MinHash (Broder, 1997) gibi locality-sensitive hashing yöntemleriyle tespit edilir; MinHash iki dokümanın kelime n-gram kümelerinin Jaccard benzerliğini her çifti karşılaştırmadan tahmin eder. Yakın bir kopyayla ne yapılacağı teknik değil, iş kararıdır. Kullanıcılar neyin değiştiğini soruyorsa bir politikanın iki sürümü gereksiz değildir; onları tek kayda indirmek index'i temiz tutar ama o sorunun cevabını yok eder. Yaygın uzlaşma, en son sürümü retrieve edilebilir tutmak ve öncekileri metadata'da yerine başkası geçmiş (superseded) olarak işaretlemektir; [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasındaki güncellik mantığı da bunu kullanır.
+
+Her temizleme adımı, temizlenmiş metinden kaynak aralığına geri giden bir offset haritası tutmalıdır. Bu harita olmadan, atfedilen cümleyi temizlenmiş metinde bulan bir atıf doğrulayıcısı o cümlenin orijinal PDF'te nerede geçtiğini gösteremez, bir silme talebi silinmiş bir pasajın türetilmiş her parçasını bulamaz ve bir chunk'ı kaynağıyla karşılaştıran bir inceleyici karakter karakter eşleşmeyen bir metin görür. Harita, eleman başına (temizlenmiş aralık, kaynak aralığı) çiftlerinden oluşan bir listedir ve karakter ekleyen, silen ya da değiştiren her dönüşümle güncellenir; temizleme sırasında kurmak ucuzdur, sonradan yeniden kurmak ise neredeyse imkânsızdır.
+
+Kişisel verinin ele alınışı, kalıcı sonuçları olan bir temizleme zamanı kararıdır. Tanımlayıcıları index'lemeden önce redact etmek ya da tokenize etmek, onları türetilmiş her artefaktın (chunk'lar, embedding'ler, özetler, cache'ler) dışında tutar; sorgu anında redaction ise hepsini bu depolarda bırakır. Mekanizma ve masking ile tokenization arasındaki trade-off [PII ve Hassas Veri](/ai-systems-architecture/tr/security/defenses/pii-handling/) sayfasında ele alınır; ingestion'a özgü olan, kararın zenginleştirmeden önce verilmesi gerektiğidir. Çünkü redact edilmemiş metin üzerinde çalışan bir özetleme prompt'u, tanımlayıcıları kaynak metin için yazılmış hiçbir redaction kuralının tanımayacağı üretilmiş alanlara kopyalar.
+
+## Zenginleştirme: Metadata, Bağlam ve Üretilmiş Alanlar
+
+Zenginleştirme, çıkarılan metinde bulunmayan ya da metnin bir chunk'ın taşıyacağı kısmında bulunmayan bilgiyi ekler. Risk profilleri farklı üç gruba ayrılır.
+
+Kaynak metadata'sı üretilmez, kopyalanır: başlık, yazar, sahip, oluşturma ve değiştirme tarihleri, kaynak sistem, URL ya da yol, doküman türü, dil ve erişim kontrol listesi (ACL). Kaynak sistem güvenilirse ucuz ve güvenilirdir; metadata filtreleri, güncellik sıralaması ve yetkilendirme de buna dayanır. Özellikle erişim kontrol listesi, eşleme hatalarında fail-closed davranışla ingestion sırasında yakalanmalıdır; bağlama modeli retrieval yetkilendirme sayfasına aittir. Ingestion pipeline'ının işi onu sadakatle okumak ve yetkilerini okuyamadığı bir dokümanı yetkisiz index'lemek yerine karantinaya almaktır.
+
+Türetilmiş yapısal metadata deterministik olarak hesaplanır: bölüm yolları, başlık hiyerarşisi, sayfa aralıkları, tablo ve şekil tanımlayıcıları, desen kurallarıyla bulunan ürün kodları, mevzuat madde numaraları ya da hesap tanımlayıcıları gibi tespit edilmiş varlıklar ve metinde bulunan tarihler. Bu alanlar, embedding'lerin iyi başa çıkamadığı filtreleri ve keyword boost'larını mümkün kılar; örneğin belirli bir düzenlemenin 9. maddesinden bahseden her chunk'ı retrieve etmek gibi.
+
+Üretilmiş zenginleştirme, doküman üzerinde bir dil modeli kullanır: doküman özeti, her chunk'ın başına eklenen kısa bir bağlam ifadesi, chunk'ın cevapladığı varsayımsal sorular, anahtar kelimeler, şekiller için açıklamalar ve tabloların doğal dil tarifleri. En iyi belgelenmiş örnek Anthropic'in Contextual Retrieval yaklaşımıdır (Eylül 2024): bir modele dokümanın tamamını ve tek bir chunk'ı vererek chunk'ı konumlandıran 50-100 token'lık bir bağlam ürettirir, bu bağlamı hem embedding'den hem de BM25 (klasik bir keyword sıralama fonksiyonu) ile indexlemeden önce chunk'ın başına ekler ve kendi değerlendirme setlerinde top-20 retrieval hata oranının yalnızca contextual embedding'lerle %5,7'den %3,7'ye (%35), contextual BM25 eklendiğinde %2,9'a (%49) ve reranking ile %1,9'a (%67) düştüğünü raporlamıştır. Maliyet tahmini, prompt caching kullanılarak dokümanın her chunk için cache okuma fiyatından işlendiği varsayımıyla, milyon doküman token'ı başına bir kerelik yaklaşık 1,02 dolardı; varsayımlar 8.000 token'lık dokümanlar ve 800 token'lık chunk'lardı. Bunlar vendor'ın kendi veri setlerinde raporladığı sonuçlardır; planlama için bir rakam değil, tekniği kendi corpus'unuzda ölçmek için bir sebeptir. Chunk sınırının nereye düştüğü chunking sayfasının kararıdır; zenginleştirme aşaması prompt'un, model seçiminin, maliyetin ve ürettiklerinin kökeninin sahibidir. Chunk başına maliyeti düşük tutan cache mekaniği [Prompt Caching](/ai-systems-architecture/tr/context-engineering/production-prompting/prompt-caching/) sayfasında açıklanır.
+
+Üretilmiş alanlar model çıktısıdır ve modelin hata biçimlerini index'e taşır. Bir özet, dokümanda bulunmayan bir rakamı ifade edebilir; bir chunk bağlamı bir maddeyi yanlış tarafa atfedebilir; varsayımsal bir soru, bir chunk'ı cevaplamadığı bir soru için retrieve edilebilir kılabilir. Hasarı iki kural sınırlar. Birincisi, üretilmiş metin model, prompt sürümü ve üretim tarihiyle birlikte türetilmiş olarak işaretlenmiş alanlarda saklanır ve yalnızca retrieval için kullanılır: generator'a retrieve edilmiş bir chunk'ın özeti değil kaynak metni verilir ve atıflar yalnızca kaynak aralıklarına işaret eder. İkincisi, model ya da prompt değiştiğinde üretilmiş alanlar yeniden üretilir; bu da hangi alanın hangi sürümden geldiğinin bilinmesini gerektirir. [AI Çıktıları için Data Lineage ve Provenance](/ai-systems-architecture/tr/data-governance/quality-provenance/lineage-provenance/) sayfasındaki lineage tartışmasının istediği köken bilgisi de budur.
+
+:::danger[Ingest edilen dokümanlar, sonraki her aşamaya açılan bir injection kanalıdır]
+Bir saldırganın kaynağa yerleştirebildiği metin, örneğin bir PDF'te beyaz zemin üzerine beyaz metin, bir HTML yorumu, bir görselin alt metni ya da paylaşılan bir dokümandaki bir yorum, çıkarımdan meşru metinle tamamen aynı şekilde geçer. Önce zenginleştirme modeline ulaşır; orada index'e yazılan özeti ya da chunk bağlamını yönlendirebilir. Daha sonra da onu retrieve eden her generator'a ulaşır. Temizleme sırasında görünmez ve sıfır boyutlu metni ayıklayın, neyin çıkarıldığını loglayın, zenginleştirme çıktısını talimat olarak değil güvenilmez veri olarak ele alın ve bir zenginleştirme adımının asla tool çağırmasına izin vermeyin. Saldırı ve savunma tasarımı [Prompt Injection](/ai-systems-architecture/tr/security/threats/prompt-injection/) ve [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfalarında ele alınır; PoisonedRAG (Zou ve arkadaşları, USENIX Security 2025), milyonlarca metin içeren bilgi tabanlarında hedef soru başına beş enjekte edilmiş metinle %90 saldırı başarı oranı raporlamıştır.
+:::
+
+### Hesaplı Örnek: İki Milyon Sayfayı Yönlendirmek
+
+Örnek olarak, politikalar, sözleşmeler ve düzenleyici yazışmalardan oluşan 2.000.000 sayfalık bir arşivi ingest eden bir banka varsayalım. Tespit, sayfaların %70'ini (1.400.000) basit yerleşimli dijital doğumlu, %25'ini (500.000) basılı metin taraması, %5'ini (100.000) ise karmaşık tablolu ya da çok sütunlu sayfalar olarak sınıflandırır. Fiyatlar, hesap için yapılmış ve yayımlanmış liste fiyatlarına gevşekçe dayanan örnek varsayımlardır: 1.000 sayfa başına 1,50 dolarlık yönetilen bir OCR metin tespiti çağrısı (Amazon Textract'ın DetectDocumentText fiyatı, Aralık 2026 itibarıyla US West (Oregon) bölgesinde ilk milyon sayfa için sayfa başına 0,0015 dolar olarak listelenmişti), 1.000 sayfa başına 15 dolarlık yönetilen bir layout ve tablo çağrısı (Textract'ın tablo analizi aynı kademede sayfa başına 0,015 dolar olarak listelenmişti) ve milyon girdi token'ı başına varsayılan 3 dolar ile milyon çıktı token'ı başına 15 dolardan sayfa başına 1.600 görüntü token'ı artı 800 çıktı token'ı tutan VLM transkripsiyonu; bu da 0,0048 artı 0,012, yani sayfa başına yaklaşık 0,0168 dolar eder.
+
+Her sayfayı layout ve tablo servisinden geçirmek 2.000.000 çarpı 0,015, yani 30.000 dolar tutar. Her sayfayı bir VLM'den geçirmek 2.000.000 çarpı 0,0168, yani 33.600 dolar tutar ve 1,4 milyon dijital doğumlu sayfanın kesin metnini görüntülerinin olasılıksal bir okumasıyla değiştirir. Yönlendirilmiş tasarım parayı farklı harcar. 1.400.000 sayfa için metin katmanından çıkarım yalnızca compute maliyeti getirir; sayfa başına varsayılan 0,0002 dolarlık compute ile bu 280 dolardır. 500.000 taranmış sayfa için OCR 750 dolardır. 100.000 karmaşık sayfa için layout ve tablo 1.500 dolardır. Doğrulamanın tüm sayfaların %2'sini, yani 40.000 sayfayı VLM yoluna yükselttiğini varsayalım: 672 dolar. Yönlendirilmiş toplam yaklaşık 3.200 dolardır; iki tekdüze tasarımın da kabaca onda biri. Üstelik sayfaların çoğunluğu için mevcut en doğru kaynağı kullanır.
+
+```mermaid
+xychart-beta
+    title "Illustrative parse cost for 2M pages by design, USD"
+    x-axis ["Routed per page", "All layout and tables", "All VLM"]
+    y-axis "USD" 0 --> 35000
+    bar [3202, 30000, 33600]
+```
+*Yukarıdaki örnek fiyatlarla aynı corpus'un üç tasarımdaki parse maliyeti. Yönlendirme maliyette, dijital doğumlu sayfalar için de doğrulukta kazanır.*
+
+İkinci kısıt throughput'tur ve OCR'ın nerede çalışacağını değiştirir. Docling raporu, OCR kapalıyken, makineye ve PDF backend'ine bağlı olarak 16 çekirdekli CPU'larda saniyede 0,6 ile 2,45 sayfa arasında ölçüm yapmış ve isteğe bağlı OCR'ının CPU'da sayfa başına 30 saniyenin üzerinde sürdüğünü belirtmiştir. Node başına saniyede varsayılan 1,5 sayfayla, 1.400.000 dijital doğumlu ve layout gerektirmeyen sayfa yaklaşık 933.000 node-saniye, yani yaklaşık 259 node-saat ya da 20 node ile 13 saat sürer. 500.000 taranmış sayfa ise sayfa başına 30 saniyeyle aynı CPU filosunda 15.000.000 node-saniye, yani yaklaşık 4.170 node-saat sürer. OCR'ı GPU'lara ya da yönetilen bir servise gönderen hesap budur; yönetilen servis de kendi rate limit'lerini getirir ve pipeline bunlara, throttling'i büyüten retry'larla değil, sınırlı eşzamanlılık ve kuyruk tabanlı [geri baskı](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/backpressure/) ile uymalıdır.
+
+Yönlendirme hataları en çok en ucuz aşamada pahalıya patlar. Tespit, eski bir görünmez OCR katmanı taşıdıkları için taranmış sayfaların %1'ini dijital doğumlu olarak yanlış sınıflandırırsa, 5.000 sayfa o katman ne içeriyorsa onunla index'e girer. Bu sayfaları yeniden OCR'dan geçirmek 7,50 dolara mal olurdu. Kullanıcılar yanlış cevapları raporladıktan sonra onları bulmak ise bir teşhis çabasına ve bir yeniden index'lemeye mal olur. Zenginleştirme ise bu ölçekte ucuzdur: sayfa başına varsayılan 500 token'la corpus yaklaşık bir milyar token'dır ve Anthropic'in milyon doküman token'ı başına 1,02 dolarlık yayımlanmış tahmini, bağlamsal zenginleştirmeyi yönlendirilmiş parse maliyetinin üçte biri olan yaklaşık 1.000 dolara koyar. Zenginleştirmenin pahalı kısmı ilk çalıştırma değil, her model ya da prompt değişikliğinden sonraki yeniden çalıştırmalardır; zenginleştirme çıktısının sürümlenmesinin ve parse'tan ayrı saklanmasının sebebi budur.
+
+## Pipeline'ı İşletmek: Idempotency, Sürümler ve Kalite Kapıları
+
+Bir ingestion pipeline'ı, ortasında alışılmadık derecede pahalı ve deterministik olmayan bir dönüşüm bulunan bir batch ve streaming veri sistemidir. Operasyonel tasarımı doğrudan veri mühendisliğinden ödünç alır ve AI'a özgü üç gereksinim ekler: birinci sınıf kimlikler olarak parse sürümleri, asla hata fırlatmayan çıktılar üzerinde kalite kapıları ve modeller değiştiğinde türetilmiş metnin yeniden üretilmesi.
+
+İşlenmiş bir dokümanın kimliği, kaynak içerik hash'i ile pipeline sürümü çiftidir. Aynı dosyayı iki kez teslim eden bir connector, bir worker çökmesinden sonraki bir retry ya da değişmemiş bir klasörün yeniden taranması aynı kimliği üretir ve daha önce tamamladığı bir kimliği gören aşama işi atlar. Bu, [Inbox Deseni ve Idempotent Consumer'lar](https://gorkemsari.github.io/distributed-systems/tr/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/) sayfasında anlatılan idempotent consumer desenidir; burada mesaj kimliklerine değil içeriğe göre key'lenir, böylece yeniden teslim edilmiş bir olay ile yeniden yüklenmiş bir dosya aynı şekilde tekilleşir. Yeni bir pipeline sürümü, yeni bir parser sürümü, yeni bir temizleme kuralı ya da yeni bir OCR modeli, dokunduğu her doküman için yeni kimlikler yaratır; bir parser yükseltmesi de bu sayede, o sırada ingest edilen dokümanlara sessizce yansıyan bir değişiklik olmaktan çıkar, açık ve ölçülebilir bir yeniden işleme job'ına dönüşür.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Received
+    Received --> Detected: type and per-page routes assigned
+    Received --> Quarantined: encrypted, corrupt, or over size limit
+    Detected --> Parsed: all pages passed validation
+    Detected --> Quarantined: page failed on last route
+    Parsed --> Cleaned
+    Cleaned --> Enriched
+    Cleaned --> Quarantined: ACL unreadable or PII policy violation
+    Enriched --> Published: gates passed, handed to indexing
+    Published --> Superseded: new content hash or pipeline version
+    Quarantined --> Received: fixed source or new route, manual replay
+    Superseded --> [*]
+```
+*Pipeline'da bir doküman sürümünün yaşam döngüsü. Karantina sessiz bir düşürme değil, gerekçesi olan bir bekleme durumudur; yerine başkası geçen sürümler, index geçişini tamamlayana kadar çözümlenebilir kalır.*
+
+Karantina, pipeline'ın dead-letter queue'sudur; genel mekanikler [Dead Letter Queues ve Poison Message Yönetimi](https://gorkemsari.github.io/distributed-systems/tr/communication/async-messaging/dlq-poison-messages/) sayfasındadır. Burada özgü olan, bir dokümanın oraya düşme sebeplerinin çeşitliliği ve çoğunun bir exception olmamasıdır: şifreli bir PDF, doküman başına bütçeyi aşan 4.000 sayfalık bir dışa aktarım, her yolda başarısız olan bir sayfa, yetkileri eşlenemeyen bir doküman, OCR motorunun desteklemediği bir alfabede yalnızca görüntüden oluşan bir dosya. Her sebebin bir sahibi ve bir çözümü vardır ve kaynak başına, sebep başına karantina sayısı bir log satırı değil, bir dashboard'dur. Hiç ingest edilmemiş bir doküman retrieval metriklerinde görünmez; yokluğunun göründüğü tek yer karantina raporudur.
+
+Yerine başkası geçen sürümler, bir şey onlara referans verdiği sürece çözümlenebilir kalmalıdır: teşhisin yeniden oynattığı trace'ler, saklanmış cevaplardaki atıflar ve geçişi bitmemiş index'ler. Bu saklama, [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasında ele alınan silme yükümlülükleriyle sınırlıdır; silinmiş bir kaynağın kanonik modellerini, zenginleştirme alanlarını ve yerine başkası geçmiş her sürümünü kaldırması gerekir. Bu da ancak pipeline her birinin nereye yazıldığını biliyorsa mümkündür.
+
+Önemli olan yapılandırma, her parse'ın onu üreten kurallara kadar izlenebilmesi için pipeline ile birlikte sürümlenen yönlendirme ve kapı politikasıdır.
+
+```yaml
+# Illustrative pipeline policy; keys are this platform's, not a product's
+pipeline_version: ingest-4.2.0
+limits: { max_pages: 1500, max_file_mb: 200, max_vlm_pages_per_doc: 40 }
+routing:
+  native_text_min_chars_per_page: 200   # below this, treat page as image
+  invisible_ocr_layer: reocr            # never trust a legacy OCR layer
+  layout_model_when: [tables, multi_column, figures]
+  escalation: [text_layer, ocr_layout, vlm]
+validation:
+  max_garbage_token_rate: 0.08          # non-words, broken encodings
+  min_ocr_mean_confidence: 0.85
+  max_vlm_vs_ocr_edit_distance: 0.15    # cross-check where both exist
+cleaning: { unicode: NFKC, strip_invisible_text: true, keep_offset_map: true }
+enrichment:
+  chunk_context: { model: pinned, prompt: ctx-v3, store_as: derived }
+on_acl_error: quarantine                # fail closed, never index without ACL
+```
+
+Bu politikadaki eşikler kaliteyi ve maliyeti hareket ettiren kollardır. Sayfa başına asgari karakter sayısı kaç sayfanın OCR'a gideceğini belirler; çok düşük ayarlanırsa birkaç satırlık başlık metni olan taranmış sayfalar dijital doğumlu sayılır, çok yüksek ayarlanırsa seyrek dijital doğumlu sayfalar ihtiyaç duymadıkları OCR için ödeme yapar. Çöp oranı ve güven eşikleri kaç sayfanın yükseltileceğini belirler; her sıkılaştırma VLM yolu üzerinden maliyeti artırır ve etkilenen katmanda ölçülmüş retrieval kazanımlarıyla gerekçelendirilmelidir. Doküman başına VLM sayfa sınırı, tek bir patolojik yüklemenin maliyetini sınırlar. Bu değerlerin hiçbiri herhangi bir ürünün varsayılanı değildir; aşağıdaki parse kalitesi değerlendirmesine göre ayarlanacak başlangıç noktalarıdır.
+
+Güvenilmeyen dosyaları parse etmek, bir modelin yaptığı her şeyden bağımsız olarak, başlı başına bir saldırı yüzeyidir. Doküman ve görüntü kütüphanelerinin uzun bir bellek güvenliği ve komut enjeksiyonu açıkları geçmişi vardır (ImageMagick'in ImageTragick açığı, CVE-2016-3714, kanonik örnektir) ve arşiv formatları sıkıştırma bombalarına izin verir. Parser'lar, ihtiyaç duydukları servisler dışında ağ erişimi olmayan, doküman başına CPU, bellek ve süre sınırları olan sandbox'lı worker'larda çalışır; arşivler boyut ve derinlik sınırları altında açılır. Bir dokümanda parser çökmesi kuyruğu durdurmamalı, o dokümanı karantinaya almalıdır.
+
+### Parse Kalitesini Ölçmek
+
+Parse kalitesi, yönlendirmeyle aynı şekilde katmanlara ayrılmış gerçek sayfalardan oluşan bir golden set üzerinde ölçülür: dijital doğumlu düzyazı, çok sütunlu sayfalar, tablolar, kalite bandına göre taramalar, el yazısı, slaytlar ve her büyük kaynak sistem. Set her sayfa için okuma sırasındaki referans metni, ızgara biçimindeki referans tabloları ve bölge etiketlerini saklar. Metin doğruluğu, çıkarılan metin ile referans metin arasında okuma sırasındaki normalize edit distance olarak ölçülür; tablo doğruluğu TEDS (tree-edit-distance-based similarity; tahmin edilen tablonun HTML ağacını referans ağaçla karşılaştırır, böylece kaymış bir hücre bir yazım hatasından daha pahalıya gelir) ile; okuma sırası doğruluğu ise bölge tanımlayıcıları dizisi üzerindeki edit distance ile. OmniDocBench aynı metrik ailesini kullanır; bu da onu dahili bir set için makul bir şablon yapar, ancak doküman türleri ve dilleri belirli bir corpus'la örtüşmeyecektir. Veri setinin kurulumu [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasını izler.
+
+Parse metrikleri gereklidir ama yeterli değildir; çünkü bir parse hatası ancak retrieval'ın bulabileceği şeyi değiştiriyorsa önemlidir. Aşağı akıştaki kontrol, golden sorular üzerinde, altın kanıtın geldiği yola ve katmana göre ayrıştırılmış retrieval recall'dur ve [Metrik Tasarımı](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasında anlatıldığı gibi hesaplanır. Ortalama edit distance'ı iyileştirip kanıtı tablolarda bulunan sorularda recall'u düşüren bir parser değişikliği bir regresyondur. Production telemetrisi her ikisini de etiket gerektirmeyen doküman başına sinyallerle tamamlar: sayfa başına çıkarılan karakter, çöp token oranı, ortalama OCR güveni, boş sayfa payı, aynı dokümanın önceki sürümüyle karşılaştırılmış doküman başına tablo sayısı, sebep başına karantina oranı ve kaynak başına yol karışımı. Bir regresyon tipik olarak bu sinyallerden birinin tek bir kaynak ya da tek bir yol için kayması şeklinde görünür; corpus geneli ortalamalar ise neredeyse hiç kıpırdamaz.
+
+:::tip[Yalnızca skorları değil, parse'ları karşılaştırın]
+Bir parser, OCR modeli ya da pipeline sürümü değiştiğinde, birkaç bin dokümanlık sabit bir örneği iki sürümle de yeniden parse edin ve kanonik modelleri eleman eleman karşılaştırın: sayfa başına karakter, tablo sayıları ve bölüm yolları. Bu fark, yapısı değişmiş dokümanları bulur; bu, golden set'in toplam skorundan çok daha küçük ve çok daha kullanışlı bir inceleme kümesidir ve golden set'in içermediği doküman türlerindeki hataları da yakalar.
+:::
+
+## Hata Türleri ve Operasyon
+
+Ingestion hatalarının ortak bir özelliği vardır: pipeline başarı raporlar. Bir tablonun yarısını kaybeden bir parse, 8'i 3 okuyan bir OCR geçişi ve bir ücret uyduran bir zenginleştirme özeti; hepsi iyi biçimlenmiş çıktılar, geçerli chunk'lar ve normal embedding vektörleri üretir. Bu nedenle tespit, önceden tasarlanmış çıktı kalitesi sinyallerine ve katman bazında ölçülen recall'a dayanır.
+
+```mermaid
+timeline
+    title Illustrative silent regression after a parser upgrade
+    Day 0 : Layout library upgraded in ingestion workers
+          : New version merges adjacent table cells on scanned pages
+    Day 0 to 9 : Incremental ingestion of about 40k changed documents
+               : Golden-set average edit distance unchanged
+    Day 10 : Users report wrong fee amounts in loan answers
+    Day 11 : Diagnosis classifies failures as ingestion loss
+           : Table count per document down 30 percent on scanned source
+    Day 12 : Pipeline version pinned back, affected parses identified by version
+           : Re-parse and re-index of 40k documents, tables restored
+```
+*Örnek amaçlı bir incident zaman çizelgesi. Yükseltme bir kaynak ve bir yol üzerinde yapıyı değiştirdi; toplam parse skoru kıpırdamadı ve regresyonu yalnızca kaynak bazında bir yapısal metrik gösterdi.*
+
+Incident, çoğu ingestion regresyonunun aldığı biçimdedir. Kütüphane yükseltmesi pipeline sürümü değiştirilmeden yapılmış rutin bir bağımlılık güncellemesiydi; dolayısıyla yeni parse'lar eskileriyle aynı sürüm etiketini taşıyordu ve birbirinden ayırt edilemiyordu. Golden set'te az sayıda taranmış tablo vardı; ortalaması bu yüzden sabit kaldı. 0. günde bunu yakalayacak sinyal, yani aynı dokümanın önceki parse'ıyla karşılaştırılmış doküman başına tablo sayısı, telemetride vardı ama alarmı yoktu. Kurtarma yalnızca kanonik model eleman başına parser sürümünü kaydettiği için hızlı oldu: etkilenen dokümanlar tam bir yeniden parse yerine bir sorguyla bulundu. Kalıcı iki çözüm şudur: parsing'e dokunan her bağımlılık pipeline sürümünü artırır ve bir sürüm değişikliği, tüm kaynaklara ulaşmadan önce önceki bölümdeki parse karşılaştırmasını tetikler.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Taramanın boş index'lenmesi | Yalnızca görüntüden oluşan sayfanın metin çıkarımına yönlendirilmesi | Dokümanlar hiç retrieve edilmez; cevaplar "bulunamadı" der | Sayfa başına karakterin sıfıra yakın olması; kaynak başına boş sayfa payı | Kapsama dayalı yönlendirme; eşiğin altındaki sayfaları karantinaya almak |
+| Eski OCR katmanına güvenilmesi | Sayfa görüntüsü üzerinde görünmez metin | Chunk'larda bozuk ya da yanlış okunmuş metin | Çöp token oranı; yeniden OCR uyum örneklemesi | Görünmez katmanları yeniden OCR'a yönlendirmek |
+| Okuma sırasının karışması | Çok sütunlu sayfalar, kenar kutuları, dipnotlar | Chunk'lar ilgisiz cümleleri karıştırır; düşük faithfulness | Golden sayfalarda okuma sırası edit distance'ı; cümle tutarlılığı kontrolleri | Çok sütunlu sayfalar için layout modeli |
+| Tablonun yassılaşması ya da kayması | Metin çıkarımı ya da zayıf tablo modeli | Yanlış rakamın yanlış satıra bağlanması | Önceki parse'a göre doküman başına tablo ve hücre sayısı; golden tablolarda TEDS | Tablo yapı modeli; ızgara biçiminde saklamak; toplamları çapraz kontrol etmek |
+| Kodlama bozulması | Taşıma ya da connector'da yanlış kod sayfası | Mojibake, keyword aramasının ıskalaması | Doküman başına bilinen mojibake dizilerinin oranı | Tespit edilen charset ile çözmek; eşiğin üzerindekini reddetmek |
+| Boilerplate seli | Tekrarlanan üstbilgiler, altbilgiler, hukuki uyarılar | Aynı pasaj birçok sorgu için top k'ye hâkim olur | Retrieve edilen sonuçlarda kopya pasaj payı | Konumsal tekrar ayıklama; yakın kopyaları tek kayda indirmek |
+| Halüsinasyonlu zenginleştirme | Üretilmiş özet ya da bağlamın olgu uydurması | Kaynağın cevaplamadığı sorular için retrieval | Üretilmiş alanların bir örneklem üzerinde kaynağa karşı destek kontrolü | Türetilmiş olarak işaretlemek; generator'a asla göndermemek; prompt değişince yeniden üretmek |
+| Gizli metinle injection | Kaynakta görünmez ya da sayfa dışı metin | Zenginleştirme ya da cevaplar gömülü talimatlara uyar | Kaynak başına ayıklanan görünmez aralık sayısı; yeni kaynaklarda anomali | Görünmez metni ayıklamak; zenginleştirme çıktısını veri olarak ele almak; zenginleştirmede tool olmaması |
+| Fail-open yetkiler | Ingestion sırasında ACL eşleme hatası | Dokümanlar tenant'ın tüm kullanıcılarına görünür | ACL'i boş chunk'lar; kaynak başına eşleme hataları | ACL hatasında karantina |
+| Sürümlenmemiş parser değişikliği | Sürüm artırılmadan yapılan bağımlılık yükseltmesi | Karışık kaliteli, ayrıştırılması imkânsız parse'lar | Aynı dokümanın ardışık parse'ları arasında yapısal fark | Parsing'e dokunan her bağımlılık pipeline sürümünü artırır |
+| Maliyetin kontrolden çıkması | Devasa yüklemeler, VLM yükseltme döngüleri | Doküman başına harcama sıçrar | Doküman başına VLM sayfası; kaynak başına günlük maliyet | Doküman başına sayfa ve VLM sınırları; aşırı büyük dosyaları karantinaya almak |
+
+İki operasyonel alışkanlık tablonun büyük kısmını kapsar. Birincisi, her dokümanın önceki parse'ını saklamak ve her yeni parse'ı bir avuç yapısal sayı üzerinden onunla karşılaştırmaktır: karakterler, türe göre elemanlar, tablolar, hücreler, bölüm derinliği. Gerçek doküman düzenlemeleri bu sayıları biraz değiştirir; parser regresyonları ise onları çok, ve bir kaynağın birçok dokümanında aynı yönde değiştirir. İkincisi, her kalite sinyalini yalnızca corpus ortalaması olarak değil, kaynak ve yol bazında raporlamaktır; çünkü ingestion regresyonları neredeyse her zaman doküman türü ile kod yolunun tek bir kombinasyonuna özgüdür.
+
+Kurtarma, neyin saklandığına bağlıdır. Kanonik modeller, kaynak hash'leri ve eleman başına parser sürümleri varsa hatalı bir parser sürümü bir sorguyla bulunur, etkilenen dokümanlar yeni bir pipeline sürümüyle yeniden parse edilir ve index yalnızca o dokümanlar için yeniden kurulur; güncelleme mekaniği [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasında anlatılır. Bunlar yoksa tek güvenli kurtarma tam bir yeniden parse ve yeniden index'lemedir; değişiklik embedding modelini de değiştiriyorsa maliyet katlanır; bu, [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında hesaplanır.
+
+## Ne Kadar Pipeline Kurulacağını Seçmek
+
+Kurulacak mekanizmanın miktarı corpus'u izlemelidir ve kısa bir envanter kararın çoğunu verir: dijital doğumlu sayfaların payı, taramaların payı, anlamın ne kadarının tablolarda ve yerleşimde olduğu, corpus'u kaç kaynak sistemin beslediği ve yanlış çıkarılmış bir değerin neye mal olduğu.
+
+Corpus dijital doğumlu ve taranmış malzemeyi bir arada içeriyorsa, ki birkaç yıldan eski çoğu kurumsal doküman deposu böyledir, doğrulama ve yükseltme içeren sayfa başına yönlendirme kullanın. Her şeyi okuyabiliyor diye tüm corpus için tek bir VLM yolu kullanmayın: yukarıdaki örnekte kabaca on kat daha pahalıdır, kesin bir metin katmanının bulunduğu yerde kesin metni olasılıksal bir okumayla değiştirir ve güven skorlarını kaybeder. Tespit, corpus'ta tarama ve önemli tablo bulunmadığını göstermediği sürece her şey için tek bir metin çıkarım kütüphanesi de kullanmayın.
+
+Cevaplar tablolara, formlara ya da çok sütunlu dokümanlara dayanıyorsa layout ve tablo modelleri kullanın: finansal tablolar, ücret çizelgeleri, düzenleyici başvurular, teknik veri sayfaları. Tabloları ızgara biçiminde saklayın ve tabloya özgü metriklerle test edin. VLM artı OCR çapraz kontrolünü yalnızca yanlış bir değerin bedeli olduğu sayfalarda kullanın ve uyuşmazlıkları incelemeye yönlendirin; bu tür alanlar için extraction tarafındaki tasarım [Structured Output](/ai-systems-architecture/tr/context-engineering/production-prompting/structured-output/) sayfasında, yüksek hacimli tam bir mimari ise [Referans Mimari: Yüksek Hacimli Doküman İşleme](/ai-systems-architecture/tr/reference/reference-architectures/document-processing/) sayfasında ele alınır.
+
+Chunk'lar bağlamlarından koparıldığında anlam kaybediyorsa (zamirler, "Şirket", "bu bölüm") ve golden sorularınızda ölçülmüş bir recall kazancı her model ya da prompt değişikliğindeki yeniden üretim maliyetini haklı çıkarıyorsa, bağlamsal chunk önekleri gibi üretilmiş zenginleştirme kullanın. Onu parsing'in yerine koymayın: karışmış bir tablonun başına eklenen bağlam ifadesi karışıklığı tarif eder. Üretilmiş alanları generator'a kanıt olarak göndermeyin ve onlara atıf yapmayın.
+
+Yeniden chunk'lanacak, yeniden embed edilecek, atıf yapılacak ya da silme yükümlülüğüne tabi olacak her corpus'ta, ki bu her production corpus'u demektir, kanonik doküman modelini, offset haritasını, sürümlenmiş parse'ları ve karantinayı baştan kurun. Birkaç yüz temiz dijital doğumlu dosya üzerinde yapılan bir proof of concept yönlendirmeyi ve zenginleştirmeyi atlayabilir; ölçümü atlayamaz, çünkü demo corpus'u genellikle gerçek corpus'un en temiz alt kümesidir; bu açık [Demodan Production'a](/ai-systems-architecture/tr/foundations/failure-and-fit/demo-to-production/) sayfasında anlatılır. İçerik zaten yapılandırılmışsa bunların hiçbirini kurmayın: bir veritabanındaki ya da bir API'deki kayıtlar, dokümanlara dönüştürülüp geri parse edilmek yerine kayıt sistemi sorgulanarak daha iyi kullanılır; bu seçim [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasında tartışılır.
+
+## İleri Okuma
+
+- Christoph Auer, Maksym Lysak, Ahmed Nassar, Michele Dolfi, Nikolaos Livathinos, Panos Vagenas, et al., *Docling Technical Report*, arXiv:2408.09869, 2024.
+- Linke Ouyang, Yuan Qu, Hongbin Zhou, et al., *OmniDocBench: Benchmarking Diverse PDF Document Parsing with Comprehensive Annotations*, CVPR, 2025.
+- Anthropic, *Introducing Contextual Retrieval*, Anthropic engineering blog, 2024.
+- Andrei Z. Broder, *On the Resemblance and Containment of Documents*, Proceedings of Compression and Complexity of Sequences, 1997.
+- Wei Zou, Runpeng Geng, Binghui Wang, and Jinyuan Jia, *PoisonedRAG: Knowledge Corruption Attacks to Retrieval-Augmented Generation of Large Language Models*, USENIX Security, 2025.
+- Microsoft, *Document Intelligence layout model*; Amazon Web Services, *Amazon Textract AnalyzeDocument*, official documentation.
