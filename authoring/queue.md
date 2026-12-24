@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 41 / 188 done.
+Progress: 42 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -50,7 +50,7 @@ Progress: 41 / 188 done.
 | 038 | done | topic | deep | `retrieval/rag-architecture/rag-failure-diagnosis` | Diagnosing RAG Failures: Retrieval or Generation? | 2026-12-21, 5077 words |
 | 039 | done | chapter-overview | - | `retrieval/rag-architecture` | RAG Architecture | 2026-12-22, 1799 words |
 | 040 | done | topic | deep | `retrieval/ingestion-indexing/ingestion-pipeline` | Ingestion Pipelines: Parsing, OCR, Cleaning, and Enrichment | 2026-12-23, 5900 words |
-| 041 | todo | topic | - | `retrieval/ingestion-indexing/chunking` | Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware |  |
+| 041 | done | topic | deep | `retrieval/ingestion-indexing/chunking` | Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware | 2026-12-24, 5963 words |
 | 042 | todo | topic | - | `retrieval/ingestion-indexing/embedding-models` | Embedding Model Selection and Re-Indexing Cost |  |
 | 043 | todo | topic | - | `retrieval/ingestion-indexing/incremental-indexing` | Freshness and Incremental Indexing |  |
 | 044 | todo | chapter-overview | - | `retrieval/ingestion-indexing` | Ingestion and Indexing |  |

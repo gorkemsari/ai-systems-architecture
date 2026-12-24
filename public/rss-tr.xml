@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Wed, 23 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Thu, 24 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Chunking Stratejileri: Sabit, Recursive, Semantik ve Yapıya Duyarlı</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/</link>
+      <guid isPermaLink="false">retrieval/ingestion-indexing/chunking#2026-12-24</guid>
+      <pubDate>Thu, 24 Dec 2026 06:00:00 +0000</pubDate>
+      <description>Chunk sınırlarının, boyutunun ve overlap&#x27;in retriever&#x27;ın neyi eşleyip generator&#x27;ın neyi okuyacağını nasıl belirlediği; strateji nasıl ölçülür ve seçilir.</description>
+    </item>
     <item>
       <title>Ingestion Pipeline&#x27;ları: Parsing, OCR, Temizleme ve Zenginleştirme</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/</link>

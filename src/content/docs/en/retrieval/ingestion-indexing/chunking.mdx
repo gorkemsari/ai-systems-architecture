@@ -1,3 +1,292 @@
 ---
 title: "Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware"
+description: How chunk boundaries, size, and overlap decide what a retriever can match and what a generator can read, and how to measure and choose a chunking strategy.
+lastUpdated: 2026-12-24
 ---
+
+Chunking is the step that cuts each parsed document into the units a retrieval system indexes, scores, returns, and cites. Every chunk becomes one embedding vector, one entry in a keyword index, and one candidate the reranker sees, so the chunk is the smallest piece of text the system can find and the smallest piece it can hand to the generator. A chunking strategy decides three things: where the boundaries fall, how large a chunk may grow, and what context each chunk carries beyond its own text. The rest of the retrieval stack takes those decisions as given. A retriever cannot return half a chunk, and a reranker cannot rejoin a sentence that a boundary split in two.
+
+The problem exists because one passage has two jobs that pull in opposite directions. As a unit of matching, a chunk should be small and about one thing: an embedding is a single point that summarizes everything in the chunk, and a chunk that mixes a fee schedule, a termination clause, and a signature block lands between all three and matches none of them well. As a unit of reading, a chunk should be large enough to answer the question on its own: a sentence that says "the fee is waived in the cases listed above" is useless without the list. Without a deliberate strategy, teams take a library default, and the index fills with fragments that match well and answer nothing, or with long windows that answer everything and match nothing.
+
+The core trade-off is matching precision against reading sufficiency, with a cost axis on top: small chunks raise precision and the risk of cutting an answer in half, large chunks raise sufficiency and the number of tokens every query pays to read. A second trade-off is between boundary intelligence and operational simplicity. Fixed windows are deterministic, fast, and blind to meaning; boundaries derived from document structure are deterministic and as good as the parse; boundaries derived from embeddings or a language model follow meaning more closely, cost model calls per sentence or per document, and move whenever the model changes.
+
+```mermaid
+flowchart LR
+    CDM["Canonical document model: typed elements, section paths"] --> BND["Boundary selection"]
+    BND --> SZ["Size enforcement: merge small, split large"]
+    SZ --> CTX["Context attachment: heading path, generated prefix"]
+    CTX --> REC["Chunk record: text, span, ids, ACL"]
+    REC --> EMB["Embedding and keyword indexing"]
+    SZ -.->|"parent units, not embedded"| PAR["Parent store"]
+    PAR -.->|"expanded at query time"| GEN["Context for the generator"]
+    EMB --> GEN
+```
+*The chunking stages between the parsed document and the index. Boundary selection and size enforcement decide what is matched; the optional parent store decides what is read.*
+
+The order of the stages matters. Boundaries are chosen first, from whatever signal the strategy uses, and only then is size enforced, because a size limit applied first produces fixed windows regardless of the strategy's name. Context attachment comes after size enforcement so that the attached heading path or generated prefix is not itself split. The dotted path is the decoupling that the third section covers: the unit embedded for matching and the unit given to the generator do not have to be the same unit.
+
+## The Chunk Contract and Why Boundaries Matter
+
+A chunk is a record, not a string, and it has to satisfy five properties for the stages after it to work. It must keep the answers it contains intact, so that a fact and the condition that qualifies it are in the same unit. It must be topically coherent, so that its embedding is close to the queries it can answer. It must stay within the size bounds of the embedding model and of the context budget. It must be traceable: a source document, a document version, a character span in that version, and a section path, which is what [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/) needs to resolve a citation and what erasure needs to find every derived fragment. And it must be deterministic: the same document version and the same chunker version produce the same chunks with the same identifiers, which is what lets [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/) re-index only the chunks that changed.
+
+The contract does not guarantee that the answer to a question sits in one chunk. Some answers are spread across a document by design: a definition in section 1, a rule in section 7, an exception in an annex. No boundary strategy puts those together; they need retrieval of several chunks, query decomposition, or a pattern from [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/). Chunking controls the share of answers that are local to one passage and reduces the share it destroys.
+
+### Why One Vector Per Chunk Dilutes Mixed Content
+
+Most text embedding models compute a vector per token through the transformer and then pool those token vectors into one vector, typically by averaging or by taking a designated token. The pooled vector is a summary of the whole input. When a chunk contains one topic, the summary is close to the queries about that topic. When it contains three, the summary lies somewhere between them, and its cosine similarity to a query about any one of them is lower than that of a chunk containing only that topic. This is the mechanism behind the observation that retrieval works better with shorter chunks, and it is also why a chunk padded with boilerplate (a confidentiality footer, a navigation menu) loses similarity to every specific query: part of its vector is spent on the footer.
+
+The embedding model also imposes a hard ceiling. OpenAI's `text-embedding-3-small` and `text-embedding-3-large`, for example, accept at most 8,192 input tokens (per its embeddings guide as of December 2026), and many open models are trained and evaluated on far shorter inputs. A chunk above the ceiling is rejected or truncated depending on the API and client, and silent truncation is the dangerous case: the tail of the chunk is stored, displayed, and cited, but it never contributed to the vector. Staying within the ceiling is necessary and not sufficient, because quality on long inputs depends on what lengths the model was trained on, which [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/) covers.
+
+### Where Boundaries Cut Answers
+
+The cost of a boundary can be computed. Assume fixed windows of `W` tokens with an overlap of `o` tokens, so a new window starts every `s = W - o` tokens, and an evidence span of `L` tokens (the sentences a golden question needs) at a uniformly random position. The span is fully inside some window when its offset from the most recent window start is at most `W - L`. If `L` is no longer than the overlap, that always holds; otherwise the probability that every window cuts the span is `(L - o) / s`.
+
+The formula explains what overlap is for. For illustration, take a 150-token evidence span. With 400-token windows and no overlap, the cut probability is 150 / 400, or 37.5%: more than a third of such answers are split across two chunks, and each half embeds as a weaker match. With 100 tokens of overlap the stride is 300 and the probability falls to 50 / 300, about 17%. With OpenAI file search's documented default of 800-token chunks and 400 tokens of overlap, any span up to 400 tokens is always contained in some chunk. The price is the storage multiplier `W / s`: every token is embedded and stored twice at 800/400, and adjacent overlapping chunks are near duplicates that compete for the same top-k slots. Real evidence spans do not sit at uniform positions, and that is exactly what structure-aware chunking exploits: answers tend to begin and end at sentence and paragraph boundaries, so a chunker that cuts there cuts fewer answers than the formula predicts for blind windows.
+
+## Four Families of Boundary Selection
+
+The strategies in common use differ in one respect: the signal used to decide where a chunk ends. Size, separator characters, embedding similarity, and document structure are increasingly specific signals, and each brings its own cost and failure shape.
+
+### Fixed-Size Windows
+
+A fixed-size chunker walks the text and emits a window every `s` units. The unit is either characters or tokens, and the difference is not cosmetic. A character budget produces a token count that varies with language and content: the same 2,000 characters are a few hundred tokens of English prose and noticeably more of Turkish, code, or numeric tables under an English-centric tokenizer. Token budgets require the tokenizer of the embedding model, not of the generator, because the embedding ceiling is what the budget protects.
+
+Fixed windows are the most predictable strategy. Chunk counts are a function of document length, boundaries never depend on a model, and the same input always yields the same output. Managed products default to them: OpenAI's vector store static strategy uses `max_chunk_size_tokens` with a default of 800 (minimum 100, maximum 4,096) and `chunk_overlap_tokens` with a default of 400, which may not exceed half the chunk size (per its API reference as of November 2026). The weakness is that boundaries fall mid-sentence, mid-table-row, and mid-list, and that overlap is the only defense.
+
+:::caution[Character and token budgets are not interchangeable]
+Several libraries and services measure chunk size in characters by default. LangChain's recursive splitter measures length with the length function it is given, which in its documented examples is the character count; Azure AI Search's Text Split skill defaults to characters, with a default `maximumPageLength` of 5,000 and an optional token unit in preview; Unstructured's `max_characters` is, as named, characters. A budget tuned on English characters produces larger token counts, larger embedding inputs, and larger context costs on other languages and on tables. Set budgets in the embedding model's tokens, or measure the token distribution per language before trusting a character budget.
+:::
+
+### Recursive Separator Splitting
+
+A recursive splitter tries a ranked list of separators, coarsest first, and descends only where a piece is still too large. LangChain's `RecursiveCharacterTextSplitter`, the reference implementation most frameworks copy, uses the separators `["\n\n", "\n", " ", ""]` by default: paragraphs, then lines, then words, then characters (per its documentation as of December 2026). After splitting, adjacent small pieces are merged back up to the size budget, so the output is a sequence of chunks close to the budget whose boundaries fall at the coarsest separator that made the size work.
+
+```text
+split(text, separators, budget):
+  if len(text) <= budget: return [text]
+  sep = first separator in separators that occurs in text
+  pieces = text.split(sep)                  # keep sep attached to pieces
+  out = []
+  for p in pieces:
+    if len(p) > budget: out += split(p, separators after sep, budget)
+    else: out.append(p)
+  return merge_adjacent(out, budget, overlap)   # greedily pack up to budget
+```
+
+The algorithm is a good default for plain text because it encodes a weak but real structural prior: paragraph breaks usually separate ideas, line breaks usually separate list items, and a cut between words is better than a cut inside one. It is still blind to everything a parser knows. A heading is just a short line, so a recursive splitter happily packs the last paragraph of one section and the first paragraph of the next into one chunk. A table rendered as Markdown is a block of lines, so it is cut between rows with the header row left behind in the first chunk. Separator lists for code (class, function, and block boundaries) and for Markdown (heading levels) exist in the same libraries and help, but they infer structure from characters that a parsed document model already states explicitly.
+
+The Chroma evaluation by Smith and Troynikov (*Evaluating Chunking Strategies for Retrieval*, Chroma technical report, July 2024) is one of the few public comparisons that measures chunking directly, with token-level recall, precision, and intersection over union (IoU, the share of retrieved tokens that are relevant relative to the union of retrieved and relevant tokens) on five corpora. With `text-embedding-3-large` and five retrieved chunks, the recursive splitter at 200 tokens with no overlap reached 88.1% recall and an IoU of 6.9, while a token splitter at 800 tokens with 400 overlap, the setting the report took as the OpenAI default, reached 87.9% recall and an IoU of 1.4. Recall barely moved; the share of retrieved tokens that were relevant fell by a factor of about five, and overlap reduced IoU because the metric penalizes redundant tokens. The report found differences of up to 9% in recall between strategies. These are one vendor's results on its own synthetic queries, and they are a reason to measure, not a ranking to adopt.
+
+### Semantic Chunking
+
+Semantic chunking places boundaries where the topic changes, as measured by embeddings. The usual algorithm, popularized by Greg Kamradt's open-source notebook and implemented in LangChain, LlamaIndex, and managed services, works in four steps. Split the text into sentences. Embed each sentence together with a buffer of its neighbors, so that a short sentence is judged in context; Amazon Bedrock Knowledge Bases documents that a buffer size of 1 combines the previous, current, and next sentence (per its chunking guide as of December 2026). Compute the cosine distance between each consecutive pair of window embeddings. Place a boundary wherever the distance exceeds a percentile of all distances in the document, so that a 95th-percentile threshold breaks at the 5% largest topic jumps; a higher threshold yields fewer, larger chunks. A maximum size is enforced afterwards, falling back to sentence packing inside an oversized segment.
+
+The mechanism has three properties that matter in production. Its cost scales with sentences, not chunks: every sentence window is embedded once to choose boundaries, and the resulting chunks are embedded again for the index; Bedrock states that semantic chunking incurs additional foundation model costs. Its boundaries depend on the embedding model, so changing the model moves the boundaries, changes chunk identifiers, and turns a model swap into a full re-chunk. And the percentile threshold is relative to each document, so every document is cut into roughly the same proportion of segments whether it contains one topic or twenty.
+
+The evidence for semantic chunking on real documents is weak. Qu, Tu, and Bao (*Is Semantic Chunking Worth the Computational Cost?*, Findings of NAACL 2025) compared fixed-size, breakpoint-based semantic, and clustering-based semantic chunkers on document retrieval, evidence retrieval, and answer generation. Semantic chunking won clearly only on artificially stitched documents built by concatenating short unrelated texts, where topic shifts are abrupt; on original documents, fixed-size chunking was equal or better on document retrieval, best on three of five evidence-retrieval datasets by small margins, and tied on answer generation. The authors concluded that the computational cost was not justified by consistent gains. The Chroma report found that its own clustering-based semantic chunker at 200 tokens had the best precision and IoU, and that the Kamradt-style chunker with default settings reached 83.6% recall, below the plain recursive splitter. The position this page takes: semantic boundaries help on text that has no explicit structure and genuinely shifts topic, such as meeting transcripts, chat logs, and long unformatted exports, and they are a poor substitute for structure where a parser can see it.
+
+### Structure-Aware Chunking
+
+A structure-aware chunker reads the canonical document model that [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/) produces, an ordered list of typed elements with section paths, and uses the parser's knowledge instead of re-deriving it from characters. Its rules are about element types and section boundaries. A new section starts a new chunk. Consecutive paragraphs, list items, and captions of the same section are packed together up to the budget. A table is never merged with prose; it becomes its own chunk, and a table larger than the budget is split by rows with the header row repeated in every piece, so that each piece still says which column a number belongs to. Code blocks, formulas, and figure descriptions are kept whole where the budget allows. Each chunk carries its section path ("Schedule B > Fees > Early repayment"), which is prepended to the embedded text and stored as metadata.
+
+```mermaid
+flowchart TD
+    E["Next element from document model"] --> T{"Element type?"}
+    T -->|"table"| TB{"Table fits budget?"}
+    TB -->|"yes"| TC["Emit table as own chunk"]
+    TB -->|"no"| TR["Split by rows, repeat header row"]
+    T -->|"heading"| H["Close current chunk, update section path"]
+    T -->|"paragraph, list, caption"| S{"Same section as current chunk?"}
+    S -->|"no"| H2["Close current chunk, open new one"]
+    S -->|"yes"| F{"Fits remaining budget?"}
+    F -->|"yes"| ADD["Append to current chunk"]
+    F -->|"no, element alone too large"| REC["Recursive split inside element"]
+    F -->|"no"| H2
+    H2 --> ADD
+```
+*Structure-aware packing. Boundaries come from the parser's element types and section paths; recursive splitting survives only as a fallback inside an oversized element.*
+
+The flow shows why the strategy depends on parse quality and why that dependency is acceptable. Every boundary it draws is a boundary the document's author drew: a heading, the edge of a table, the end of a list. When the parse is right, those boundaries are better than any inferred ones, at no model cost and with full determinism. When the parse is wrong, for instance when a layout model misses a heading, the chunker degrades to recursive packing within the larger section, which is the default it would otherwise have used. Small elements below a minimum size, such as a one-line section, are merged forward into the next chunk of the same parent section rather than emitted alone, because a tiny chunk with a high similarity to many queries crowds out substantive ones.
+
+Real systems implement the same rules with different granularity. Unstructured's `by_title` strategy keeps section boundaries, never combines a `Table` element with any other element, splits an oversized table into `TableChunk` elements, enforces a hard `max_characters` limit (default 500) and a soft `new_after_n_chars` limit, and merges small sections with `combine_text_under_n_chars` (per its documentation as of December 2026). Bedrock Knowledge Bases states that, for content processed by its advanced parsing, its chunkers respect logical boundaries such as pages or sections and do not merge content across them. Markdown and HTML header splitters in LangChain and LlamaIndex approximate the same behavior from heading markup, which works for born-markup sources and fails for PDFs whose headings exist only as font size.
+
+| Strategy | Boundary signal | Cost at ingestion | Deterministic | Main failure | When to prefer |
+|---|---|---|---|---|---|
+| Fixed-size windows | Token or character count | Negligible | Yes | Mid-sentence and mid-row cuts; overlap duplicates | Uniform unstructured text, baselines, quick prototypes |
+| Recursive separators | Paragraph, line, word breaks | Negligible | Yes | Packs across sections; cuts tables between rows | Plain text and Markdown without a reliable parse |
+| Semantic | Embedding distance between sentence windows | One embedding per sentence window, plus the chunk embeddings | Only for a pinned embedding model | Boundaries move with the model; uneven sizes; weak evidence on structured documents | Transcripts, chats, long unformatted text with real topic shifts |
+| Structure-aware | Element types and section paths from the parser | Negligible beyond parsing | Yes, per parse version | Inherits parse errors; oversized sections need a fallback | Any corpus with a canonical document model: policies, contracts, manuals, reports |
+
+## Decoupling What Is Matched from What Is Read
+
+The precision-sufficiency trade-off only binds when the unit embedded and the unit read are the same. Four techniques break that coupling in different ways: they return more text than they matched, they add context to what is matched, or they change what the vector represents.
+
+### Hierarchical and Parent-Child Retrieval
+
+Hierarchical chunking stores two levels. Small child chunks, a few hundred tokens or less, are embedded and indexed. Each child records its parent, a larger unit such as the whole section or a window of about a thousand tokens around it, which is stored but not embedded. At query time the retriever matches children, and the context assembler replaces each matched child with its parent, deduplicating children that share one.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Q as Orchestrator
+    participant V as Child index
+    participant P as Parent store
+    participant R as Reranker
+    participant L as LLM
+    Q->>V: query vector, top 20 children
+    V-->>Q: 20 child ids with parent ids and scores
+    Q->>R: rerank 20 children against query
+    R-->>Q: top 8 children
+    Q->>Q: group by parent id, keep best child score per parent
+    Q->>P: fetch 4 distinct parents
+    P-->>Q: parent texts with spans and section paths
+    Q->>L: 4 parents, question, citation aliases
+    Note over Q,L: Citations resolve to parent spans, the highlighted child marks the matched sentence
+```
+*Parent-child retrieval at query time. Matching and reranking operate on children (steps 1-4); the generator reads parents (steps 6-8).*
+
+The order of steps 3 to 6 is the design choice that most implementations get wrong. Reranking children, as in step 3, keeps the reranker's input short and its scores sharp; reranking parents instead makes the reranker score long, mixed passages, which reintroduces the dilution the children were built to avoid. Grouping by parent in step 5 is what turns eight matches into four reads, and it changes the meaning of k: a request for eight results can return fewer passages than requested, which Bedrock documents for its hierarchical strategy. Bedrock's implementation retrieves child chunks and replaces them with their parents, and it warns that hierarchical chunking is not recommended with an S3 vector bucket as the store, because parent and child sizes above 8,000 tokens combined can exceed metadata size limits (per its documentation as of December 2026). A variant, sentence-window retrieval, embeds single sentences and expands each match by a fixed number of neighbors instead of to a structural parent.
+
+The cost moves from the index to the context: children multiply vector count, and parents multiply tokens per query. The worked example below prices both.
+
+### Attaching Context to Each Chunk
+
+A chunk that says "the Company may terminate with 30 days' notice" matches poorly for a query naming the company, because the name is in the preamble. Two forms of context attachment fix this without changing boundaries. The deterministic form prepends the document title and section path to the text that is embedded, and costs nothing beyond the extra tokens. The generated form, which Anthropic published as Contextual Retrieval in September 2024, asks a language model to write a short context statement for each chunk given the whole document; its mechanics, cost, and reported gains belong to the enrichment stage and are covered in [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/). What chunking owns is the order of operations: the prefix is attached after boundaries and size are fixed, it is counted against the embedding budget, it is stored as a separate derived field, and only the chunk's own source text is cited.
+
+### Late Chunking
+
+Late chunking changes what each chunk vector represents. Instead of embedding each chunk separately, a long-context embedding model encodes the whole document, or a large window of it, once, producing a contextualized vector per token; chunk vectors are then obtained by mean-pooling the token vectors inside each chunk's span. Every chunk vector has seen the entire document through attention, so the pronoun in "it may terminate" carries information about what "it" refers to. Günther and colleagues at Jina AI (*Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models*, arXiv 2409.04701, 2024, revised 2025) reported average BEIR nDCG@10 rising from 52.2 to 54.0 for fixed 256-token chunks and from 52.4 to 54.3 for five-sentence chunks across the models they tested, with an 8,192-token context; documents longer than the context are processed in overlapping macro chunks. They also reported that the method helped little or not at all where surrounding text is unrelated to the target.
+
+Late chunking does not replace boundary selection: it still needs boundaries, and it uses any of the four families above to draw them. Its constraint is architectural. It requires access to token-level outputs of the embedding model, which a self-hosted model provides and an embedding API that returns one pooled vector per input does not, unless the provider offers late chunking as a feature. It also ties chunk vectors to the whole document, so editing one paragraph changes the vectors of every chunk in the same window, which enlarges incremental re-indexing.
+
+### Propositions as Retrieval Units
+
+Proposition indexing rewrites a passage into atomic, self-contained statements, each expressing one fact with its referents resolved, and indexes those statements. Chen and colleagues (*Dense X Retrieval: What Retrieval Granularity Should We Use?*, EMNLP 2024) reported that indexing propositions outperformed passage-level indexing for dense retrieval and improved downstream question answering under a fixed token budget. The cost is a language-model call over every passage of the corpus, repeated on every corpus change, and the indexed text is model output rather than source text: a proposition can misstate the passage it came from. Each proposition must therefore keep a pointer to its source span, the generator must read the source, and citations must resolve to the source, the same rule that applies to every generated enrichment field.
+
+### Worked Example: What a Chunking Choice Costs per Month
+
+Assume, for illustration, a policy and contract corpus of 40,000 documents averaging 7,500 tokens, 300 million tokens in total, served at 2 million queries a month with eight results per query. Assume an embedding price of 0.02 dollars per million tokens (the list price OpenAI's model page shows for `text-embedding-3-small` as of December 2026), 1,536-dimensional float32 vectors (6,144 bytes each), and an assumed generator input price of 3 dollars per million tokens. Compare three configurations.
+
+Fixed windows of 800 tokens with 400 overlap have a stride of 400, so the corpus produces 300 million / 400 = 750,000 chunks, and 750,000 x 800 = 600 million tokens are embedded: 12 dollars, and 750,000 x 6,144 bytes, about 4.6 GB of raw vectors. Eight results put 6,400 tokens into each prompt, so the month costs 2,000,000 x 6,400 = 12.8 billion input tokens, or 38,400 dollars.
+
+Structure-aware chunks averaging 400 tokens without overlap also produce 750,000 chunks, but embed only 300 million tokens: 6 dollars and the same 4.6 GB. Eight results are 3,200 tokens, 6.4 billion tokens a month, 19,200 dollars.
+
+Hierarchical chunking with 200-token children and 1,200-token parents embeds 1.5 million children: 300 million tokens again, 6 dollars, about 9.2 GB of vectors. If, as assumed here, the top eight children fall into four distinct parents on average, each prompt carries 4,800 tokens: 9.6 billion tokens a month, 28,800 dollars.
+
+```mermaid
+xychart-beta
+    title "Illustrative monthly generator input cost by chunking design, USD"
+    x-axis ["Fixed 800 with 400 overlap", "Structure-aware 400", "Children 200, parents 1200"]
+    y-axis "USD per month" 0 --> 40000
+    bar [38400, 19200, 28800]
+```
+*Query-time context cost for the same corpus and traffic under three chunking designs, using the illustrative prices above. The one-time embedding cost of each design is between 6 and 12 dollars.*
+
+The arithmetic reverses the intuition that chunking is an indexing concern. Embedding the whole corpus costs less than the context of a few hundred queries; the size of what is returned, multiplied by traffic, is where chunking spends money, as [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/) generalizes. Overlap doubles the embedding bill, which is negligible, and roughly doubles context per query when neighbors are both retrieved, which is not. Semantic chunking adds a different cost: with an assumed 25 tokens per sentence, the corpus has 12 million sentences, and three-sentence windows embed 900 million tokens to place boundaries. That is 18 dollars at the assumed price, and it is also 900 million tokens through the embedding service's rate limits on every re-chunk, which turns into hours of pipeline time. The decision between the three configurations is not made by these costs alone: it is made by whether the cheaper one keeps recall on golden questions, which the next section measures.
+
+## Measuring Chunking Quality and Configuring the Chunker
+
+Chunking is measured at three levels, and only the last is decisive.
+
+The first level needs no queries. Against a golden set whose questions are annotated with evidence spans, the boundary-cut rate is the share of evidence spans that no single chunk fully contains. It is a direct measure of the first property of the chunk contract, it can be computed for a candidate configuration in minutes without embedding anything, and it detects regressions such as a parser change that removed headings. Alongside it go the size distribution (the share of chunks below a minimum useful size and the share that hit the maximum, which signals forced splits), the share of chunks without a section path, and the duplicate-text ratio introduced by overlap.
+
+The second level is retrieval: recall at k on golden questions, measured per document type and per evidence type (prose, table, list), because a strategy that improves prose and breaks tables shows a flat average. Token-level metrics in the style of the Chroma report add a precision view, the share of returned tokens that are relevant, which is the quantity that drives context cost. Metric definitions follow [Metric Design](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/), and the golden set needs evidence spans recorded as source character ranges, not as chunk identifiers, so that it survives re-chunking, as [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/) requires.
+
+The third level is end to end: answer correctness and faithfulness with the full pipeline, including reranking and the generator, at the context budget production will use. A chunking change that raises recall at 20 and lowers answer quality at 8, because the reranker now sees longer mixed passages, is a regression.
+
+:::tip[Compute the boundary-cut rate before any embedding run]
+Most chunking experiments start by re-embedding a corpus. Start instead by running the candidate chunker over the documents behind the golden set and counting how many evidence spans each configuration cuts. A configuration that cuts 30% of spans will not win on recall, and the check costs no model calls. Run the expensive retrieval evaluation only for configurations that pass it.
+:::
+
+Re-chunking a production corpus is a batch job followed by an index switch. The job reads canonical document models, never re-parsing, writes a new chunk set and a new index under a new chunker version, and must resume after a worker failure without redoing finished documents, the concerns covered in [Checkpointing and Fault Tolerance](https://gorkemsari.github.io/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/). Traffic moves to the new index by an alias switch with the old index kept for rollback, the pattern described in [Blue/Green Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/blue-green-deployment/). Because the chunk set changes, every stored reference to old chunk identifiers, such as citations in saved answers, cached results, and evaluation labels keyed by chunk, must resolve through source spans rather than through chunk IDs.
+
+The configuration that matters is small and should be versioned with the chunker, so that every chunk records the rules that produced it.
+
+```yaml
+# Illustrative chunker policy; keys are this platform's, not a product's
+chunker_version: chunk-3.1.0
+unit: tokens
+tokenizer: embedding-model           # budgets in the embedding model's tokens
+strategy: structure_aware
+fallback: recursive                  # inside elements larger than the budget
+target_tokens: 400
+max_tokens: 600                      # hard ceiling, well under the model limit
+min_tokens: 60                       # smaller pieces merge forward in-section
+overlap_tokens: 0                    # structure boundaries replace overlap
+tables: { own_chunk: true, split_by: rows, repeat_header: true }
+context_prefix: [doc_title, section_path]
+hierarchy: { parent: section, parent_max_tokens: 1500 }
+chunk_id: sha256(doc_id, doc_version, chunker_version, char_start, char_end)
+```
+
+Each parameter has a direction of effect. Raising `target_tokens` lowers the boundary-cut rate and raises tokens per query; lowering it raises vector count and matching precision. `max_tokens` exists to keep the embedding input bounded including the prefix, and should sit well below the model limit so that no chunk is truncated. `min_tokens` controls the fragment flood described in the failure section. Overlap is set to zero here because boundaries follow structure; it is worth keeping, typically at 10% to 20% of the window, for fixed or recursive windows over unstructured text, where the cut-probability formula shows its value. The chunk identifier is derived from content position and versions, not generated at random, so that re-running the chunker on an unchanged document yields the same identifiers; the trade-offs between derived and random identifiers in general are covered in [Distributed ID Generation](https://gorkemsari.github.io/distributed-systems/en/foundations/time-and-ordering/distributed-id-generation/), and the property that matters here is reproducibility, not ordering.
+
+Chunking also carries a security obligation that is easy to miss. A chunk inherits the access control of the elements it contains, and a chunker that packs elements without looking at their permissions can merge content with different audiences into one retrievable unit.
+
+:::danger[A chunk must never span elements with different access rights]
+Documents are not always uniform in who may read them: a shared page with a restricted section, a contract with a confidential annex, a wiki page with an embedded comment thread, an email with an attachment from another source. If the chunker packs a public paragraph and a restricted paragraph into one chunk, the chunk is either labeled with the broader permission and leaks the restricted text, or labeled with the narrower one and hides the public text. Treat a change of access control between elements as a mandatory boundary, the same as a section change, and fail closed when an element's permission is unknown; the enforcement model is in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/).
+:::
+
+The same co-location applies to injected content: text an attacker placed in a source lands in whatever chunk the boundary assigns it to, and a chunk that combines an injected instruction with a high-value passage is retrieved for that passage's queries. Chunking cannot prevent this, but structure-aware boundaries that isolate comments, alt text, and hidden regions into their own chunks make them easier to filter and to attribute; the defense design is in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). For erasure, the chunk's source span is what lets a deletion find every chunk, prefix, and proposition derived from a removed passage.
+
+## Failure Modes and Operations
+
+Chunking failures share the pattern of the ingestion stage: the pipeline succeeds, every chunk is well formed, and the damage appears as retrieval misses, confident partial answers, or rising context cost. The failure that surprises teams most is not a bad strategy but an unversioned change to a good one.
+
+```mermaid
+timeline
+    title Illustrative incident after an unversioned splitter upgrade
+    Day 0 : Text-splitting library upgraded in workers
+          : New version changes sentence detection, boundaries shift
+    Day 0 to 6 : Incremental indexing re-chunks 60k edited documents
+               : New chunk ids generated, old chunks for those documents kept
+    Day 7 : Duplicate-text ratio in top 8 rises on edited documents
+          : Answers cite chunks that no longer match their source
+    Day 8 : Diagnosis traces duplicates to two chunk generations per document
+    Day 9 : Chunker version introduced, old generation deleted by version
+          : Golden-set boundary-cut rate added to release checks
+```
+*An illustrative incident timeline. Boundaries changed without a chunker version change, so incremental indexing could not tell old chunks from new ones and kept both.*
+
+The incident is a determinism failure. Incremental indexing removes the old chunks of an edited document by identifier; when the library upgrade shifted every boundary, the new chunks had new identifiers, the delete step found nothing to remove under the new scheme, and each edited document was indexed twice, with old and new chunk generations competing for the same top-k slots. Unedited documents were untouched, so corpus-wide metrics moved only slightly. The lasting fixes are that any dependency that can move a boundary bumps the chunker version, that chunk records carry that version so a whole generation can be found and deleted, and that the boundary-cut rate on the golden set runs as a release check for chunker changes.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Answer split across chunks | Boundary inside an evidence span | Partial answers, missing conditions or exceptions | Boundary-cut rate on golden spans; faithfulness drops on long answers | Structure-aware boundaries; overlap for blind windows; parent expansion |
+| Table cut from its header | Row-blind splitting | Numbers attributed to the wrong column or row | Recall on table-evidence questions; chunks of table rows without header | Tables as own chunks; split by rows with repeated header |
+| Fragment flood | Tiny sections, headings, or list items emitted alone | Short chunks dominate top k for many queries | Share of chunks below minimum size in results | Merge forward within section; minimum size |
+| Silent truncation | Chunk plus prefix exceeds embedding input limit | Tail of chunk never retrievable, yet displayed and cited | Token count per chunk against model limit; truncation counter in client | Hard ceiling below the limit, measured in embedding tokens |
+| Cross-section merge | Packing ignores headings | Clause attributed to the wrong section or party | Chunks spanning more than one section path | Section change as mandatory boundary |
+| Overlap duplicates | Large overlap with high k | Adjacent near-identical chunks fill top k; context cost rises | Duplicate-text ratio in assembled context | Lower overlap; deduplicate adjacent results before assembly |
+| Boundary drift | Library, tokenizer, or embedding model change | Duplicate chunk generations; stale citations | Chunk count per document versus previous run; generations per document | Version the chunker; derive ids from versions and spans |
+| Language-skewed budgets | Character budgets on multilingual corpus | Larger chunks and costs on some languages, truncation on others | Token distribution per language | Token budgets in the embedding tokenizer |
+| Permission mixing | Packing elements with different ACLs | Restricted text visible to broader audience | Chunks whose elements carry different ACLs | ACL change as mandatory boundary; fail closed |
+
+Two habits catch most of these early. Keep per-document chunk statistics from the previous run (chunk count, size quantiles, tables, section paths) and compare every run with them; a real edit changes a document's statistics slightly, a chunker regression changes many documents' statistics the same way. And report every chunking metric by document type and source, because chunking failures concentrate where structure is unusual: scanned tables, slide decks, and documents whose headings the parser missed.
+
+Recovery is cheap when the canonical document model exists and chunks are versioned: re-chunk from stored parses, rebuild the affected part of the index, and switch. It is expensive in two cases. When parses were not stored, re-chunking means re-parsing, the most expensive stage of ingestion. When the new chunking also forces new embeddings for the whole corpus, the cost is the one quantified in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/), together with the index rebuild described in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/).
+
+## Choosing a Chunking Strategy
+
+The choice follows the corpus, and three questions settle most of it: does the parse expose structure, how long are the passages that answer typical questions, and how much context per query the budget allows.
+
+Use structure-aware chunking with recursive fallback as the default for any corpus that passes through a parser producing a canonical document model: policies, contracts, manuals, reports, documentation. Budget in the embedding model's tokens, start around a few hundred tokens per chunk, attach the title and section path, keep tables whole or split by rows with headers, and use no overlap. Do not use it when the parse is known to be unreliable for a source; fix the parse first, because structure-aware chunking turns parse errors into boundary errors.
+
+Use recursive splitting with modest overlap for plain text and Markdown that never passes through a layout parser, and fixed windows only as a baseline or for uniform text where nothing better is available. Do not use the 800/400 default of a managed product without measuring it: on the illustrative numbers above, it doubles context per query for a gain the boundary-cut rate may show is unnecessary on structured content.
+
+Use semantic chunking for transcripts, chat logs, and long unformatted text whose topics actually shift, with a pinned embedding model and a maximum size. Do not use it on documents with headings, where the published evidence shows no consistent gain over fixed-size chunking at a much higher cost, and do not use it when the embedding model is expected to change soon, because every change moves every boundary.
+
+Use parent-child retrieval when answers need more context than a precise match unit provides, such as procedures, clauses with exceptions, and multi-paragraph explanations, and when the context budget can pay for parents. Rerank children, not parents. Do not use it when the generator's context is already the binding constraint or when questions are short factoid lookups that a single small chunk answers.
+
+Use generated context prefixes, late chunking, or proposition indexing only after the deterministic options are in place and a measured recall gain justifies their cost: per-chunk model calls for prefixes, a self-hosted long-context embedding model for late chunking, and a model rewrite of the entire corpus for propositions. None of them repairs a bad boundary or a bad parse.
+
+Do not chunk at all when the source units are already small and self-contained, such as FAQ entries, support tickets, product records, or glossary terms; Bedrock, for instance, offers a no-chunking option that treats each document as one chunk, at the documented cost of losing page numbers in citations. And when whole documents fit in the generator's context and the corpus is small, the question is whether to retrieve at all, which [Long Context vs. Retrieval](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/) addresses.
+
+## Further Reading
+
+- Renyi Qu, Ruixuan Tu, and Forrest Bao, *Is Semantic Chunking Worth the Computational Cost?*, Findings of NAACL, 2025.
+- Brandon Smith and Anton Troynikov, *Evaluating Chunking Strategies for Retrieval*, Chroma technical report, 2024.
+- Michael Günther, Isabelle Mohr, Daniel James Williams, Bo Wang, and Han Xiao, *Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models*, arXiv:2409.04701, 2024.
+- Tong Chen, Hongwei Wang, Sihao Chen, Wenhao Yu, Kaixin Ma, Xinran Zhao, Hongming Zhang, and Dong Yu, *Dense X Retrieval: What Retrieval Granularity Should We Use?*, EMNLP, 2024.
+- Anthropic, *Introducing Contextual Retrieval*, Anthropic engineering blog, 2024.
+- Amazon Web Services, *How content chunking works for knowledge bases*, Amazon Bedrock User Guide.

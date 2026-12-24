@@ -1,3 +1,292 @@
 ---
 title: "Chunking Stratejileri: Sabit, Recursive, Semantik ve Yapıya Duyarlı"
+description: Chunk sınırlarının, boyutunun ve overlap'in retriever'ın neyi eşleyip generator'ın neyi okuyacağını nasıl belirlediği; strateji nasıl ölçülür ve seçilir.
+lastUpdated: 2026-12-24
 ---
+
+Chunking, parse edilmiş her dokümanı bir retrieval sisteminin indexlediği, skorladığı, döndürdüğü ve atıf yaptığı birimlere bölen adımdır. Her chunk tek bir embedding vektörü, keyword index'inde tek bir kayıt ve reranker'ın gördüğü tek bir aday olur; dolayısıyla chunk, sistemin bulabildiği en küçük metin parçası ve generator'a verebildiği en küçük parçadır. Bir chunking stratejisi üç şeye karar verir: sınırların nereye düştüğüne, bir chunk'ın ne kadar büyüyebileceğine ve her chunk'ın kendi metninin ötesinde hangi bağlamı taşıdığına. Retrieval yığınının geri kalanı bu kararları veri olarak alır. Bir retriever bir chunk'ın yarısını döndüremez; bir reranker da bir sınırın ikiye böldüğü cümleyi yeniden birleştiremez.
+
+Sorun, tek bir pasajın birbirine ters yönde çeken iki görevi olmasından doğar. Eşleştirme birimi olarak bir chunk küçük olmalı ve tek bir şey hakkında olmalıdır: embedding, chunk'taki her şeyi özetleyen tek bir noktadır ve bir ücret tablosunu, bir fesih maddesini ve bir imza bloğunu karıştıran chunk üçünün arasına düşer, hiçbiriyle iyi eşleşmez. Okuma birimi olarak ise bir chunk soruyu tek başına cevaplayacak kadar büyük olmalıdır: "yukarıda sayılan durumlarda ücret alınmaz" diyen bir cümle, o liste olmadan işe yaramaz. Bilinçli bir strateji olmadığında ekipler bir kütüphanenin varsayılanını alır ve index ya iyi eşleşen ama hiçbir şeyi cevaplamayan parçalarla ya da her şeyi cevaplayan ama hiçbir şeyle eşleşmeyen uzun pencerelerle dolar.
+
+Temel trade-off, eşleştirme hassasiyeti ile okuma yeterliliği arasındadır ve üstünde bir maliyet ekseni vardır: küçük chunk'lar hassasiyeti ve bir cevabı ikiye bölme riskini artırır, büyük chunk'lar yeterliliği ve her sorgunun okumak için ödediği token sayısını artırır. İkinci bir trade-off, sınır belirlemedeki zekâ ile operasyonel sadelik arasındadır. Sabit pencereler deterministik, hızlı ve anlama kördür; doküman yapısından türetilen sınırlar deterministiktir ve parse ne kadar iyiyse o kadar iyidir; embedding'lerden ya da bir dil modelinden türetilen sınırlar anlamı daha yakından izler, cümle ya da doküman başına model çağrısına mal olur ve model her değiştiğinde yer değiştirir.
+
+```mermaid
+flowchart LR
+    CDM["Canonical document model: typed elements, section paths"] --> BND["Boundary selection"]
+    BND --> SZ["Size enforcement: merge small, split large"]
+    SZ --> CTX["Context attachment: heading path, generated prefix"]
+    CTX --> REC["Chunk record: text, span, ids, ACL"]
+    REC --> EMB["Embedding and keyword indexing"]
+    SZ -.->|"parent units, not embedded"| PAR["Parent store"]
+    PAR -.->|"expanded at query time"| GEN["Context for the generator"]
+    EMB --> GEN
+```
+*Parse edilmiş doküman ile index arasındaki chunking aşamaları. Sınır seçimi ve boyut denetimi neyin eşleştirileceğine, isteğe bağlı parent deposu ise neyin okunacağına karar verir.*
+
+Aşamaların sırası önemlidir. Önce stratejinin kullandığı sinyal neyse ondan sınırlar seçilir, boyut ancak ondan sonra denetlenir; çünkü önce uygulanan bir boyut sınırı, stratejinin adı ne olursa olsun sabit pencereler üretir. Bağlam ekleme boyut denetiminden sonra gelir; böylece eklenen başlık yolu ya da üretilmiş önek kendisi bölünmez. Noktalı yol, üçüncü bölümün ele aldığı ayrıştırmadır: eşleştirme için embed edilen birim ile generator'a verilen birimin aynı olması gerekmez.
+
+## Chunk Sözleşmesi ve Sınırların Önemi
+
+Chunk bir string değil, bir kayıttır ve kendisinden sonraki aşamaların çalışması için beş özelliği sağlaması gerekir. İçerdiği cevapları bütün tutmalıdır; bir olgu ile onu nitelendiren koşul aynı birimde bulunmalıdır. Konu olarak tutarlı olmalıdır; böylece embedding'i cevaplayabildiği sorgulara yakın olur. Embedding modelinin ve context bütçesinin boyut sınırları içinde kalmalıdır. İzlenebilir olmalıdır: bir kaynak doküman, bir doküman sürümü, o sürümdeki bir karakter aralığı ve bir bölüm yolu. [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) bir atfı çözmek için buna ihtiyaç duyar; silme işlemi de türetilmiş her parçayı bulmak için buna ihtiyaç duyar. Ve deterministik olmalıdır: aynı doküman sürümü ve aynı chunker sürümü, aynı kimliklere sahip aynı chunk'ları üretir. [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) yalnızca değişen chunk'ları yeniden indexleyebilmek için bu özelliğe dayanır.
+
+Sözleşme, bir sorunun cevabının tek bir chunk'ta bulunacağını garanti etmez. Bazı cevaplar tasarım gereği dokümana yayılmıştır: 1. bölümde bir tanım, 7. bölümde bir kural, bir ekte bir istisna. Hiçbir sınır stratejisi bunları bir araya getirmez; bunlar birden fazla chunk'ın retrieval'ını, sorgu ayrıştırmayı ya da [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasındaki desenlerden birini gerektirir. Chunking, cevapların tek bir pasajda yer alan kısmını kontrol eder ve yok ettiği kısmı azaltır.
+
+### Chunk Başına Tek Vektör Karışık İçeriği Neden Seyreltir
+
+Çoğu metin embedding modeli transformer üzerinden token başına bir vektör hesaplar ve ardından bu token vektörlerini, genellikle ortalama alarak ya da belirlenmiş bir token'ı seçerek, tek bir vektörde havuzlar (pooling). Havuzlanmış vektör tüm girdinin bir özetidir. Chunk tek bir konu içerdiğinde özet o konudaki sorgulara yakındır. Üç konu içerdiğinde özet üçünün arasında bir yerde durur ve herhangi birine dair bir sorguyla kosinüs benzerliği, yalnızca o konuyu içeren bir chunk'ınkinden düşük olur. Retrieval'ın kısa chunk'larla daha iyi çalıştığı gözleminin ardındaki mekanizma budur; boilerplate ile şişirilmiş bir chunk'ın (bir gizlilik dipnotu, bir navigasyon menüsü) her spesifik sorguya benzerlik kaybetmesinin sebebi de budur: vektörünün bir kısmı dipnota harcanmıştır.
+
+Embedding modeli ayrıca kesin bir tavan koyar. Örneğin OpenAI'ın `text-embedding-3-small` ve `text-embedding-3-large` modelleri en fazla 8.192 girdi token'ı kabul eder (Aralık 2026 itibarıyla embeddings rehberine göre); pek çok açık model ise çok daha kısa girdilerle eğitilir ve değerlendirilir. Tavanı aşan bir chunk, API'ye ve istemciye bağlı olarak reddedilir ya da kırpılır; tehlikeli olan sessiz kırpmadır: chunk'ın kuyruğu saklanır, gösterilir ve atıf yapılır, ama vektöre hiç katkıda bulunmamıştır. Tavanın altında kalmak gereklidir ama yeterli değildir; çünkü uzun girdilerdeki kalite, modelin hangi uzunluklarla eğitildiğine bağlıdır ve bu konu [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında ele alınır.
+
+### Sınırlar Cevapları Nerede Böler
+
+Bir sınırın maliyeti hesaplanabilir. `W` token'lık, `o` token overlap'li sabit pencereler varsayın; yani her `s = W - o` token'da yeni bir pencere başlar. Rastgele ve düzgün dağılmış bir konumda `L` token'lık bir kanıt aralığı (bir golden sorunun ihtiyaç duyduğu cümleler) düşünün. Aralığın en son pencere başlangıcına uzaklığı en fazla `W - L` olduğunda aralık bir pencerenin tamamen içindedir. `L` overlap'ten uzun değilse bu her zaman sağlanır; aksi halde her pencerenin aralığı bölme olasılığı `(L - o) / s` olur.
+
+Formül overlap'in ne işe yaradığını açıklar. Örnek olarak 150 token'lık bir kanıt aralığı alın. 400 token'lık pencereler ve sıfır overlap ile bölünme olasılığı 150 / 400, yani %37,5'tir: bu tür cevapların üçte birinden fazlası iki chunk'a bölünür ve her yarı daha zayıf bir eşleşme olarak embed edilir. 100 token overlap ile adım 300'e iner ve olasılık 50 / 300'e, yaklaşık %17'ye düşer. OpenAI file search'ün dokümante edilmiş varsayılanı olan 800 token'lık chunk ve 400 token overlap ile 400 token'a kadar her aralık mutlaka bir chunk'ın içinde kalır. Bedeli `W / s` depolama çarpanıdır: 800/400'de her token iki kez embed edilir ve saklanır; overlap'li komşu chunk'lar da aynı top-k yerleri için yarışan neredeyse kopyalardır. Gerçek kanıt aralıkları düzgün dağılmış konumlarda durmaz ve yapıya duyarlı chunking'in yararlandığı şey tam olarak budur: cevaplar cümle ve paragraf sınırlarında başlama ve bitme eğilimindedir; dolayısıyla oralardan kesen bir chunker, formülün kör pencereler için öngördüğünden daha az cevap böler.
+
+## Sınır Seçiminin Dört Ailesi
+
+Yaygın kullanılan stratejiler tek bir açıdan ayrışır: bir chunk'ın nerede biteceğine karar vermek için kullanılan sinyal. Boyut, ayırıcı karakterler, embedding benzerliği ve doküman yapısı giderek daha spesifik sinyallerdir ve her biri kendi maliyetini ve hata biçimini getirir.
+
+### Sabit Boyutlu Pencereler
+
+Sabit boyutlu bir chunker metin boyunca ilerler ve her `s` birimde bir pencere üretir. Birim karakter ya da token'dır ve fark kozmetik değildir. Karakter bütçesi, dile ve içeriğe göre değişen bir token sayısı üretir: aynı 2.000 karakter İngilizce düzyazıda birkaç yüz token'dır; İngilizce merkezli bir tokenizer altında Türkçe, kod ya da sayısal tablolarda belirgin biçimde daha fazladır. Token bütçeleri generator'ın değil, embedding modelinin tokenizer'ını gerektirir; çünkü bütçenin koruduğu şey embedding tavanıdır.
+
+Sabit pencereler en öngörülebilir stratejidir. Chunk sayıları doküman uzunluğunun bir fonksiyonudur, sınırlar hiçbir zaman bir modele bağlı değildir ve aynı girdi her zaman aynı çıktıyı verir. Yönetilen ürünler varsayılan olarak bunu kullanır: OpenAI'ın vector store static stratejisi varsayılanı 800 olan (en az 100, en fazla 4.096) `max_chunk_size_tokens` ile varsayılanı 400 olan ve chunk boyutunun yarısını aşamayan `chunk_overlap_tokens` parametrelerini kullanır (Kasım 2026 itibarıyla API referansına göre). Zayıflığı, sınırların cümle ortasına, tablo satırı ortasına ve liste ortasına düşmesi ve tek savunmanın overlap olmasıdır.
+
+:::caution[Karakter ve token bütçeleri birbirinin yerine geçmez]
+Bazı kütüphaneler ve servisler chunk boyutunu varsayılan olarak karakterle ölçer. LangChain'in recursive splitter'ı uzunluğu kendisine verilen uzunluk fonksiyonuyla ölçer ve dokümante edilmiş örneklerinde bu fonksiyon karakter sayısıdır; Azure AI Search'ün Text Split skill'i varsayılan olarak karakter kullanır, varsayılan `maximumPageLength` değeri 5.000'dir ve token birimi preview aşamasında isteğe bağlıdır; Unstructured'ın `max_characters` parametresi de adından anlaşıldığı gibi karakterdir. İngilizce karakterlere göre ayarlanmış bir bütçe, diğer dillerde ve tablolarda daha büyük token sayıları, daha büyük embedding girdileri ve daha büyük context maliyetleri üretir. Bütçeleri embedding modelinin token'larıyla belirleyin ya da bir karakter bütçesine güvenmeden önce dil başına token dağılımını ölçün.
+:::
+
+### Recursive Ayırıcı Bölme
+
+Recursive bir splitter, en kabadan başlayarak sıralanmış bir ayırıcı listesini dener ve yalnızca bir parça hâlâ çok büyükse bir alt seviyeye iner. Çoğu framework'ün kopyaladığı referans gerçekleştirme olan LangChain'in `RecursiveCharacterTextSplitter`'ı varsayılan olarak `["\n\n", "\n", " ", ""]` ayırıcılarını kullanır: önce paragraflar, sonra satırlar, sonra kelimeler, sonra karakterler (Aralık 2026 itibarıyla dokümantasyonuna göre). Bölmeden sonra komşu küçük parçalar boyut bütçesine kadar yeniden birleştirilir; böylece çıktı, bütçeye yakın ve sınırları boyutu tutturan en kaba ayırıcıya düşen chunk'lardan oluşan bir dizi olur.
+
+```text
+split(text, separators, budget):
+  if len(text) <= budget: return [text]
+  sep = first separator in separators that occurs in text
+  pieces = text.split(sep)                  # keep sep attached to pieces
+  out = []
+  for p in pieces:
+    if len(p) > budget: out += split(p, separators after sep, budget)
+    else: out.append(p)
+  return merge_adjacent(out, budget, overlap)   # greedily pack up to budget
+```
+
+Algoritma düz metin için iyi bir varsayılandır; çünkü zayıf ama gerçek bir yapısal ön bilgiyi kodlar: paragraf sonları çoğu zaman fikirleri ayırır, satır sonları çoğu zaman liste maddelerini ayırır ve kelimeler arasından kesmek bir kelimenin içinden kesmekten iyidir. Yine de parser'ın bildiği her şeye kördür. Bir başlık onun için yalnızca kısa bir satırdır; bu yüzden recursive splitter bir bölümün son paragrafını ve sonraki bölümün ilk paragrafını rahatlıkla tek bir chunk'a paketler. Markdown olarak render edilmiş bir tablo bir satırlar bloğudur; bu yüzden satırlar arasından kesilir ve başlık satırı ilk chunk'ta kalır. Kod (sınıf, fonksiyon ve blok sınırları) ve Markdown (başlık seviyeleri) için ayırıcı listeleri aynı kütüphanelerde vardır ve yardımcı olur; ama parse edilmiş bir doküman modelinin açıkça belirttiği yapıyı karakterlerden çıkarmaya çalışırlar.
+
+Smith ve Troynikov'un Chroma değerlendirmesi (*Evaluating Chunking Strategies for Retrieval*, Chroma teknik raporu, Temmuz 2024), chunking'i doğrudan ölçen az sayıdaki kamuya açık karşılaştırmadan biridir: beş corpus üzerinde token düzeyinde recall, precision ve IoU (intersection over union; getirilen token'ların ilgili olanlarının, getirilen ve ilgili token'ların birleşimine oranı) ölçer. `text-embedding-3-large` ve getirilen beş chunk ile overlap'siz 200 token'lık recursive splitter %88,1 recall ve 6,9 IoU'ya ulaşırken, raporun OpenAI varsayılanı kabul ettiği 800 token ve 400 overlap'li token splitter %87,9 recall ve 1,4 IoU'ya ulaştı. Recall neredeyse hiç değişmedi; getirilen token'ların ilgili olan payı yaklaşık beş kat düştü ve metrik gereksiz token'ları cezalandırdığı için overlap IoU'yu düşürdü. Rapor, stratejiler arasında recall'da %9'a varan farklar buldu. Bunlar tek bir şirketin kendi sentetik sorguları üzerindeki sonuçlarıdır; benimsenecek bir sıralama değil, ölçmek için bir sebeptir.
+
+### Semantik Chunking
+
+Semantik chunking, sınırları embedding'lerle ölçülen konu değişimlerine yerleştirir. Greg Kamradt'ın açık kaynak notebook'uyla yaygınlaşan ve LangChain, LlamaIndex ile yönetilen servislerde gerçeklenen olağan algoritma dört adımda çalışır. Metni cümlelere böl. Kısa bir cümlenin bağlamı içinde değerlendirilmesi için her cümleyi komşularından oluşan bir tamponla birlikte embed et; Amazon Bedrock Knowledge Bases, tampon boyutu 1 olduğunda önceki, mevcut ve sonraki cümlenin birleştirildiğini dokümante eder (Aralık 2026 itibarıyla chunking rehberine göre). Ardışık her pencere embedding çifti arasındaki kosinüs mesafesini hesapla. Mesafenin dokümandaki tüm mesafelerin bir yüzdeliğini aştığı her yere bir sınır koy; böylece 95. yüzdelik eşiği en büyük %5'lik konu sıçramalarından böler; daha yüksek bir eşik daha az ve daha büyük chunk üretir. Ardından bir azami boyut uygulanır; aşırı büyük bir segmentin içinde cümle paketlemeye geri dönülür.
+
+Mekanizmanın production'da önemli üç özelliği vardır. Maliyeti chunk sayısıyla değil cümle sayısıyla ölçeklenir: sınırları seçmek için her cümle penceresi bir kez embed edilir, ortaya çıkan chunk'lar da index için yeniden embed edilir; Bedrock semantik chunking'in ek foundation model maliyeti doğurduğunu belirtir. Sınırları embedding modeline bağlıdır; dolayısıyla modeli değiştirmek sınırları kaydırır, chunk kimliklerini değiştirir ve bir model değişikliğini tam bir yeniden chunking'e dönüştürür. Ve yüzdelik eşik her dokümana göreceli olduğundan, her doküman bir de yirmi de konu içerse kabaca aynı oranda segmente bölünür.
+
+Gerçek dokümanlarda semantik chunking lehine kanıt zayıftır. Qu, Tu ve Bao (*Is Semantic Chunking Worth the Computational Cost?*, Findings of NAACL 2025), sabit boyutlu, kırılma noktası tabanlı semantik ve kümeleme tabanlı semantik chunker'ları doküman retrieval'ı, kanıt retrieval'ı ve cevap üretimi üzerinde karşılaştırdı. Semantik chunking yalnızca, kısa ve birbiriyle ilgisiz metinlerin uç uca eklenmesiyle kurulmuş yapay dokümanlarda, yani konu geçişlerinin keskin olduğu yerde, açıkça kazandı; orijinal dokümanlarda sabit boyutlu chunking doküman retrieval'ında eşit ya da daha iyiydi, kanıt retrieval'ında beş veri setinin üçünde küçük farklarla en iyisiydi ve cevap üretiminde berabere kaldı. Yazarlar hesaplama maliyetinin tutarlı kazanımlarla haklı çıkmadığı sonucuna vardı. Chroma raporu, kendi kümeleme tabanlı semantik chunker'ının 200 token'da en iyi precision ve IoU'ya sahip olduğunu, varsayılan ayarlarıyla Kamradt tarzı chunker'ın ise %83,6 recall ile düz recursive splitter'ın altında kaldığını buldu. Bu sayfanın tutumu şudur: semantik sınırlar açık bir yapısı olmayan ve gerçekten konu değiştiren metinlerde, yani toplantı transkriptlerinde, sohbet loglarında ve uzun biçimsiz dışa aktarımlarda işe yarar; bir parser'ın yapıyı görebildiği yerde ise yapının zayıf bir ikamesidir.
+
+### Yapıya Duyarlı Chunking
+
+Yapıya duyarlı bir chunker, [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) sayfasındaki kanonik doküman modelini, yani bölüm yolları olan, tipli elemanlardan oluşan sıralı listeyi okur ve parser'ın bilgisini karakterlerden yeniden türetmek yerine doğrudan kullanır. Kuralları eleman tipleri ve bölüm sınırları üzerinedir. Yeni bir bölüm yeni bir chunk başlatır. Aynı bölümün ardışık paragrafları, liste maddeleri ve alt yazıları bütçeye kadar birlikte paketlenir. Bir tablo hiçbir zaman düzyazıyla birleştirilmez; kendi chunk'ı olur. Bütçeden büyük bir tablo satırlardan bölünür ve başlık satırı her parçada tekrarlanır; böylece her parça hâlâ bir sayının hangi sütuna ait olduğunu söyler. Kod blokları, formüller ve şekil açıklamaları bütçe izin verdiği ölçüde bütün tutulur. Her chunk kendi bölüm yolunu ("Schedule B > Fees > Early repayment") taşır; bu yol embed edilen metnin başına eklenir ve metadata olarak saklanır.
+
+```mermaid
+flowchart TD
+    E["Next element from document model"] --> T{"Element type?"}
+    T -->|"table"| TB{"Table fits budget?"}
+    TB -->|"yes"| TC["Emit table as own chunk"]
+    TB -->|"no"| TR["Split by rows, repeat header row"]
+    T -->|"heading"| H["Close current chunk, update section path"]
+    T -->|"paragraph, list, caption"| S{"Same section as current chunk?"}
+    S -->|"no"| H2["Close current chunk, open new one"]
+    S -->|"yes"| F{"Fits remaining budget?"}
+    F -->|"yes"| ADD["Append to current chunk"]
+    F -->|"no, element alone too large"| REC["Recursive split inside element"]
+    F -->|"no"| H2
+    H2 --> ADD
+```
+*Yapıya duyarlı paketleme. Sınırlar parser'ın eleman tiplerinden ve bölüm yollarından gelir; recursive bölme yalnızca aşırı büyük bir elemanın içinde bir geri dönüş yolu olarak kalır.*
+
+Akış, stratejinin neden parse kalitesine bağlı olduğunu ve bu bağımlılığın neden kabul edilebilir olduğunu gösterir. Çizdiği her sınır, dokümanın yazarının çizdiği bir sınırdır: bir başlık, bir tablonun kenarı, bir listenin sonu. Parse doğru olduğunda bu sınırlar, hiçbir model maliyeti olmadan ve tam determinizmle, çıkarımla bulunan her sınırdan iyidir. Parse yanlış olduğunda, örneğin bir layout modeli bir başlığı kaçırdığında, chunker daha büyük bölümün içinde recursive paketlemeye geriler; bu zaten aksi halde kullanacağı varsayılandır. Tek satırlık bir bölüm gibi asgari boyutun altındaki küçük elemanlar tek başına üretilmez, aynı üst bölümün bir sonraki chunk'ına ileri doğru birleştirilir; çünkü pek çok sorguya yüksek benzerlik gösteren küçük bir chunk, esaslı chunk'ları dışarı iter.
+
+Gerçek sistemler aynı kuralları farklı ayrıntı düzeyleriyle uygular. Unstructured'ın `by_title` stratejisi bölüm sınırlarını korur, bir `Table` elemanını hiçbir zaman başka bir elemanla birleştirmez, aşırı büyük bir tabloyu `TableChunk` elemanlarına böler, kesin bir `max_characters` sınırı (varsayılan 500) ve esnek bir `new_after_n_chars` sınırı uygular ve küçük bölümleri `combine_text_under_n_chars` ile birleştirir (Aralık 2026 itibarıyla dokümantasyonuna göre). Bedrock Knowledge Bases, gelişmiş parsing'iyle işlenen içerik için chunker'larının sayfalar ya da bölümler gibi mantıksal sınırlara uyduğunu ve içeriği bu sınırların ötesinde birleştirmediğini belirtir. LangChain ve LlamaIndex'teki Markdown ve HTML başlık splitter'ları aynı davranışa başlık markup'ından yaklaşır; bu yaklaşım markup ile doğan kaynaklarda çalışır, başlıkları yalnızca yazı boyutu olarak var olan PDF'lerde başarısız olur.
+
+| Strateji | Sınır sinyali | Ingestion maliyeti | Deterministik | Ana hata | Ne zaman tercih edilir |
+|---|---|---|---|---|---|
+| Sabit boyutlu pencereler | Token ya da karakter sayısı | İhmal edilebilir | Evet | Cümle ve satır ortasından kesme; overlap kopyaları | Tekdüze yapısız metin, baseline'lar, hızlı prototipler |
+| Recursive ayırıcılar | Paragraf, satır, kelime sonları | İhmal edilebilir | Evet | Bölümler arasında paketleme; tabloları satır aralarından kesme | Güvenilir bir parse'tan geçmeyen düz metin ve Markdown |
+| Semantik | Cümle pencereleri arasındaki embedding mesafesi | Cümle penceresi başına bir embedding, artı chunk embedding'leri | Yalnızca sabitlenmiş bir embedding modeli için | Sınırlar modelle birlikte kayar; düzensiz boyutlar; yapılı dokümanlarda zayıf kanıt | Gerçek konu geçişleri olan transkriptler, sohbetler, uzun biçimsiz metin |
+| Yapıya duyarlı | Parser'dan gelen eleman tipleri ve bölüm yolları | Parsing'in ötesinde ihmal edilebilir | Evet, parse sürümü başına | Parse hatalarını devralır; aşırı büyük bölümler geri dönüş yolu gerektirir | Kanonik doküman modeli olan her corpus: politikalar, sözleşmeler, kılavuzlar, raporlar |
+
+## Eşleştirilen ile Okunanı Ayırmak
+
+Hassasiyet ile yeterlilik arasındaki trade-off yalnızca embed edilen birim ile okunan birim aynı olduğunda bağlayıcıdır. Dört teknik bu bağı farklı yollardan koparır: eşleştirdiklerinden daha fazla metin döndürürler, eşleştirilen şeye bağlam eklerler ya da vektörün neyi temsil ettiğini değiştirirler.
+
+### Hiyerarşik ve Parent-Child Retrieval
+
+Hiyerarşik chunking iki seviye saklar. Birkaç yüz token ya da daha küçük child chunk'lar embed edilir ve indexlenir. Her child kendi parent'ını, yani bölümün tamamı ya da çevresindeki yaklaşık bin token'lık bir pencere gibi daha büyük bir birimi kaydeder; parent saklanır ama embed edilmez. Sorgu anında retriever child'ları eşleştirir, context derleyici de eşleşen her child'ı parent'ıyla değiştirir ve aynı parent'ı paylaşan child'ları tekilleştirir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Q as Orchestrator
+    participant V as Child index
+    participant P as Parent store
+    participant R as Reranker
+    participant L as LLM
+    Q->>V: query vector, top 20 children
+    V-->>Q: 20 child ids with parent ids and scores
+    Q->>R: rerank 20 children against query
+    R-->>Q: top 8 children
+    Q->>Q: group by parent id, keep best child score per parent
+    Q->>P: fetch 4 distinct parents
+    P-->>Q: parent texts with spans and section paths
+    Q->>L: 4 parents, question, citation aliases
+    Note over Q,L: Citations resolve to parent spans, the highlighted child marks the matched sentence
+```
+*Sorgu anında parent-child retrieval. Eşleştirme ve reranking child'lar üzerinde çalışır (adım 1-4); generator parent'ları okur (adım 6-8).*
+
+3. ile 6. adımlar arasındaki sıra, gerçeklemelerin çoğunun yanlış yaptığı tasarım tercihidir. 3. adımdaki gibi child'ları rerank etmek, reranker'ın girdisini kısa ve skorlarını keskin tutar; bunun yerine parent'ları rerank etmek, reranker'a uzun ve karışık pasajları skorlatır ve child'ların önlemek için kurulduğu seyrelmeyi geri getirir. 5. adımdaki parent'a göre gruplama sekiz eşleşmeyi dört okumaya çevirir ve k'nin anlamını değiştirir: sekiz sonuç isteyen bir talep, istenenden daha az pasaj döndürebilir; Bedrock bunu hiyerarşik stratejisi için dokümante eder. Bedrock'un gerçeklemesi child chunk'ları getirir ve onları parent'larıyla değiştirir; ayrıca depo olarak bir S3 vector bucket kullanıldığında hiyerarşik chunking'in önerilmediği uyarısını yapar, çünkü toplamda 8.000 token'ı aşan parent ve child boyutları metadata boyut sınırlarını aşabilir (Aralık 2026 itibarıyla dokümantasyonuna göre). Bir varyant olan sentence-window retrieval, tek tek cümleleri embed eder ve her eşleşmeyi yapısal bir parent'a değil, sabit sayıda komşuya genişletir.
+
+Maliyet index'ten context'e kayar: child'lar vektör sayısını, parent'lar sorgu başına token sayısını katlar. Aşağıdaki hesaplı örnek ikisini de fiyatlandırır.
+
+### Her Chunk'a Bağlam Eklemek
+
+"the Company may terminate with 30 days' notice" diyen bir chunk, şirketin adını anan bir sorguyla zayıf eşleşir; çünkü ad girişte geçer. Bağlam eklemenin iki biçimi bunu sınırları değiştirmeden düzeltir. Deterministik biçim, doküman başlığını ve bölüm yolunu embed edilen metnin başına ekler ve ek token'lar dışında hiçbir maliyeti yoktur. Anthropic'in Eylül 2024'te Contextual Retrieval adıyla yayımladığı üretilmiş biçim ise bir dil modelinden, dokümanın tamamı verildiğinde her chunk için kısa bir bağlam cümlesi yazmasını ister; mekaniği, maliyeti ve raporlanan kazanımları zenginleştirme aşamasına aittir ve [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) sayfasında ele alınır. Chunking'in sahip olduğu şey işlemlerin sırasıdır: önek, sınırlar ve boyut sabitlendikten sonra eklenir, embedding bütçesinden düşülür, ayrı bir türetilmiş alan olarak saklanır ve yalnızca chunk'ın kendi kaynak metnine atıf yapılır.
+
+### Late Chunking
+
+Late chunking, her chunk vektörünün neyi temsil ettiğini değiştirir. Her chunk'ı ayrı ayrı embed etmek yerine, uzun context'li bir embedding modeli dokümanın tamamını ya da büyük bir penceresini bir kez kodlar ve token başına bağlamsallaştırılmış bir vektör üretir; chunk vektörleri ardından her chunk'ın aralığındaki token vektörlerinin ortalaması alınarak (mean pooling) elde edilir. Her chunk vektörü attention aracılığıyla dokümanın tamamını görmüştür; böylece "it may terminate" ifadesindeki zamir, "it"in neye işaret ettiğine dair bilgi taşır. Jina AI'dan Günther ve arkadaşları (*Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models*, arXiv 2409.04701, 2024, 2025'te revize edildi), test ettikleri modeller genelinde, 8.192 token'lık bir context ile, ortalama BEIR nDCG@10 değerinin sabit 256 token'lık chunk'lar için 52,2'den 54,0'a, beş cümlelik chunk'lar için 52,4'ten 54,3'e çıktığını raporladı; context'ten uzun dokümanlar birbiriyle örtüşen makro chunk'lar halinde işlenir. Ayrıca yöntemin, çevredeki metnin hedefle ilgisiz olduğu durumlarda az ya da hiç yardımcı olmadığını raporladılar.
+
+Late chunking sınır seçiminin yerini almaz: yine sınırlara ihtiyaç duyar ve onları çizmek için yukarıdaki dört aileden herhangi birini kullanır. Kısıtı mimaridir. Embedding modelinin token düzeyindeki çıktılarına erişim gerektirir; self-hosted bir model bunu sağlar, girdi başına tek bir havuzlanmış vektör döndüren bir embedding API'si ise provider late chunking'i bir özellik olarak sunmadıkça sağlamaz. Ayrıca chunk vektörlerini dokümanın tamamına bağlar; dolayısıyla tek bir paragrafı düzenlemek aynı penceredeki her chunk'ın vektörünü değiştirir ve bu da artımlı yeniden indexlemeyi büyütür.
+
+### Retrieval Birimi Olarak Önermeler
+
+Önerme (proposition) indexleme, bir pasajı her biri tek bir olguyu, gönderimleri çözülmüş halde ifade eden atomik ve kendi başına anlamlı cümlelere yeniden yazar ve bu cümleleri indexler. Chen ve arkadaşları (*Dense X Retrieval: What Retrieval Granularity Should We Use?*, EMNLP 2024), önermeleri indexlemenin dense retrieval için pasaj düzeyinde indexlemeden daha iyi sonuç verdiğini ve sabit bir token bütçesi altında sonraki soru cevaplamayı iyileştirdiğini raporladı. Bedeli, corpus'un her pasajı üzerinde bir dil modeli çağrısıdır ve her corpus değişikliğinde tekrarlanır; indexlenen metin de kaynak metin değil model çıktısıdır: bir önerme geldiği pasajı yanlış ifade edebilir. Bu yüzden her önerme kaynak aralığına bir işaretçi tutmalı, generator kaynağı okumalı ve atıflar kaynağa çözülmelidir; bu, üretilmiş her zenginleştirme alanı için geçerli olan kuralın aynısıdır.
+
+### Hesaplı Örnek: Bir Chunking Tercihinin Aylık Maliyeti
+
+Örnek olarak, ortalaması 7.500 token olan 40.000 dokümandan, toplamda 300 milyon token'dan oluşan, ayda 2 milyon sorguya sorgu başına sekiz sonuçla hizmet veren bir politika ve sözleşme corpus'u varsayın. Milyon token başına 0,02 dolarlık bir embedding fiyatı (OpenAI'ın model sayfasının Aralık 2026 itibarıyla `text-embedding-3-small` için gösterdiği liste fiyatı), 1.536 boyutlu float32 vektörler (her biri 6.144 byte) ve milyon girdi token'ı başına 3 dolarlık varsayımsal bir generator fiyatı kabul edin. Üç yapılandırmayı karşılaştırın.
+
+400 overlap'li 800 token'lık sabit pencerelerin adımı 400'dür; dolayısıyla corpus 300 milyon / 400 = 750.000 chunk üretir ve 750.000 x 800 = 600 milyon token embed edilir: 12 dolar ve 750.000 x 6.144 byte, yaklaşık 4,6 GB ham vektör. Sekiz sonuç her prompt'a 6.400 token koyar; bu da ayda 2.000.000 x 6.400 = 12,8 milyar girdi token'ı, yani 38.400 dolar eder.
+
+Overlap'siz, ortalama 400 token'lık yapıya duyarlı chunk'lar da 750.000 chunk üretir, ama yalnızca 300 milyon token embed eder: 6 dolar ve aynı 4,6 GB. Sekiz sonuç 3.200 token'dır; ayda 6,4 milyar token, 19.200 dolar.
+
+200 token'lık child'lar ve 1.200 token'lık parent'larla hiyerarşik chunking 1,5 milyon child embed eder: yine 300 milyon token, 6 dolar, yaklaşık 9,2 GB vektör. Burada varsayıldığı gibi en iyi sekiz child ortalama dört ayrı parent'a düşerse her prompt 4.800 token taşır: ayda 9,6 milyar token, 28.800 dolar.
+
+```mermaid
+xychart-beta
+    title "Illustrative monthly generator input cost by chunking design, USD"
+    x-axis ["Fixed 800 with 400 overlap", "Structure-aware 400", "Children 200, parents 1200"]
+    y-axis "USD per month" 0 --> 40000
+    bar [38400, 19200, 28800]
+```
+*Yukarıdaki örnek fiyatlarla, aynı corpus ve trafik için üç chunking tasarımı altında sorgu anındaki context maliyeti. Her tasarımın bir kerelik embedding maliyeti 6 ile 12 dolar arasındadır.*
+
+Bu aritmetik, chunking'in bir indexleme meselesi olduğu sezgisini tersine çevirir. Corpus'un tamamını embed etmek birkaç yüz sorgunun context'inden daha ucuzdur; chunking'in para harcadığı yer, döndürülen şeyin boyutunun trafikle çarpımıdır ve [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) bunu genelleştirir. Overlap embedding faturasını ikiye katlar, bu ihmal edilebilir; komşular birlikte getirildiğinde sorgu başına context'i de kabaca ikiye katlar, bu ihmal edilebilir değildir. Semantik chunking farklı bir maliyet ekler: cümle başına varsayılan 25 token ile corpus'ta 12 milyon cümle vardır ve üç cümlelik pencereler, sınırları yerleştirmek için 900 milyon token embed eder. Bu, varsayılan fiyatla 18 dolardır; ama aynı zamanda her yeniden chunking'de embedding servisinin rate limit'lerinden geçen 900 milyon token demektir ve bu da saatlerce pipeline süresine dönüşür. Üç yapılandırma arasındaki karar yalnızca bu maliyetlerle verilmez: daha ucuz olanın golden sorulardaki recall'ı koruyup korumadığıyla verilir ve bunu bir sonraki bölüm ölçer.
+
+## Chunking Kalitesini Ölçmek ve Chunker'ı Yapılandırmak
+
+Chunking üç düzeyde ölçülür ve belirleyici olan yalnızca sonuncusudur.
+
+Birinci düzey sorgu gerektirmez. Soruları kanıt aralıklarıyla etiketlenmiş bir golden set üzerinde sınır kesme oranı (boundary-cut rate), hiçbir tek chunk'ın tamamen içermediği kanıt aralıklarının payıdır. Chunk sözleşmesinin ilk özelliğinin doğrudan bir ölçüsüdür; aday bir yapılandırma için hiçbir şey embed etmeden dakikalar içinde hesaplanabilir ve başlıkları kaldıran bir parser değişikliği gibi regresyonları yakalar. Yanında boyut dağılımı (yararlı asgari boyutun altındaki chunk'ların payı ve zorunlu bölmelere işaret eden, azami boyuta ulaşan chunk'ların payı), bölüm yolu olmayan chunk'ların payı ve overlap'in getirdiği kopya metin oranı izlenir.
+
+İkinci düzey retrieval'dır: golden sorularda k'de recall; doküman tipine ve kanıt tipine (düzyazı, tablo, liste) göre ayrı ayrı ölçülür, çünkü düzyazıyı iyileştirip tabloları bozan bir strateji düz bir ortalama gösterir. Chroma raporu tarzındaki token düzeyindeki metrikler bir precision görünümü ekler: döndürülen token'ların ilgili olan payı, yani context maliyetini belirleyen büyüklük. Metrik tanımları [Metrik Tasarımı](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasını izler; golden set de, yeniden chunking'den sağ çıkabilmesi için kanıt aralıklarını chunk kimlikleri olarak değil kaynak karakter aralıkları olarak kaydetmelidir; [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) bunu şart koşar.
+
+Üçüncü düzey uçtan uca ölçümdür: reranking ve generator dahil tam pipeline ile, production'ın kullanacağı context bütçesinde cevap doğruluğu ve sadakati (faithfulness). 20'de recall'ı artırıp 8'de cevap kalitesini düşüren bir chunking değişikliği, örneğin reranker artık daha uzun karışık pasajlar gördüğü için, bir regresyondur.
+
+:::tip[Sınır kesme oranını herhangi bir embedding çalıştırmasından önce hesaplayın]
+Çoğu chunking deneyi bir corpus'u yeniden embed ederek başlar. Bunun yerine aday chunker'ı golden set'in arkasındaki dokümanlar üzerinde çalıştırarak ve her yapılandırmanın kaç kanıt aralığını kestiğini sayarak başlayın. Aralıkların %30'unu kesen bir yapılandırma recall'da kazanamaz ve bu kontrol hiçbir model çağrısına mal olmaz. Pahalı retrieval değerlendirmesini yalnızca bu kontrolü geçen yapılandırmalar için çalıştırın.
+:::
+
+Bir production corpus'unu yeniden chunk'lamak, ardından bir index geçişi gelen bir batch işidir. İş kanonik doküman modellerini okur, asla yeniden parse etmez; yeni bir chunker sürümü altında yeni bir chunk kümesi ve yeni bir index yazar ve bir worker hatasından sonra tamamlanmış dokümanları yeniden yapmadan kaldığı yerden devam etmelidir; bu kaygılar [Checkpointing ve Hata Toleransı](https://gorkemsari.github.io/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfasında ele alınır. Trafik yeni index'e bir alias geçişiyle taşınır ve eski index geri dönüş için tutulur; bu, [Mavi/Yeşil Dağıtım](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/blue-green-deployment/) sayfasında anlatılan desendir. Chunk kümesi değiştiği için eski chunk kimliklerine yapılan her kalıcı referans, yani kaydedilmiş cevaplardaki atıflar, cache'lenmiş sonuçlar ve chunk'a göre anahtarlanmış değerlendirme etiketleri, chunk ID'leri yerine kaynak aralıkları üzerinden çözülmelidir.
+
+Önemli olan yapılandırma küçüktür ve chunker ile birlikte sürümlenmelidir; böylece her chunk onu üreten kuralları kaydeder.
+
+```yaml
+# Illustrative chunker policy; keys are this platform's, not a product's
+chunker_version: chunk-3.1.0
+unit: tokens
+tokenizer: embedding-model           # budgets in the embedding model's tokens
+strategy: structure_aware
+fallback: recursive                  # inside elements larger than the budget
+target_tokens: 400
+max_tokens: 600                      # hard ceiling, well under the model limit
+min_tokens: 60                       # smaller pieces merge forward in-section
+overlap_tokens: 0                    # structure boundaries replace overlap
+tables: { own_chunk: true, split_by: rows, repeat_header: true }
+context_prefix: [doc_title, section_path]
+hierarchy: { parent: section, parent_max_tokens: 1500 }
+chunk_id: sha256(doc_id, doc_version, chunker_version, char_start, char_end)
+```
+
+Her parametrenin bir etki yönü vardır. `target_tokens` değerini artırmak sınır kesme oranını düşürür ve sorgu başına token'ı artırır; düşürmek vektör sayısını ve eşleştirme hassasiyetini artırır. `max_tokens`, önek dahil embedding girdisini sınırlı tutmak için vardır ve hiçbir chunk kırpılmasın diye model sınırının epey altında durmalıdır. `min_tokens`, hata bölümünde anlatılan parça selini kontrol eder. Sınırlar yapıyı izlediği için overlap burada sıfırdır; yapısız metin üzerindeki sabit ya da recursive pencerelerde ise, bölünme olasılığı formülünün değerini gösterdiği yerde, tipik olarak pencerenin %10 ile %20'si kadar tutulmaya değer. Chunk kimliği rastgele üretilmez, içerik konumundan ve sürümlerden türetilir; böylece chunker'ı değişmemiş bir doküman üzerinde yeniden çalıştırmak aynı kimlikleri verir. Türetilmiş ve rastgele kimlikler arasındaki genel trade-off'lar [Dağıtık ID Üretimi](https://gorkemsari.github.io/distributed-systems/tr/foundations/time-and-ordering/distributed-id-generation/) sayfasında ele alınır; burada önemli olan özellik sıralama değil, yeniden üretilebilirliktir.
+
+Chunking ayrıca kolayca gözden kaçan bir güvenlik yükümlülüğü taşır. Bir chunk, içerdiği elemanların erişim kontrolünü devralır ve izinlerine bakmadan elemanları paketleyen bir chunker, farklı kitlelere yönelik içeriği tek bir getirilebilir birimde birleştirebilir.
+
+:::danger[Bir chunk asla farklı erişim haklarına sahip elemanlara yayılmamalıdır]
+Dokümanlar kimin okuyabileceği konusunda her zaman tekdüze değildir: kısıtlı bir bölümü olan paylaşılmış bir sayfa, gizli bir eki olan bir sözleşme, gömülü bir yorum dizisi olan bir wiki sayfası, başka bir kaynaktan gelen eki olan bir e-posta. Chunker herkese açık bir paragrafla kısıtlı bir paragrafı tek bir chunk'a paketlerse chunk ya daha geniş izinle etiketlenir ve kısıtlı metni sızdırır ya da daha dar izinle etiketlenir ve herkese açık metni gizler. Elemanlar arasındaki bir erişim kontrolü değişikliğini, bir bölüm değişikliği gibi zorunlu bir sınır olarak ele alın ve bir elemanın izni bilinmiyorsa fail closed davranın; uygulama modeli [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındadır.
+:::
+
+Aynı yan yana gelme, enjekte edilmiş içerik için de geçerlidir: bir saldırganın bir kaynağa yerleştirdiği metin, sınırın onu atadığı chunk'a düşer ve enjekte edilmiş bir talimatı yüksek değerli bir pasajla birleştiren bir chunk, o pasajın sorgularında getirilir. Chunking bunu önleyemez; ama yorumları, alt metinleri ve gizli bölgeleri kendi chunk'larına ayıran yapıya duyarlı sınırlar onları filtrelemeyi ve kaynağını belirlemeyi kolaylaştırır; savunma tasarımı [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasındadır. Silme işlemi açısından, chunk'ın kaynak aralığı, kaldırılan bir pasajdan türetilmiş her chunk'ın, öneğin ve önermenin bulunmasını sağlayan şeydir.
+
+## Hata Modları ve Operasyon
+
+Chunking hataları ingestion aşamasıyla aynı kalıbı paylaşır: pipeline başarılı olur, her chunk düzgün biçimlidir ve hasar retrieval ıskaları, kendinden emin eksik cevaplar ya da artan context maliyeti olarak ortaya çıkar. Ekipleri en çok şaşırtan hata kötü bir strateji değil, iyi bir stratejide sürümlenmemiş bir değişikliktir.
+
+```mermaid
+timeline
+    title Illustrative incident after an unversioned splitter upgrade
+    Day 0 : Text-splitting library upgraded in workers
+          : New version changes sentence detection, boundaries shift
+    Day 0 to 6 : Incremental indexing re-chunks 60k edited documents
+               : New chunk ids generated, old chunks for those documents kept
+    Day 7 : Duplicate-text ratio in top 8 rises on edited documents
+          : Answers cite chunks that no longer match their source
+    Day 8 : Diagnosis traces duplicates to two chunk generations per document
+    Day 9 : Chunker version introduced, old generation deleted by version
+          : Golden-set boundary-cut rate added to release checks
+```
+*Örnek bir olay zaman çizelgesi. Sınırlar chunker sürümü değişmeden kaydı; bu yüzden artımlı indexleme eski chunk'ları yenilerinden ayıramadı ve ikisini de tuttu.*
+
+Olay bir determinizm hatasıdır. Artımlı indexleme, düzenlenmiş bir dokümanın eski chunk'larını kimliğe göre siler; kütüphane yükseltmesi her sınırı kaydırdığında yeni chunk'lar yeni kimlikler aldı, silme adımı yeni şemada silinecek hiçbir şey bulamadı ve düzenlenen her doküman iki kez indexlendi; eski ve yeni chunk kuşakları aynı top-k yerleri için yarıştı. Düzenlenmemiş dokümanlara dokunulmadığı için corpus genelindeki metrikler yalnızca biraz kıpırdadı. Kalıcı düzeltmeler şunlardır: bir sınırı kaydırabilecek her bağımlılık chunker sürümünü artırır; chunk kayıtları bu sürümü taşır, böylece bütün bir kuşak bulunup silinebilir; ve golden set üzerindeki sınır kesme oranı, chunker değişiklikleri için bir sürüm kontrolü olarak çalışır.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Chunk'lara bölünmüş cevap | Kanıt aralığının içine düşen sınır | Eksik cevaplar, kayıp koşullar ya da istisnalar | Golden aralıklarda sınır kesme oranı; uzun cevaplarda faithfulness düşüşü | Yapıya duyarlı sınırlar; kör pencereler için overlap; parent genişletme |
+| Başlığından koparılmış tablo | Satırlara kör bölme | Sayıların yanlış sütuna ya da satıra atfedilmesi | Tablo kanıtlı sorularda recall; başlıksız tablo satırı chunk'ları | Tablolar ayrı chunk; başlık tekrarlanarak satırlardan bölme |
+| Parça seli | Küçük bölümler, başlıklar ya da liste maddelerinin tek başına üretilmesi | Kısa chunk'ların pek çok sorguda top k'ye hâkim olması | Sonuçlarda asgari boyutun altındaki chunk payı | Bölüm içinde ileri birleştirme; asgari boyut |
+| Sessiz kırpma | Chunk artı önekin embedding girdi sınırını aşması | Chunk'ın kuyruğu hiç getirilemez, ama gösterilir ve atıf yapılır | Model sınırına göre chunk başına token sayısı; istemcide kırpma sayacı | Embedding token'larıyla ölçülen, sınırın altında kesin tavan |
+| Bölümler arası birleştirme | Başlıkları yok sayan paketleme | Maddenin yanlış bölüme ya da tarafa atfedilmesi | Birden fazla bölüm yoluna yayılan chunk'lar | Bölüm değişikliği zorunlu sınır |
+| Overlap kopyaları | Yüksek k ile büyük overlap | Neredeyse aynı komşu chunk'ların top k'yi doldurması; context maliyetinin artması | Derlenmiş context'te kopya metin oranı | Daha düşük overlap; derlemeden önce komşu sonuçları tekilleştirme |
+| Sınır kayması | Kütüphane, tokenizer ya da embedding modeli değişikliği | Kopya chunk kuşakları; bayat atıflar | Önceki çalıştırmaya göre doküman başına chunk sayısı; doküman başına kuşak sayısı | Chunker'ı sürümleme; kimlikleri sürümlerden ve aralıklardan türetme |
+| Dile göre çarpık bütçeler | Çok dilli corpus'ta karakter bütçeleri | Bazı dillerde daha büyük chunk ve maliyet, diğerlerinde kırpma | Dil başına token dağılımı | Embedding tokenizer'ında token bütçeleri |
+| İzin karışması | Farklı ACL'li elemanları paketleme | Kısıtlı metnin daha geniş bir kitleye görünmesi | Elemanları farklı ACL taşıyan chunk'lar | ACL değişikliği zorunlu sınır; fail closed |
+
+İki alışkanlık bunların çoğunu erkenden yakalar. Önceki çalıştırmadan doküman başına chunk istatistiklerini (chunk sayısı, boyut yüzdelikleri, tablolar, bölüm yolları) saklayın ve her çalıştırmayı onlarla karşılaştırın; gerçek bir düzenleme bir dokümanın istatistiklerini biraz değiştirir, bir chunker regresyonu ise pek çok dokümanın istatistiklerini aynı yönde değiştirir. Ve her chunking metriğini doküman tipine ve kaynağa göre raporlayın; çünkü chunking hataları yapının alışılmadık olduğu yerlerde yoğunlaşır: taranmış tablolar, slayt sunumları ve parser'ın başlıklarını kaçırdığı dokümanlar.
+
+Kanonik doküman modeli varsa ve chunk'lar sürümlenmişse kurtarma ucuzdur: saklanan parse'lardan yeniden chunk'la, index'in etkilenen kısmını yeniden kur ve geçiş yap. İki durumda pahalıdır. Parse'lar saklanmadıysa yeniden chunking, ingestion'ın en pahalı aşaması olan yeniden parse etmek demektir. Yeni chunking corpus'un tamamı için yeni embedding'leri de zorunlu kılıyorsa maliyet, [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında hesaplanan maliyettir ve buna [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında anlatılan index yeniden kurulumu eklenir.
+
+## Chunking Stratejisi Seçmek
+
+Seçim corpus'u izler ve çoğunu üç soru belirler: parse yapıyı ortaya koyuyor mu, tipik soruları cevaplayan pasajlar ne kadar uzun ve bütçe sorgu başına ne kadar context'e izin veriyor.
+
+Kanonik bir doküman modeli üreten bir parser'dan geçen her corpus için, yani politikalar, sözleşmeler, kılavuzlar, raporlar ve dokümantasyon için, varsayılan olarak recursive geri dönüşlü yapıya duyarlı chunking kullanın. Bütçeyi embedding modelinin token'larıyla belirleyin, chunk başına birkaç yüz token civarında başlayın, başlığı ve bölüm yolunu ekleyin, tabloları bütün tutun ya da başlıklarıyla satırlardan bölün ve overlap kullanmayın. Bir kaynak için parse'ın güvenilmez olduğu biliniyorsa bunu kullanmayın; önce parse'ı düzeltin, çünkü yapıya duyarlı chunking parse hatalarını sınır hatalarına dönüştürür.
+
+Hiçbir layout parser'ından geçmeyen düz metin ve Markdown için ölçülü bir overlap ile recursive bölme kullanın; sabit pencereleri yalnızca bir baseline olarak ya da daha iyisi olmayan tekdüze metin için kullanın. Yönetilen bir ürünün 800/400 varsayılanını ölçmeden kullanmayın: yukarıdaki örnek rakamlarla sorgu başına context'i ikiye katlar ve sınır kesme oranı, yapılı içerikte bu kazanımın gereksiz olduğunu gösterebilir.
+
+Konuları gerçekten değişen transkriptler, sohbet logları ve uzun biçimsiz metinler için, sabitlenmiş bir embedding modeli ve bir azami boyutla semantik chunking kullanın. Başlıkları olan dokümanlarda kullanmayın; yayımlanmış kanıtlar burada sabit boyutlu chunking'e göre çok daha yüksek bir maliyetle tutarlı bir kazanım göstermiyor. Embedding modelinin yakında değişmesi bekleniyorsa da kullanmayın; çünkü her değişiklik her sınırı kaydırır.
+
+Cevaplar, hassas bir eşleştirme biriminin sağladığından daha fazla bağlam gerektirdiğinde, yani prosedürler, istisnalı maddeler ve çok paragraflı açıklamalar söz konusu olduğunda ve context bütçesi parent'ların bedelini ödeyebildiğinde parent-child retrieval kullanın. Parent'ları değil child'ları rerank edin. Generator'ın context'i zaten bağlayıcı kısıt olduğunda ya da sorular tek bir küçük chunk'ın cevapladığı kısa olgu sorguları olduğunda kullanmayın.
+
+Üretilmiş bağlam öneklerini, late chunking'i ya da önerme indexlemeyi ancak deterministik seçenekler yerine oturduktan ve ölçülmüş bir recall kazanımı maliyetlerini haklı çıkardıktan sonra kullanın: önekler için chunk başına model çağrıları, late chunking için self-hosted uzun context'li bir embedding modeli, önermeler için corpus'un tamamının bir model tarafından yeniden yazılması. Hiçbiri kötü bir sınırı ya da kötü bir parse'ı onarmaz.
+
+Kaynak birimler zaten küçük ve kendi başına anlamlı olduğunda, yani SSS maddeleri, destek ticket'ları, ürün kayıtları ya da sözlük terimleri söz konusu olduğunda hiç chunking yapmayın; örneğin Bedrock, her dokümanı tek bir chunk olarak ele alan bir no-chunking seçeneği sunar ve dokümante edilmiş bedeli atıflarda sayfa numaralarının kaybolmasıdır. Dokümanların tamamı generator'ın context'ine sığıyorsa ve corpus küçükse soru, retrieval yapılıp yapılmayacağıdır; bunu [Long Context ve Retrieval](/ai-systems-architecture/tr/context-engineering/context-design/long-context-vs-retrieval/) sayfası ele alır.
+
+## İleri Okuma
+
+- Renyi Qu, Ruixuan Tu, and Forrest Bao, *Is Semantic Chunking Worth the Computational Cost?*, Findings of NAACL, 2025.
+- Brandon Smith and Anton Troynikov, *Evaluating Chunking Strategies for Retrieval*, Chroma technical report, 2024.
+- Michael Günther, Isabelle Mohr, Daniel James Williams, Bo Wang, and Han Xiao, *Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models*, arXiv:2409.04701, 2024.
+- Tong Chen, Hongwei Wang, Sihao Chen, Wenhao Yu, Kaixin Ma, Xinran Zhao, Hongming Zhang, and Dong Yu, *Dense X Retrieval: What Retrieval Granularity Should We Use?*, EMNLP, 2024.
+- Anthropic, *Introducing Contextual Retrieval*, Anthropic engineering blog, 2024.
+- Amazon Web Services, *How content chunking works for knowledge bases*, Amazon Bedrock User Guide.
