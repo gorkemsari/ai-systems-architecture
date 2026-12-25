@@ -1,3 +1,260 @@
 ---
 title: Embedding Model Seçimi ve Yeniden Indexleme Maliyeti
+description: Embedding modeli kendi corpus'unuzda nasıl seçilir, bir index'i tek modele ne bağlar ve yeniden embedding'in token, süre ve bellek maliyeti nedir.
+lastUpdated: 2026-12-25
 ---
+
+Embedding modeli bir metin parçasını sabit uzunlukta bir vektöre dönüştürür; böylece anlamca ilişkili metinler bir uzaklık fonksiyonu altında, genellikle cosine similarity altında, birbirine yakın düşer. Bir retrieval sisteminde aynı anda iki iş yapar. Ingestion sırasında corpus'taki her chunk'ı, istek anında da her sorguyu encode eder ve dense retrieval yalnızca iki encoding aynı koordinat sistemine düştüğü için çalışır. Embedding modelinin asıl çıktısı bu ortak koordinat sistemidir. Bir vektör index'i dokümanlar hakkında olguların tutulduğu bir depo değildir; yalnızca onları oraya yerleştiren model için anlamlı olan noktaların kümesidir.
+
+Bundan iki sonuç çıkar ve bu sayfanın konusu bunlardır. Birincisi, embedding modeli dense retrieval'a bir tavan koyar: modelin cevapladığı sorgulardan uzağa yerleştirdiği bir pasaj retrieve edilmez ve aşağı akıştaki hiçbir generator, prompt ya da reranker kendisine hiç ulaşmamış bir pasajı kullanamaz. Dolayısıyla model seçimi bir kalite kararıdır ve leaderboard ortalamasına göre değil, sistemin kendi corpus'u, dilleri ve sorguları üzerinde verilmelidir. İkincisi, bu seçim yapışkandır. İki farklı modelin ürettiği vektörler karşılaştırılamaz; bu yüzden modeli değiştirmek, hatta modelin çağrılma biçimini değiştirmek bile, yeni model tek bir sorguda kullanılmadan önce bütün corpus'u yeniden embed etmeyi ve index'i yeniden kurmayı gerektirir.
+
+Temel trade-off, bugünkü retrieval kalitesi ile sonradan değiştirebilme özgürlüğü arasındadır ve fiyatı corpus boyutuyla ölçülür. Daha büyük, daha yüksek boyutlu, hosted bir model ilk gün recall'u yükseltebilir; ama her kazancın bedeli index'in ömrü boyunca depolama ve bellekle, bir provider'ın model yaşam döngüsüne bağımlılıkla ve corpus ile doğrusal büyüyen bir migration faturasıyla ödenir. Daha küçük ya da self-hosted bir model hem depolaması daha ucuz hem de tamamen sizin kontrolünüzde olabilir; riski ise daha düşük bir kalite tavanıdır. Sayfa önce bir index'i bir modele neyin bağladığını, ardından modelin nasıl seçileceğini, son olarak da bir migration'ın neye mal olduğunu ve retrieval'ı bozmadan nasıl yürütüleceğini anlatır.
+
+## Bir Index'i Tek Bir Embedding Modeline Bağlayan Şey
+
+Bir embedding çağrısı kısa bir pipeline'dır ve her aşaması koordinat sistemine katkıda bulunur. Girdi metni modelin kendi tokenizer'ıyla token'lara ayrılır; bir chunk'ın kaç token tuttuğuna ve modelin girdi sınırının onu nerede keseceğine tokenizer karar verir. Bazı modeller girdide bir mod işareti bekler: `query: ` veya `passage: ` gibi bir talimat öneki ya da doküman ve sorgu encoding'leri arasında seçim yapan bir API parametresi. Transformer encoder her token için bağlamsal bir vektör hesaplar, bir pooling adımı bunları tek bir vektöre indirger (ortalama alarak ya da belirlenmiş bir token'ı alarak) ve isteğe bağlı bir projeksiyon sonucu çıktı boyutuna eşler. Son olarak vektör birim uzunluğa normalize edilebilir ve istenirse daha küçük bir sayısal tipe quantize edilebilir.
+
+```mermaid
+flowchart LR
+    D["Chunk text"] --> DM["Document mode marker"]
+    Q["User query"] --> QM["Query mode marker"]
+    DM --> T["Tokenizer and input limit"]
+    QM --> T
+    T --> ENC["Encoder weights, version pinned"]
+    ENC --> P["Pooling and projection"]
+    P --> DIM["Output dimension"]
+    DIM --> N["Normalization and dtype"]
+    N --> IDX["Vector index, one space id"]
+    N --> SRCH["Query vector"]
+    SRCH --> IDX
+```
+*Doküman yolu ile sorgu yolu, mod işaretinden sonraki her aşamayı paylaşır. Bu ikisi arasında ya da index ile sonraki bir yazıcı arasında farklılaşan her aşama, vektörleri başka bir uzaya taşır.*
+
+Diyagram, "aynı model" ifadesinin bir index'i tanımlamaya neden yetmediğini gösterir. Aynı ağırlıklarla ama farklı mod işaretleriyle, farklı çıktı boyutlarıyla ya da farklı normalizasyonla embed edilmiş iki chunk farklı uzaylardaki noktalardır. Uzunlukları bile aynı olabilir; bu durumda vector store onları şikâyet etmeden kabul eder ve benzerlik skorları düpedüz yanlış olur. Sorgu yolu, modelin eğitildiği tek bilinçli asimetri dışında, yani doküman işareti yerine sorgu işaretinin kullanılması dışında, doküman yolunu birebir tekrar etmelidir.
+
+Asimetrik encoding, sorgular ile pasajlar farklı türde metinler olduğu için vardır. Sorgu kısadır ve bir ihtiyaç olarak ifade edilir; pasaj uzundur ve bir cevap olarak ifade edilir. Sorgu-pasaj çiftleri üzerinde contrastive hedeflerle eğitilen modeller, iki rol işaretlendiğinde retrieval'ı daha iyi öğrenir. İşaret, gerçek sistemlerde farklı biçimler alır. Açık kaynak E5 ailesi düz metin önekleri ister ve model kartı bunların atlanmasının performans düşüşüne yol açtığını belirtir (Kasım 2026 itibarıyla model kartı). Cohere'in Embed v4 modeli, değerleri arasında `search_document` ve `search_query` bulunan bir `input_type` parametresi alır; Bedrock dokümantasyonu corpus'un ilkiyle, sorguların ikincisiyle embed edilmesini söyler (Kasım 2026 itibarıyla). Google'ın `gemini-embedding-001` modeli `RETRIEVAL_DOCUMENT` gibi bir task type alır (Aralık 2026 itibarıyla Vertex AI dokümantasyonu). OpenAI'ın `text-embedding-3` modelleri hiçbir mod parametresi almaz. Bunlardan herhangi ikisi arasındaki bir migration yalnızca ağırlıkları değil, çağrı konvansiyonunu da değiştirir.
+
+### İki Modelin Vektörleri Neden Karıştırılamaz
+
+Her model kendi geometrisini öğrenir. Eğitimdeki hiçbir şey bir modelin 17. boyutunu bir diğerinin 17. boyutuna bağlamaz; aynı mimarinin aynı veri üzerindeki iki eğitim koşusu bile, en iyi ihtimalle, bilinmeyen bir rotasyonla birbirine bağlı uzaylar üretir. A modelinden gelen bir vektör ile B modelinden gelen bir vektör arasındaki cosine similarity bir sayıdır, ama hiçbir şey ölçmez. Bu handbook'ta model değişikliğine dokunan her sayfanın, [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasından [Vendor Lock-in ve Abstraction Katmanı](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) sayfasına kadar, embedding değişikliğini bir konfigürasyon değişikliği olarak değil bir yeniden indexleme projesi olarak ele almasının sebebi budur.
+
+Pratikteki sözleşme bir embedding uzayı kimliğidir (embedding space identity): model tanımlayıcısı ve sürümü, mod konvansiyonu, çıktı boyutu, normalizasyon, sayısal tip, tokenizer sınırı ve kesme davranışı ile çağrıdan önce uygulanan her metin ön işlemesinden (küçük harfe çevirme, enrichment'ın eklediği bağlam önekleri) oluşan bir demet. Her vektör üretildiği kimliği taşır, her index nesli tam olarak bir kimlik beyan eder ve her sorgu, aradığı index'in kimliği altında embed edilir. Bu demeti kaydeden bir sistem uyumsuzluğu bir sorguyla tespit edebilir; kaydetmeyen bir sistem ise onu ancak düşen recall'dan çıkarabilir.
+
+Demetteki iki parametre zararsız görünür ama değildir. Çıktı boyutu birçok hosted modelde seçilebilir: OpenAI'ın `text-embedding-3` modelleri, varsayılanı `small` için 1.536 ve `large` için 3.072 olan bir `dimensions` parametresi kabul eder; Cohere'in Embed v4 modeli ise varsayılanı 1.536 olmak üzere 256, 512, 1.024 veya 1.536 değerlerinde `output_dimension` kabul eder (ikisi de Aralık 2026 itibarıyla). Bu modeller, bilginin çoğunu baştaki koordinatlar taşıyacak şekilde eğitilir; Kusupati ve arkadaşlarının (NeurIPS 2022) çalışmasına atfen Matryoshka representation learning denen bu teknik, kesmeyi mümkün kılan şeydir. Kesilmiş bir vektör artık birim uzunlukta değildir ve OpenAI'ın rehberi elle kısaltılan bir vektörün yeniden normalize edilmesi gerektiğini not eder. Dot product benzerliği altında normalize edilmemiş, kesilmiş bir vektör sıralamayı değiştirir. Diğer parametre kesme davranışıdır: Vertex AI, `autoTruncate` false yapılmadıkça `gemini-embedding-001` modelinin 2.048 token'ı aşan her girdiyi sessizce kestiğini belgeler (Aralık 2026 itibarıyla). 8.192 token sınırlı bir model için ayarlanmış bir chunker daha küçük sınırlı bir modele taşındığında, tam metin hâlâ saklanıp gösterilip atıf yapılırken her uzun chunk'ın kuyruğunu yok sayan vektörler üretir.
+
+:::caution[Yalnızca model adını değil, uzay kimliğinin tamamını sabitleyin]
+Konfigürasyondaki model adı aynı kalsa bile çıktı boyutu, mod parametresi, normalizasyon, sayısal tip veya kesme ayarındaki bir değişiklik index için bir model değişikliğidir. Kimlik demetinin tamamını her index nesliyle birlikte saklayın, her vektörün metadata'sına damgalayın ve kimliği hedeflediği nesille eşleşmeyen yazma ve sorguları reddedin.
+:::
+
+## Modeli Kendi Corpus'unuz Üzerinde Seçmek
+
+Model seçimi public benchmark'larla başlar ve benchmark'ların koşamayacağı bir değerlendirmeyle biter. Massive Text Embedding Benchmark (MTEB, Muennighoff ve arkadaşları, EACL 2023), retrieval, sınıflandırma, kümeleme, reranking ve diğer görev türlerini bir leaderboard'da toplar; çok dilli halefi MMTEB (Enevoldsen ve arkadaşları, ICLR 2025) ise 250'den fazla dilde 500'den fazla kalite kontrolünden geçmiş görevi kapsar. MMTEB'nin kendi bulgusu leaderboard okumaya dair yararlı bir uyarıdır: milyar parametreli dil modelleri üzerine kurulu büyük modeller bazı dil alt kümelerinde ve görev kategorilerinde öne geçer; makaledeki genel olarak en iyi public model ise 560 milyon parametreli `multilingual-e5-large-instruct` modelidir.
+
+Leaderboard ortalamalarının üç özelliği neyi öngörebileceklerini sınırlar. Ortalama görev türlerini karıştırır ve bir retrieval sistemi yalnızca retrieval alt kümesini önemser; bir model ortalamada sınıflandırma ve kümeleme skorlarıyla üst sıralara çıkabilir. Veri setleri public'tir; bu yüzden bazı modeller onlarla örtüşen veriler üzerinde eğitilmiştir ve leaderboard genellemeyi maruz kalmadan tam olarak ayıramaz. Alanlar da geneldir: hukuki sözleşmeler, bankacılık ürün koşulları, kurum içi runbook'lar ve Türkçe müşteri yazışmaları ya çok zayıf temsil edilir ya da hiç edilmez. Hizmet verdiğiniz dillere göre filtrelenmiş leaderboard retrieval skorlarını üç ila beş aday seçmek için kullanın. Kazananı seçmek için kullanmayın.
+
+Kazanan, gerçek sorgular ile onları cevaplayan chunk'ların eşleştirildiği bir golden set üzerinde seçilir; bu set [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında anlatıldığı gibi kurulur ve bakımı yapılır. Her aday için golden set'in arkasındaki corpus'u adayın tam uzay kimliğiyle embed edin, sorguları çalıştırın ve pipeline'ın gerçekte retrieve ettiği k değerinde recall'u ölçün; sıralama önemliyse buna nDCG (normalized discounted cumulative gain) gibi sıraya duyarlı bir metrik ekleyin. Metrik tanımları [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındadır. Karşılaştırmayı dürüst tutan üç kural vardır. Prodüksiyon chunker'ını kullanın, çünkü bir modelin kısa chunk'lardaki üstünlüğü uzun chunk'larda tersine dönebilir; [Chunking Stratejileri](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sınırların tek bir vektörün temsil edebildiği şeyle nasıl etkileştiğini gösterir. Sonuçların ortalamasını almak yerine onları dile ve sorgu türüne göre ayırın, çünkü İngilizcede kazanan bir model Türkçede kaybedebilir ve ortalama bunu gizler. Ve hem tek başına dense kolu hem de lexical arama ve reranking içeren tam pipeline'ı ölçün; çünkü güçlü bir reranker embedding modelleri arasındaki farkları k eşittir 5'te sıkıştırırken, reranker'ın gördüğü aday derinliğinde, yani recall'un gerçekte belirlendiği yerde, büyük farklar bırakabilir. Tam pipeline [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasındadır.
+
+### Retrieval Kalitesinin Ötesindeki Kriterler
+
+Dil kapsamı hem bir kalite hem de bir maliyet kriteridir. Çoğunlukla İngilizce üzerinde eğitilmiş bir tokenizer, eklemeli yapısıyla Türkçeyi kelime başına daha fazla token'a böler; böylece aynı corpus'u embed etmek daha pahalıya gelir, girdi sınırına daha erken ulaşılır ve metin daha az sadık biçimde temsil edilebilir. Türkçe bir sorgunun İngilizce bir pasajı bulması gereken diller arası (cross-lingual) retrieval ayrı bir yetenektir; yalnızca bazı çok dilli modeller bunun için eğitilir ve kendi golden sorgularına ihtiyaç duyar.
+
+Girdi sınırı ile chunk boyutu uyumlu olmalıdır. Model kartına göre E5-large-v2 512 token'da keser; BGE-M3 (Chen ve arkadaşları, arXiv 2402.03216, 2024) 8.192 token'a kadar kabul eder ve 100'den fazla dili destekler; OpenAI'ın `text-embedding-3` modelleri 8.192 token kabul eder (hepsi Aralık 2026 itibarıyla). Uzun bir sınır uzun chunk'lara izin verir; onların iyi retrieve edilmesini sağlamaz, çünkü pooling birçok konuyu özetleyen bir vektörü sulandırır.
+
+Boyut ve sayısal tip, index'in ömrü boyunca depolamayı ve belleği belirler; bu, aşağıdaki hesaplı örnekte sayısallaştırılmıştır. Birçok hosted API küçültülmüş tipleri doğrudan döndürebilir: Cohere'in Embed v4 modeli `float`, `int8`, `uint8`, `binary` ve `ubinary` çıktıları sunar (Kasım 2026 itibarıyla). Index içindeki quantization ve onun recall maliyeti [Vector Index Temelleri: HNSW, IVF ve Quantization](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasına aittir; buradaki seçim sorusu, modelin küçültülmüş boyut ve tiplere dayanacak şekilde eğitilip eğitilmediğidir ve bu da aynı golden set ile ölçülmelidir.
+
+Deployment modeli gecikmeyi, throughput'u, veri akışını ve modelin yaşam döngüsünü kimin kontrol ettiğini belirler. Hosted bir embedding API'si token başına fiyatlanır ve GPU gerektirmez; ama her sorgu bir ağ gidiş-dönüşü ekler, her corpus dokümanı sınırınızın dışına çıkar ve modelin ne zaman emekliye ayrılacağına provider karar verir. Self-hosted bir açık model GPU kapasitesine ve operasyona mal olur; ama ağırlıkları süresiz sabitlenebilir ve bu, provider kaynaklı migration'ları tamamen ortadan kaldırır. Genel karar [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) sayfasındadır; embedding'ler için yaşam döngüsü argümanı generator'lara göre daha ağır basar, çünkü bir embedding migration'ı index'in tamamını yeniden yazarken bir generator migration'ı yalnızca bir route'u yeniden yazar.
+
+| Seçenek | Kalite tavanı | Vektör başına depolama | Yaşam döngüsü kontrolü | Ana risk | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Büyük hosted model, tam boyut | Birçok genel benchmark'ta en yüksek | En büyük (binlerce float) | Provider'ın deprecation takvimi | Bellek maliyeti ve zorunlu migration'lar | Recall kazancının ölçüldüğü ve verinin sınır dışına çıkabildiği orta boy corpus'lar |
+| Küçültülmüş boyut veya tipte hosted model | Bunun için eğitildiyse tam boyuta yakın, corpus başına ölçülür | Birkaç kattan yaklaşık 100 kata kadar daha küçük | Provider'ın deprecation takvimi | Test edilmemiş kesme veya quantization kaybı | Belleğin maliyete hâkim olduğu büyük corpus'lar |
+| Self-hosted açık çok dilli model | Rekabetçi, dile göre değişir | Genellikle 768 ila 1.024 boyut | Tam: ağırlıklar sabit | GPU operasyonu, throughput planlaması | Regüle veri, veri yerleşimi sınırları, uzun ömürlü index'ler |
+| Alana uyarlanmış açık model | Eğitim çiftleri iyiyse hedef alanda en yüksek | Taban modelle aynı | Tam | Eğitim verisi kalitesi, ek değerlendirme | Genel modellerin ölçülebilir biçimde başarısız olduğu uzman sözcük dağarcığı |
+
+Tablonun kalite sütunu bilerek görecelidir. Hiçbir satır evrensel kazanan değildir ve onu gerekçelendiren golden set sayıları olmadan kaydedilmiş bir karar, bir sonraki model çıktığında yeniden ele alınamaz.
+
+### Embedding'ler Encode Ettikleri Veriyi Taşır
+
+Bir vektör anonimleştirilmiş bir artefakt gibi görünür ama değildir. Morris ve arkadaşları (*Text Embeddings Reveal (Almost) As Much As Text*, EMNLP 2023), bir hipotezi tekrar tekrar düzelten ve yeniden embed eden yinelemeli bir yöntemin 32 token'lık girdilerin %92'sini embedding'lerinden birebir geri elde ettiğini ve bir klinik notlar veri setinden tam isimleri çıkardığını gösterdi. Saldırı embedding modeline sorgu erişimi gerektirir; hosted bir modelin bütün müşterileri bu erişime sahiptir.
+
+Yönetişim sonuçları doğrudan buradan çıkar. Bir vektör index'i üretildiği metnin sınıflandırmasını devralır; bu nedenle erişim kontrolü, şifreleme ve veri yerleşimi vektörlere chunk'lara uygulandığı gibi uygulanır ve [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındaki erişim modeli doküman deposu kadar index'i de kapsar. Bir corpus'u hosted bir embedding API'sine göndermek, o provider'a yapılan bir veri aktarımıdır ve bir generator'a göndermekle aynı sözleşme ve veri yerleşimi analizine tabidir; maskeleme seçenekleri [PII ve Hassas Veri: Masking, Tokenization, Redaction](/ai-systems-architecture/tr/security/defenses/pii-handling/) sayfasındadır. Silme işlemi de, migration sırasında rollback için tutulan eski nesil ve onun yedekleri dahil, her index nesline ulaşmalıdır; [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) bunu gerektirir.
+
+:::danger[Rollback index'i verinin bir kopyasıdır]
+Bir migration sırasında eski index nesli genellikle haftalarca rollback hedefi olarak tutulur. Bu nesil, o arada yeni nesilden silinmiş olabilecek dokümanların vektörlerini barındırır. Silme talepleri yalnızca canlı nesle uygulanırsa rollback kopyası, silinmiş kişisel verinin tersine çevrilebilir temsillerini saklamaya devam eder ve bir rollback onları yeniden hizmete sokar. Silmeleri mevcut her nesle yönlendirin ve eski neslin emekliye ayrılmasını silme kaydının bir parçası olarak tutun.
+:::
+
+## Yeniden Indexlemenin Gerçek Maliyeti
+
+Bir model değişikliğinin bedeli beş para biriminde ödenir ve embedding API faturası genellikle en küçüğüdür. Diğerleri şunlardır: corpus'u rate limit'ler ya da GPU kapasitesi içinde embed etmek için gereken takvim süresi, geçiş sırasında iki index neslini aynı anda tutmanın bellek ve depolama bedeli, vektör tüketen her bileşene dokunan sorgu tarafı değişiklikleri ve değerlendirme, shadow ve geçiş için harcanan mühendislik zamanı. Bunların birçoğu migration başlayana kadar görünmez.
+
+Gizli tüketiciler bir listeyi hak eder, çünkü her biri kendi migration adımını gerektirir. Sorgu embedding'leriyle anahtarlanan bir semantic cache, saklanan anahtarları eski uzayda olduğu için geçiş anında işe yaramaz hale gelir; benzerlik eşiğinin de [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasında anlatıldığı gibi yeniden kalibre edilmesi gerekir. "İlgili kanıt yok" için minimum cosine skoru ya da ingestion'daki bir yakın kopya eşiği gibi pipeline'ın herhangi bir yerindeki benzerlik eşikleri, eski modelin skor dağılımına göre kalibre edilmiştir ve aktarılamaz, çünkü her model benzerlik skorlarını farklı dağıtır. Sınırları embedding uzaklığına göre yerleştiren semantik chunking, sınırlarını modelle birlikte değiştirir ve bir yeniden embedding'i yeni chunk kimlikleriyle bir yeniden chunking'e çevirir. Kümeleme, tekilleştirme, konu etiketleri ve embedding'ler üzerinde eğitilmiş hafif sınıflandırıcıların hepsi geçersiz hale gelir. Kanonik metin de mevcut olmalıdır: bir yeniden embedding, bağlam önekleri dahil embed edilmiş metnin birebir aynısına ihtiyaç duyar; [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) bu yüzden yalnızca vektörleri değil, kanonik bir doküman modelini saklar.
+
+### Hesaplı Örnek: Yirmi Milyon Chunk'ı Yeniden Embed Etmek
+
+Örnek olarak, yeni modelin tokenizer'ına göre ortalama 400 token'lık 20 milyon chunk'tan, toplamda 8 milyar token'dan oluşan ve şu anda float32 tipinde 1.536 boyutlu bir modelle indexlenmiş bir corpus varsayın.
+
+Önce token maliyeti. OpenAI'ın `text-embedding-3-large` için listelediği milyon token başına 0,13 USD fiyatla (Aralık 2026 itibarıyla model sayfası), 8.000 milyon token 8.000 çarpı 0,13, yani 1.040 USD tutar. `text-embedding-3-small` için listelenen milyon başına 0,02 USD ile (Aralık 2026 itibarıyla) aynı corpus 160 USD tutar. Self-hosted bir model birimi değiştirir: orta boy bir encoder için bir GPU'nun saniyede 20.000 token sürdürebildiğini varsayın (örnek değer; kendinizinkini ölçün); 8 milyar token 400.000 GPU-saniye, yaklaşık 111 GPU-saat sürer ve GPU-saat başına varsayılan 2,50 USD ile yaklaşık 278 USD tutar.
+
+Sonra takvim süresi. Dakikada 5 milyon token'lık bir hosted embedding quota'sı varsayın (örnek değer; quota'lar hesaba ve provider'a göre değişir) ve bunun %40'ını canlı sorgu ve ingestion trafiğine ayırarak backfill için dakikada 3 milyon token bırakın. Backfill 8.000 milyonun 3 milyona bölümü kadar, yani yaklaşık 2.667 dakika, kesintisiz çalışmayla 44 saat sürer; bu, hiç throttling, retry veya başarısız batch olmadığı varsayımıyladır. Self-hosted tarafta 111 GPU-saat 8 GPU ile yaklaşık 14 saat sürer. Her iki durumda da backfill, hatalardan sonra yeniden başlatıldığında çok günlük bir batch işidir; bu yüzden [Checkpointing ve Hata Toleransı](https://gorkemsari.github.io/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfasında anlatılan checkpointing'e ve [Token Tabanlı Rate Limiting ve Quota](/ai-systems-architecture/tr/platform/ai-gateway/token-rate-limiting/) sayfasındaki gibi canlı trafiği aç bırakamayacak bir bütçeye ihtiyaç duyar.
+
+En son bellek ve depolama gelir ve maliyete bunlar hâkimdir. `d` boyutlu bir float32 vektör, index ek yükünden önce `4d` byte tutar. Mevcut 1.536 boyutlu index 20 milyon çarpı 6.144 byte, yaklaşık 123 GB ham vektör barındırır. 3.072 boyutlu yeni model vektör başına 12.288 byte, yaklaşık 246 GB gerektirir. Geçiş sırasında iki nesil birlikte bulunur: yaklaşık 369 GB, yani mevcut ayak izinin üç katı. HNSW gibi graf index'leri vektörleri ve bağlantıları bellekte tutar; dolayısıyla bu örtüşme, rollback penceresi sürdüğü müddetçe depolamanın en pahalı katmanında ödenir. Alternatifler tabloyu herhangi bir fiyattan daha fazla değiştirir.
+
+```mermaid
+xychart-beta
+    title "Raw vector storage for 20M chunks, GB"
+    x-axis ["3072 f32", "1536 f32", "1024 f32", "1024 int8", "1024 binary"]
+    y-axis "GB" 0 --> 260
+    bar [245.8, 122.9, 81.9, 20.5, 2.6]
+```
+*Yalnızca ham vektör byte'ları, index yapılarından önce. Soldan sağa her adım, aday modelin değerlendirilmesi gereken bir konfigürasyondur; bedava bir tasarruf değildir.*
+
+Grafik, boyut ve sayısal tipin neden sonraki ayarlamalara değil seçim değerlendirmesine ait olduğunu gösterir. 3.072 boyutlu float32'den 1.024 boyutlu float32'ye geçmek ham depolamayı üçte birine indirir; 1.024 int8 on ikide birine; binary kodlar ise neredeyse yüzde birine indirir. Recall'un her adımda ayakta kalıp kalmadığı modelin ve corpus'un bir özelliğidir ve backfill başladıktan sonra değil, başlamadan önce golden set üzerinde ölçülür. 160 ila 1.040 USD'lik token faturası, bir ay boyunca fazladan 250 gigabaytlık index belleğinin ve değerlendirmeyi ve geçişi yürüten mühendislerin yanında gürültü düzeyindedir. Bu tür trade-off'lar için genel maliyet modeli [Self-Hosted ve API: Toplam Sahip Olma Maliyeti](/ai-systems-architecture/tr/economics/understanding-cost/tco/) sayfasındadır.
+
+Sorgu tarafı az maliyet ama katı bir kısıt ekler. Örnek olarak günde her biri 20 token'lık 2 milyon sorgu varsayın: milyon başına 0,13 USD ile günde 40 milyon token, 5,20 USD. Shadow değerlendirmesi sırasında her sorgu, her uzay için bir kez olmak üzere iki kez embed edilir; bu da ihmal edilebilir bir sayıyı ikiye katlar. Asıl eklediği şey, iki embedding istek yolunda sırayla hesaplanırsa gecikmedir; bir sonraki bölümün gösterdiği gibi shadow sorgularının istek yolunun dışında çalışmasının sebebi budur.
+
+## Retrieval'ı Bozmadan Embedding Modelleri Arasında Migration
+
+Bir model migration'ı, bir index neslinin blue/green deployment'ıdır: yeni nesli eskisinin yanında kurun, doğrulayın, trafiği atomik olarak çevirin ve eskisini rollback için tutun; [Mavi/Yeşil Dağıtım: Anlık Geçiş ve Geri Alma](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/blue-green-deployment/) sayfasındaki gibi. Embedding'lere özgü olan, geçişin birimidir. Deploy edilebilir birim, bir index nesli ile onun sorgu encoder konfigürasyonunun oluşturduğu çifttir. Birini diğeri olmadan, bir anlığına bile olsa çevirmek, bir uzayda embed edilmiş sorguları başka bir uzaydaki vektörlere gönderir ve sonuç bir hata değil, birbiriyle ilgisiz chunk'lardan oluşan sıralı bir listedir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Planned
+    Planned --> Backfilling: space id and golden set fixed
+    Backfilling --> Backfilling: checkpointed batch done
+    Backfilling --> CatchingUp: corpus snapshot embedded
+    CatchingUp --> Shadowing: dual-write lag near zero
+    Shadowing --> Backfilling: coverage gap found
+    Shadowing --> Live: recall and overlap gates pass
+    Shadowing --> Abandoned: candidate fails gates
+    Live --> RollbackReady: old pair kept serving-ready
+    RollbackReady --> Retired: rollback window closed
+    Retired --> [*]
+    Abandoned --> [*]
+```
+*Bir model migration'ı sırasında bir index neslinin yaşam döngüsü. Live durumuna her geçiş, index ile sorgu encoder çiftinin birlikte çevrilmesidir.*
+
+`Backfilling` durumu, kanonik metin deposundan corpus'un bir anlık görüntüsünü checkpoint'li batch'ler halinde embed eder; böylece bir çökme baştan değil, son tamamlanan batch'ten devam eder. Backfill sırasında değişen dokümanlar `CatchingUp` durumunun sebebidir. Backfill başladığı andan itibaren ingestion pipeline'ı her yeni veya değişmiş chunk'ı, her biri kendi uzay kimliği altında olmak üzere iki nesle birden yazar. Bu, şemalar için [Sıfır Kesintili Veritabanı Migrations: Expand/Contract Deseni](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/zero-downtime-db-migrations/) sayfasında anlatılan expand/contract migration'ının expand aşamasıdır: okuyucular taşınana kadar iki temsil de sürdürülür, ancak ondan sonra eskisi daraltılır. Silmeler de çift yazılır; silinmiş bir dokümanın iki nesilden birinde hayatta kalmasını önleyen budur. Güncelleme mekanikleri, yani değişikliklerin nasıl tespit edilip yayıldığı, [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasına aittir.
+
+`Shadowing` durumu, golden set'in tek başına sağlayamayacağı değerlendirmedir. Prodüksiyon sorgularından bir örneklem istek yolunun dışında iki uzayda da embed edilir, iki nesilde de arama yapılır ve sonuçlar karşılaştırılır; yaklaşım [Gölge Dağıtım: Prodüksiyon Trafiğini Klonlamak](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/shadow-deployment/) sayfasındakini izler. İki ölçüm önemlidir. Kapsama (coverage), eski nesilde bulunan chunk kimliklerinden yeni nesilde de bulunanların payıdır ve kasıtlı silmeler hariç %100 olmalıdır; bir boşluk nesli backfill'e geri gönderir. k'daki örtüşme (overlap at k), eski top-k sonuçlarından yeni top-k'da da görünenlerin payıdır; daha iyi bir modelin farklı sonuçlar döndürmesi beklendiği için bir kalite metriği değildir, ama iki modelin anlaşamadığı sorguları bulur ve gözden geçirilmesi ve golden set'e eklenmesi gereken sorgular bunlardır. Terfi kapısı ortalama değil, dile ve sorgu türüne göre ayrılmış golden set recall'udur ve hiçbir segment belirlenmiş bir toleransın ötesinde gerilememelidir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as Retrieval service
+    participant RG as Generation registry
+    participant EO as Encoder, old space
+    participant EN as Encoder, new space
+    participant IO as Index gen 7
+    participant IN as Index gen 8
+    C->>R: query
+    R->>RG: resolve live pair
+    RG-->>R: gen 7 with old space id
+    R->>EO: embed query, old space
+    R->>IO: search
+    IO-->>R: top-k
+    R-->>C: results
+    par Shadow, off request path
+        R->>EN: embed query, new space
+        R->>IN: search
+        IN-->>R: shadow top-k, logged for comparison
+    end
+    Note over RG: Cutover flips the live pair to gen 8 with new space id in one write
+```
+*Shadow ve geçiş sırasında sorgu yönlendirmesi. Registry, index'i ve uzay kimliğini birlikte döndürür; böylece servis bir index'i yanlış encoder ile eşleştiremez.*
+
+2. ve 3. adımlardaki registry sorgusu doğruluk argümanıdır. Retrieval servisi encoder konfigürasyonunu ve index adını, iki ayrı deploy ile değiştirilebilecek iki ayrı ayar olarak hiçbir zaman tutmaz; ikisini birden adlandıran tek bir kaydı çözer. Geçiş, o kayda yapılan tek bir yazmadır ve bu, servisin bakış açısından onu atomik kılar; rollback de aynı yazmanın tersidir ve eski nesil hâlâ `RollbackReady` durumunda olduğu ve çift yazmaları almaya devam ettiği sürece bir sonraki sorguda etkili olur. 8. ila 10. adımlardaki paralel blok yanıt döndükten sonra çalışır; bu yüzden shadow yük ekler ama kullanıcının gördüğü gecikmeyi artırmaz. Çözülmüş çiftin cache'lerinin ömrü kısa olmalıdır; aksi halde bazı servis instance'ları geçişten sonra eski çifti kullanmaya devam eder. Bu durum rollback'e hazır işletim sırasında yalnızca eski nesil hâlâ güncel olduğu için zararsızdır.
+
+### Tam Yeniden Embedding'den Kaçınmak: Adapter'lar, Sabitleme ve Lexical Kol
+
+Üç teknik bir migration'ın maliyetini azaltır ya da erteler ve her birinin kesin bir kapsamı vardır. Sorgu tarafı adapter'ı, yeni modelin sorgu vektörlerinden eski modelin uzayına bir eşleme öğrenir; böylece sorgular yeni modelle encode edilirken mevcut index hizmet vermeye devam eder. Vejendla (*Drift-Adapter*, EMNLP 2025), makaledeki benchmark'larda bu tür adapter'ların tam bir yeniden embedding'in Recall@10 ve MRR (mean reciprocal rank) değerlerinin %95 ila %99'unu geri kazandığını, 10 mikrosaniyeden az sorgu gecikmesi eklediğini ve tam yeniden indexleme ya da çift index'le hizmet vermeye göre yeniden hesaplama maliyetini yüz kattan fazla düşürdüğünü bildirdi. Bunlar tek bir makalenin yazar tarafından bildirilen sonuçlarıdır. Adapter, hemen yürütülemeyen bir migration için bir köprüdür; örneğin bir provider sorgu modelini backfill bitmeden emekliye ayırdığında. Kaliteyi eski modelin doküman temsilleriyle sınırlar, dolayısıyla geçişi motive eden iyileşmeyi sağlamaz; eğitim için iki modelden eşleştirilmiş embedding'lere ve kendi golden set değerlendirmesine ihtiyaç duyar.
+
+Ağırlıklar sizin kontrolünüzdeyse sabitleme, zorunlu migration'ları tamamen ortadan kaldırır. Tokenizer'ı ve konfigürasyonuyla birlikte content hash'li bir artefakt olarak saklanan self-hosted bir model, index var olduğu sürece aynı uzaya hizmet verebilir. Hosted modeller böyle bir garanti sunmaz: provider'ın deprecation takvimi migration takviminiz olur; hazırlık süresi analizi [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındadır. Bu fark, yaşam döngüsünü sonradan düşünülecek bir şey değil, bir seçim kriteri yapar.
+
+Hybrid search'ün lexical kolu embedding modeline bağlı değildir. Dense retrieval'ın yanında BM25 çalıştıran bir sistem her migration boyunca modelden bağımsız bir retrieval yolunu korur ve kötü giden bir geçiş sırasında bozulan dense kol bu yolla kısmen maskelenir. Bu bir migration stratejisi değil, bir güvenlik ağıdır; üstelik dense kol kendi başına ölçülmedikçe maskeleme gerilemeyi izlemeden de gizler.
+
+:::tip[Eski vektörlerden değil, saklanan metinden yeniden embed edin]
+Her index'i, eski modele ihtiyaç duymadan, yalnızca kanonik metin ve kaydedilmiş uzay kimliğiyle tam bir yeniden embedding mümkün olacak şekilde planlayın. Bir provider'ın modeli emekliye ayırdığı gün eski vektörler hiçbir şeye dönüştürülemez; hâlâ önemli olan tek girdiler, enrichment önekleri dahil embed edilmiş string'lerin birebir aynısı ve yeni neslin daha kötü olmadığını kanıtlayacak bir golden set'tir.
+:::
+
+## Embedding Katmanını Yapılandırmak ve Ölçmek
+
+Önemli olan konfigürasyon, uzay kimliği ile backfill'in operasyonel ayarlarıdır. Bunu index nesline ait, versiyonlanmış tek bir nesne olarak kaydetmek, yukarıdaki registry sorgusunu mümkün kılan şeydir.
+
+```yaml
+# Illustrative space and generation record; keys are this platform's, not a product's
+space_id: emb-v3-1024-int8-docq
+model: provider-or-local-name@pinned-version
+document_mode: search_document    # or the model's documented prefix
+query_mode: search_query
+output_dimension: 1024            # truncated outputs re-normalized
+normalize: true
+dtype: int8
+max_input_tokens: 2048
+on_overlength: reject             # never silent truncation
+distance: cosine                  # must match the index metric
+preprocessing: canonical-v5+ctx-prefix-v2
+generation: 8
+backfill:
+  checkpoint_every_chunks: 50000
+  max_share_of_quota: 0.6         # leave headroom for live traffic
+```
+
+Riskin çoğunu üç ayar taşır. `on_overlength`, provider'ın kesme davranışını açık bir karara dönüştürür: sınırı aşan chunk'ları reddetmek onları chunker'a geri gönderir, kesmeyi kabul etmek ise kuyruklarını sessizce vektörden düşürür. `distance`, modelin eğitildiği şeyle ve index'in hesapladığı şeyle eşleşmelidir; normalize edilmiş vektörlerde cosine ile dot product aynı sonucu verir, normalize edilmemiş vektörlerde vermez. `preprocessing`, çağrıdan önce uygulanan her dönüşümün sürümlerini adlandırır; böylece enrichment sırasında üretilen bağlam önekindeki bir değişiklik bir uzay değişikliği olarak tanınır, ki gerçekten de öyledir.
+
+Ölçüm üç noktada yapılır. Seçimden önce ve her terfiden önce karar, retrieval derinliğinde ölçülen ve dile ve sorgu türüne göre ayrılan golden set recall'uyla verilir. Shadow sırasında kapsama ve k'daki örtüşme boşlukları ve anlaşmazlıkları bulur. Prodüksiyonda küçük bir sinyal kümesi aşağıdaki hataları kullanıcılardan önce tespit eder: her nesildeki uzay kimliği başına vektör sayısı, ki tam olarak bir değer göstermelidir; ingestion'da kesilen ya da reddedilen girdilerin oranı; normalizasyon değiştiğinde kayan vektör norm dağılımı; ve sorgu başına top-1 benzerlik skorlarının dağılımı, ki sorgular ve dokümanlar aynı uzayı paylaşmayı bıraktığında medyanı keskin biçimde kayar. Skor dağılımları modeller arasında karşılaştırılamaz; bu yüzden her nesil kendi baseline'ını alır. Kullanıcılara ulaşan bir recall düşüşünün teşhisi, index nesli ile uzay kimliğinin ilk kontrol edilen alanlar arasında olduğu [RAG Hatalarını Teşhis Etmek: Retrieval mı Generation mı?](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasındaki kanıt zincirini izler.
+
+## Hata Modları ve Operasyon
+
+Embedding hataları nadiren hata fırlatır. Doğru uzunluktaki vektörler, hangi uzaydan geldiklerinden bağımsız olarak her vector store tarafından kabul edilir ve benzerlik araması her zaman k sonuç döndürür. Belirti alakadır ve bu, ölçülüyorsa bile, saatler ya da günler sonra eval'lerle ve kullanıcı geri bildirimiyle ölçülür.
+
+```mermaid
+timeline
+    title Mixed-space writes after a partial rollout, illustrative
+    Day 1 1000 : Ingestion workers deployed with new model config
+               : Query service still on old config
+    Day 1 1000 to Day 3 : New and changed chunks written in new space
+                        : Same index, same dimension, no errors
+    Day 3 0900 : Support reports answers missing recent policy changes
+    Day 3 1400 : Top-1 score median for fresh docs found far below baseline
+    Day 3 1600 : Writers rolled back, 41k chunks re-embedded in old space
+```
+*Örnek bir olay. Yeni modelin çıktı boyutu eskisiyle aynıydı; bu yüzden yazmaları hiçbir şey reddetmedi.*
+
+Bu en yaygın embedding olayıdır ve önce en yeni dokümanları vurur; bunlar da çoğu zaman kullanıcıların sorduğu dokümanlardır. Ingestion ve sorgu servisleri birbirinden bağımsız deploy edilir ve model konfigürasyonu her birinin içinde yaşar. Biri diğeri olmadan yükseltildiğinde index iki uzaydan gelen vektörlerle dolar. Eski dokümanlar bulunabilir kalır; değişenler ise yeni vektörleri eski uzaydaki sorgularla ilgisiz olduğu için dense retrieval'dan kaybolur. Çözüm yapısaldır: iki servis de uzay kimliğini kendi konfigürasyonundan değil nesil registry'sinden çözer, vector store uzay kimliği nesille eşleşmeyen yazmaları reddeder ve nesil başına uzay kimliği sayımı ikinci bir değer görüldüğünde alarm üretir.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Tek index'te karışık uzaylar | Yazıcı ve okuyucu konfigürasyonları ayrı ayrı değişir | Yakın zamanda değişen dokümanlar artık retrieve edilmez | Nesil başına birden fazla space id; yeni dokümanlarda top-1 skor düşüşü | Registry'den çözülen kimlik; uyumsuz yazmaları reddetmek; etkilenen chunk'ları yeniden embed etmek |
+| Mod uyumsuzluğu | Bir yolda eksik önek veya yanlış input type | Her yerde recall düşüşü, hata yok | Golden set recall'u; deploy anında skor dağılımı kayması | Uzay kimliğinde mod alanları; sorgu yolunda sözleşme testleri |
+| Sessiz kesme | Modelin girdi sınırından uzun chunk | Chunk kuyruklarındaki olgular hiç retrieve edilmez ama atıf yapılmaya devam eder | Ingestion'da kesme sayacı; sınıra göre chunk başına token | Sınırı aşan girdileri reddetmek; yeni sınıra göre yeniden chunk'lamak |
+| Normalizasyon kayması | Yeniden normalize etmeden boyut kesme veya tip değişikliği | Sıralama normu büyük vektörlere doğru çarpılır | Vektör norm dağılımı | Kesmeden sonra normalize etmek; emin değilseniz cosine seçmek |
+| Geçişte eksik backfill | Kapsama tamamlanmadan terfi | Geçişten sonra bazı dokümanlara ulaşılamaz | Kapsama kapısı; kaynak başına eski ve yeni chunk sayıları | Terfiyi kapsamaya bağlamak; çifti geri almak |
+| Bayat eşikler | Eski modelden taşınan benzerlik eşikleri | Çok fazla veya çok az çekimser kalma; yanlış cevaplarda cache hit | Geçişte çekimser kalma oranı ve cache hit oranında basamak değişimi | Her eşiği nesil başına yeniden kalibre etmek |
+| Backfill canlı trafiği aç bırakır | Backfill ve sorgular tek quota'yı paylaşır | Sorgu embedding'inde rate limit hataları, artan gecikme | Çağıran sınıfı başına 429 oranı | Ayrı quota'lar veya öncelikler; backfill payına üst sınır |
+| Zorunlu migration | Provider embedding modelini emekliye ayırır | Belki değerlendirmeden önce, son tarihe göre yürüyen yeniden indexleme | Space id başına takip edilen deprecation bildirimleri | Seçimde yaşam döngüsü; köprü olarak sorgu tarafı adapter'ı; sabitlenmiş self-hosted ağırlıklar |
+
+Bayat eşik satırını hafife almak kolaydır. 0,75 cosine skorunun altında çekimser kalan bir "ilgili kanıt yok" kuralı, eski modelin skor dağılımına dair bir olguyu kodlar. Yeni bir model her şeye 0,3 ile 0,6 arasında skor verip her sorguda çekimser kalabilir ya da 0,8 ile 0,95 arasında skor verip hiç çekimser kalmayabilir. Her eşik neslin bir parametresidir ve terfiden önce golden set üzerinde yeniden kalibre edilir. Aynısı benzerliğe dayanan zehirlenme savunmaları için de geçerlidir; bunlar [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında ele alınır, çünkü bir migration corpus'taki her düşmanca metni de diğer her şeyle birlikte yeniden embed eder.
+
+:::caution[Aynı boyut aynı uzay demek değildir]
+Vector store'lar bir vektörün kökenini değil uzunluğunu doğrular. Aynı çıktı boyutuna sahip iki model arasındaki bir migration ya da bir mod parametresi değişikliği her şema kontrolünden geçer ve retrieval'ı sessizce bozar. Uzay kimliğini dokümantasyon olarak değil, her yazmanın zorunlu ve doğrulanan bir alanı olarak ele alın.
+:::
+
+## Model Seçmek ve Migration'a Ne Zaman Karar Vermek
+
+Embedding modelini, MTEB veya MMTEB'nin retrieval alt kümesinden kısa liste çıkardıktan sonra, prodüksiyon sorgularından alınmış, sistemin hizmet verdiği her dili kapsayan, prodüksiyon chunker'ıyla ve pipeline'ın kullandığı retrieval derinliğinde çalıştırılan bir golden set üzerinde seçin. Boyutu ve sayısal tipi değerlendirmeye dahil edin ve recall'u her segmentte tolerans içinde kalan en küçük konfigürasyonu tercih edin; çünkü depolama ve bellek index'in ömrü boyunca ödenirken kalite farkı bir kez ölçülür. Bir leaderboard ortalamasından seçim yapmayın ve girdi sınırı chunker'ın ürettiği chunk boyutlarının altında olan bir model seçmeyin.
+
+Corpus büyük, uzun ömürlü, regüle ya da veri yerleşimi sınırlarına tabiyse self-hosted, sabitlenmiş bir model tercih edin; çünkü provider kaynaklı migration'ları ortadan kaldırır ve corpus'u sınırın içinde tutar. Corpus orta büyüklükteyse, ekip GPU kapasitesi işletemiyorsa ve ölçülen kalite kazancı gerçekse hosted bir model tercih edin; bu durumda provider'ın deprecation takvimini uzay kimliği başına takip edin ve kanonik metni ve golden set'i her an bir yeniden embedding'e hazır tutun.
+
+Golden set, ürün için önem taşıyan segmentlerde önemli bir recall kazancı gösterdiğinde, mevcut modelin yaşam döngüsü bunu zorunlu kıldığında ya da recall'u eşit küçültülmüş bir boyut veya tip belleği projenin bedelini karşılayacak kadar düşürdüğünde migration yapın. Bir leaderboard sıralaması için migration yapmayın ve kanonik metni saklanmamış bir corpus'u taşımayın; önce ingestion pipeline'ını düzeltin. Index ile encoder'ı eşleştiren bir nesil registry'si, silmeleri de içeren bir çift yazma yolu ve bir kapsama kapısı olmadan migration başlatmayın. Sorgu tarafı adapter'ını yalnızca zorunlu bir son tarih backfill tamamlanmadan geldiğinde, süresi sınırlı bir köprü olarak kullanın; asla varış noktası olarak kullanmayın.
+
+Sorguların kimlikler, kodlar ya da tam ifadeler olduğu, lexical aramanın recall hedefini zaten karşıladığı ya da içeriğin kaynağında sorgulanması daha iyi olan yapılandırılmış veri olduğu durumlarda dense embedding'leri hiç kullanmayın; retrieval biçimleri arasındaki seçim [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasındadır.
+
+## İleri Okuma
+
+- Niklas Muennighoff, Nouamane Tazi, Loïc Magne, and Nils Reimers, *MTEB: Massive Text Embedding Benchmark*, EACL, 2023.
+- Kenneth Enevoldsen and colleagues, *MMTEB: Massive Multilingual Text Embedding Benchmark*, ICLR, 2025.
+- Aditya Kusupati and colleagues, *Matryoshka Representation Learning*, NeurIPS, 2022.
+- John X. Morris, Volodymyr Kuleshov, Vitaly Shmatikov, and Alexander M. Rush, *Text Embeddings Reveal (Almost) As Much As Text*, EMNLP, 2023.
+- Harshil Vejendla, *Drift-Adapter: A Practical Approach to Near Zero-Downtime Embedding Model Upgrades in Vector Databases*, EMNLP, 2025.
+- Jianlv Chen and colleagues, *BGE M3-Embedding: Multi-Lingual, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation*, arXiv 2402.03216, 2024.

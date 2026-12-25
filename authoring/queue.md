@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 42 / 188 done.
+Progress: 43 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -51,7 +51,7 @@ Progress: 42 / 188 done.
 | 039 | done | chapter-overview | - | `retrieval/rag-architecture` | RAG Architecture | 2026-12-22, 1799 words |
 | 040 | done | topic | deep | `retrieval/ingestion-indexing/ingestion-pipeline` | Ingestion Pipelines: Parsing, OCR, Cleaning, and Enrichment | 2026-12-23, 5900 words |
 | 041 | done | topic | deep | `retrieval/ingestion-indexing/chunking` | Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware | 2026-12-24, 5963 words |
-| 042 | todo | topic | - | `retrieval/ingestion-indexing/embedding-models` | Embedding Model Selection and Re-Indexing Cost |  |
+| 042 | done | topic | deep | `retrieval/ingestion-indexing/embedding-models` | Embedding Model Selection and Re-Indexing Cost | 2026-12-25, 5217 words |
 | 043 | todo | topic | - | `retrieval/ingestion-indexing/incremental-indexing` | Freshness and Incremental Indexing |  |
 | 044 | todo | chapter-overview | - | `retrieval/ingestion-indexing` | Ingestion and Indexing |  |
 | 045 | todo | topic | - | `retrieval/search-ranking/vector-indexes` | Vector Index Fundamentals: HNSW, IVF, and Quantization |  |

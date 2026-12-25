@@ -1,3 +1,260 @@
 ---
 title: Embedding Model Selection and Re-Indexing Cost
+description: How to choose an embedding model on your own corpus, what binds an index to one model, and what re-embedding costs in tokens, time, and memory.
+lastUpdated: 2026-12-25
 ---
+
+An embedding model maps a piece of text to a fixed-length vector so that texts with related meaning end up close together under a distance function, usually cosine similarity. In a retrieval system it does two jobs at once. It encodes every chunk of the corpus at ingestion time, and it encodes every query at request time, and dense retrieval works only because both encodings land in the same coordinate system. That shared coordinate system is the embedding model's real output. A vector index is not a store of facts about documents; it is a set of points that make sense only to the model that placed them.
+
+Two consequences follow, and they are the subject of this page. First, the embedding model sets a ceiling on dense retrieval: a passage the model places far from the queries it answers is not retrieved, and no generator, prompt, or reranker downstream can use a passage that never reached it. Choosing the model is therefore a quality decision that must be made on the system's own corpus, languages, and queries, not on a leaderboard average. Second, the choice is sticky. Vectors produced by two different models are not comparable, so replacing the model, or even changing how it is called, means re-embedding the whole corpus and rebuilding the index before a single query can use the new model.
+
+The core trade-off is between retrieval quality now and freedom to change later, priced in corpus size. A larger, higher-dimensional, hosted model can raise recall on day one, but every gain is paid for with storage and memory for the lifetime of the index, a dependency on a provider's model lifecycle, and a migration bill that grows linearly with the corpus. A smaller or self-hosted model can be cheaper to store and fully under your control, at the risk of a lower quality ceiling. The page first explains what binds an index to a model, then how to select one, then what a migration costs and how to run it without breaking retrieval.
+
+## What Binds an Index to One Embedding Model
+
+An embedding call is a short pipeline, and every stage of it contributes to the coordinate system. The input text is tokenized with the model's own tokenizer, which decides how many tokens a chunk costs and where the model's input limit truncates it. Some models expect a mode marker on the input: an instruction prefix such as `query: ` or `passage: `, or an API parameter that selects between document and query encodings. The transformer encoder computes a contextual vector per token, a pooling step reduces those to a single vector (by averaging, or by taking a designated token), and an optional projection maps the result to the output dimension. Finally the vector may be normalized to unit length and, if requested, quantized to a smaller numeric type.
+
+```mermaid
+flowchart LR
+    D["Chunk text"] --> DM["Document mode marker"]
+    Q["User query"] --> QM["Query mode marker"]
+    DM --> T["Tokenizer and input limit"]
+    QM --> T
+    T --> ENC["Encoder weights, version pinned"]
+    ENC --> P["Pooling and projection"]
+    P --> DIM["Output dimension"]
+    DIM --> N["Normalization and dtype"]
+    N --> IDX["Vector index, one space id"]
+    N --> SRCH["Query vector"]
+    SRCH --> IDX
+```
+*The document path and the query path share every stage after the mode marker. Any stage that differs between them, or between the index and a later writer, moves vectors into a different space.*
+
+The diagram shows why "the same model" is not a sufficient description of an index. Two chunks embedded with the same weights but with different mode markers, different output dimensions, or different normalization are points in different spaces. They may even have the same length, so the vector store accepts them without complaint, and their similarity scores are wrong. The query path must reproduce the document path exactly, except for the one deliberate asymmetry the model was trained with: the query marker instead of the document marker.
+
+Asymmetric encoding exists because queries and passages are different kinds of text. A query is short and phrased as a need; a passage is long and phrased as an answer. Models trained with contrastive objectives on query-passage pairs learn better retrieval when the two roles are marked. The marker takes different forms across real systems. The E5 family of open models requires literal prefixes, and its model card states that omitting them causes a performance degradation (model card, as of November 2026). Cohere's Embed v4 takes an `input_type` parameter with values that include `search_document` and `search_query`, and its Bedrock documentation instructs embedding the corpus with the first and queries with the second (as of November 2026). Google's `gemini-embedding-001` takes a task type such as `RETRIEVAL_DOCUMENT` (Vertex AI documentation, as of December 2026). OpenAI's `text-embedding-3` models take no mode parameter. A migration between any two of these changes not only the weights but the calling convention.
+
+### Why Two Models' Vectors Cannot Be Mixed
+
+Each model learns its own geometry. Nothing in training ties dimension 17 of one model to dimension 17 of another; even two training runs of the same architecture on the same data produce spaces that are, at best, related by an unknown rotation. Cosine similarity between a vector from model A and a vector from model B is a number, but it measures nothing. This is why every page in this handbook that touches a model change, from [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/) to [Vendor Lock-in and the Abstraction Layer](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/), treats an embedding change as a re-indexing project rather than a configuration change.
+
+The practical contract is an embedding space identity: the tuple of model identifier and version, mode convention, output dimension, normalization, numeric type, tokenizer limit and truncation behavior, and any text preprocessing applied before the call (lowercasing, context prefixes added by enrichment). Every vector carries the identity it was produced under, every index generation declares exactly one identity, and every query is embedded under the identity of the index it searches. A system that records this tuple can detect a mismatch with a query; a system that does not can only infer it from falling recall.
+
+Two parameters in the tuple look harmless and are not. Output dimension is selectable on several hosted models: OpenAI's `text-embedding-3` models accept a `dimensions` parameter, with defaults of 1,536 for `small` and 3,072 for `large`, and Cohere's Embed v4 accepts `output_dimension` values of 256, 512, 1,024, or 1,536, defaulting to 1,536 (both as of December 2026). These models are trained so that the leading coordinates carry most of the information, a technique called Matryoshka representation learning after Kusupati and colleagues (NeurIPS 2022), and that is what makes truncation possible. A truncated vector is no longer unit length, and OpenAI's guide notes that a vector shortened by hand must be normalized again. Under dot-product similarity, an unnormalized truncated vector changes the ranking. Truncation behavior is the other parameter: Vertex AI documents that `gemini-embedding-001` silently truncates each input beyond 2,048 tokens unless `autoTruncate` is set to false (as of December 2026). A chunker tuned for a model with an 8,192-token limit, moved to a model with a smaller one, produces vectors that ignore the tail of every long chunk while the full text is still stored, displayed, and cited.
+
+:::caution[Pin the whole space identity, not only the model name]
+A change of output dimension, mode parameter, normalization, numeric type, or truncation setting is a model change for the index, even when the model name in the configuration stays the same. Store the full identity tuple with every index generation, stamp it on every vector's metadata, and reject writes and queries whose identity does not match the generation they target.
+:::
+
+## Selecting a Model on Your Own Corpus
+
+Model selection starts from public benchmarks and ends with an evaluation the benchmarks cannot run. The Massive Text Embedding Benchmark (MTEB, Muennighoff and colleagues, EACL 2023) aggregates retrieval, classification, clustering, reranking, and other task types into a leaderboard, and its multilingual successor MMTEB (Enevoldsen and colleagues, ICLR 2025) covers more than 500 quality-controlled tasks across more than 250 languages. MMTEB's own finding is a useful warning about reading leaderboards: large models built on billion-parameter language models lead on some language subsets and task categories, while the best publicly available model overall in the paper was `multilingual-e5-large-instruct`, with 560 million parameters.
+
+Three properties of leaderboard averages limit what they predict. The average mixes task types, and a retrieval system cares about the retrieval subset only; a model can rank highly on the average through classification and clustering scores. The datasets are public, so some models have been trained on data that overlaps them, and the leaderboard cannot fully separate generalization from exposure. And the domains are generic: legal contracts, banking product terms, internal runbooks, and Turkish customer correspondence are thinly represented if at all. Use the leaderboard's retrieval scores, filtered to the languages you serve, to choose three to five candidates. Do not use it to choose the winner.
+
+The winner is chosen on a golden set of real queries paired with the chunks that answer them, built and maintained as described in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). For each candidate, embed the corpus behind the golden set with the candidate's full space identity, run the queries, and measure recall at the k the pipeline actually retrieves, plus a rank-sensitive metric such as nDCG (normalized discounted cumulative gain) when ordering matters; metric definitions are in [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/). Three rules keep the comparison honest. Use the production chunker, because a model's advantage on short chunks can reverse on long ones, and [Chunking Strategies](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/) shows how boundaries interact with what one vector can represent. Break results down by language and query type rather than averaging them, because a model that wins on English can lose on Turkish, and the average hides it. And measure both the dense leg alone and the full pipeline with lexical search and reranking, because a strong reranker can compress differences between embedding models at k equals 5 while leaving large differences at the candidate depth the reranker sees, which is where recall is actually decided; the full pipeline is in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/).
+
+### Criteria Beyond Retrieval Quality
+
+Language coverage is a quality criterion and a cost criterion. A tokenizer trained mostly on English splits Turkish, with its agglutinative suffixes, into more tokens per word, so the same corpus costs more to embed, hits the input limit sooner, and may be represented less faithfully. Cross-lingual retrieval, where a Turkish query must find an English passage, is a separate capability that only some multilingual models are trained for, and it needs its own golden queries.
+
+Input limit and chunk size must agree. E5-large-v2 truncates at 512 tokens per its model card, BGE-M3 (Chen and colleagues, arXiv 2402.03216, 2024) accepts up to 8,192 tokens and supports more than 100 languages, and OpenAI's `text-embedding-3` models accept 8,192 tokens (all as of December 2026). A long limit permits long chunks; it does not make them retrieve well, because pooling dilutes a vector that summarizes many topics.
+
+Dimension and numeric type set storage and memory for the life of the index, quantified in the worked example below. Several hosted APIs can return reduced types directly: Cohere's Embed v4 offers `float`, `int8`, `uint8`, `binary`, and `ubinary` outputs (as of November 2026). Quantization inside the index, and its recall cost, belongs to [Vector Index Fundamentals: HNSW, IVF, and Quantization](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/); the selection question here is whether the model was trained to tolerate reduced dimensions and types, which must be measured with the same golden set.
+
+Deployment model decides latency, throughput, data flow, and who controls the model's lifecycle. A hosted embedding API is priced per token and needs no GPUs, but every query adds a network round trip, every corpus document leaves your boundary, and the provider decides when the model is retired. A self-hosted open model costs GPU capacity and operations, but its weights can be pinned indefinitely, which removes provider-driven migrations entirely. The general decision is in [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/); for embeddings the lifecycle argument weighs more than for generators, because an embedding migration rewrites the whole index while a generator migration rewrites only a route.
+
+| Option | Quality ceiling | Storage per vector | Lifecycle control | Main risk | When to prefer |
+|---|---|---|---|---|---|
+| Large hosted model, full dimension | Highest on many general benchmarks | Largest (thousands of floats) | Provider's deprecation schedule | Memory cost and forced migrations | Moderate corpora where recall gains are measured and data may leave the boundary |
+| Hosted model with reduced dimension or type | Close to full when trained for it, measured per corpus | Several times up to about 100 times smaller | Provider's deprecation schedule | Untested truncation or quantization loss | Large corpora where memory dominates cost |
+| Self-hosted open multilingual model | Competitive, varies by language | Usually 768 to 1,024 dimensions | Full: weights pinned | GPU operations, throughput planning | Regulated data, residency limits, long-lived indexes |
+| Domain-adapted open model | Highest on the target domain when the training pairs are good | Same as base model | Full | Training data quality, extra evaluation | Specialist vocabulary where general models measurably fail |
+
+The table's quality column is deliberately relative. No row is a universal winner, and a decision recorded without the golden-set numbers that justified it cannot be revisited when the next model appears.
+
+### Embeddings Carry the Data They Encode
+
+A vector looks like an anonymized artifact and is not. Morris and colleagues (*Text Embeddings Reveal (Almost) As Much As Text*, EMNLP 2023) showed that an iterative method that repeatedly corrects a hypothesis and re-embeds it recovered 92% of 32-token inputs exactly from their embeddings, and recovered full names from a dataset of clinical notes. The attack needs query access to the embedding model, which a hosted model's customers all have.
+
+The governance consequences follow directly. A vector index inherits the classification of the text it was built from, so access control, encryption, and residency apply to vectors as they apply to chunks, and the access model in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/) covers the index as well as the document store. Sending a corpus to a hosted embedding API is a data transfer to that provider, under the same agreement and residency analysis as sending it to a generator, with masking options in [PII and Sensitive Data: Masking, Tokenization, Redaction](/ai-systems-architecture/en/security/defenses/pii-handling/). And erasure must reach every index generation, including the old generation kept for rollback during a migration and any backup of it, as [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/) requires.
+
+:::danger[A rollback index is a copy of the data]
+During a migration the old index generation is usually kept for weeks as a rollback target. It holds vectors of documents that may since have been deleted from the new generation. If erasure requests are applied only to the live generation, the rollback copy retains invertible representations of erased personal data, and a rollback restores them to service. Route deletes to every generation that exists, and record retirement of the old generation as part of the erasure trail.
+:::
+
+## What a Re-Indexing Actually Costs
+
+A model change is paid for in five currencies, and the embedding API bill is usually the smallest. The others are calendar time to embed the corpus within rate limits or GPU capacity, memory and storage for two index generations at once during the transition, query-side changes that touch every component consuming vectors, and the engineering time to evaluate, shadow, and cut over. Several of these are hidden until the migration starts.
+
+The hidden consumers deserve a list, because each needs its own migration step. A semantic cache keyed on query embeddings becomes useless at cutover, since its stored keys are in the old space; its similarity threshold must also be recalibrated, as described in [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/). Similarity thresholds anywhere in the pipeline, such as a minimum cosine score for "no relevant evidence" or a near-duplicate cutoff in ingestion, were calibrated on the old model's score distribution and do not transfer, because each model distributes similarity scores differently. Semantic chunking, which places boundaries by embedding distance, changes its boundaries with the model, turning a re-embed into a re-chunk with new chunk identifiers. Clustering, deduplication, topic labels, and lightweight classifiers trained on embeddings all become invalid. And the canonical text must exist: a re-embed needs the exact text that was embedded, including any context prefixes, which is why [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/) stores a canonical document model rather than only the vectors.
+
+### Worked Example: Re-Embedding Twenty Million Chunks
+
+Assume, for illustration, a corpus of 20 million chunks averaging 400 tokens each under the new model's tokenizer, 8 billion tokens in total, currently indexed with a 1,536-dimension model in float32.
+
+Token cost first. At OpenAI's listed price of 0.13 USD per million tokens for `text-embedding-3-large` (model page, as of December 2026), 8,000 million tokens cost 8,000 times 0.13, or 1,040 USD. At the 0.02 USD per million listed for `text-embedding-3-small` (as of December 2026), the same corpus costs 160 USD. A self-hosted model changes the unit: assume a GPU sustains 20,000 tokens per second for a mid-sized encoder (illustrative; measure your own), so 8 billion tokens take 400,000 GPU-seconds, about 111 GPU-hours, which at an assumed 2.50 USD per GPU-hour is about 278 USD.
+
+Calendar time next. Assume a hosted embedding quota of 5 million tokens per minute (illustrative; quotas vary by account and provider), and reserve 40% of it for live query and ingestion traffic, leaving 3 million tokens per minute for the backfill. The backfill takes 8,000 million divided by 3 million, about 2,667 minutes, or 44 hours of continuous running, assuming no throttling, retries, or failed batches. On the self-hosted side, 111 GPU-hours on 8 GPUs take about 14 hours. Either way, the backfill is a multi-day batch job once it is restarted after failures, which is why it needs the checkpointing described in [Checkpointing and Fault Tolerance](https://gorkemsari.github.io/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/) and a budget that cannot starve live traffic, as in [Token-Based Rate Limiting and Quotas](/ai-systems-architecture/en/platform/ai-gateway/token-rate-limiting/).
+
+Memory and storage last, and they dominate. A float32 vector of `d` dimensions takes `4d` bytes before index overhead. The current 1,536-dimension index holds 20 million times 6,144 bytes, about 123 GB of raw vectors. The new model at 3,072 dimensions needs 12,288 bytes per vector, about 246 GB. During the transition both generations exist, about 369 GB, three times the current footprint, and graph indexes such as HNSW keep vectors and links in memory, so the overlap is paid in the most expensive tier of storage for as long as the rollback window lasts. The alternatives change the picture more than any price does.
+
+```mermaid
+xychart-beta
+    title "Raw vector storage for 20M chunks, GB"
+    x-axis ["3072 f32", "1536 f32", "1024 f32", "1024 int8", "1024 binary"]
+    y-axis "GB" 0 --> 260
+    bar [245.8, 122.9, 81.9, 20.5, 2.6]
+```
+*Raw vector bytes only, before index structures. Each step left to right is a configuration the candidate model must be evaluated in, not a free saving.*
+
+The chart shows why dimension and numeric type belong in the selection evaluation rather than in later tuning. Moving from 3,072 float32 to 1,024 float32 cuts raw storage by a factor of three; 1,024 int8 cuts it by twelve; binary codes cut it by almost a hundred. Whether recall survives each step is a property of the model and the corpus, and it is measured on the golden set before the backfill starts, not after. The token bill of 160 to 1,040 USD is noise next to a month of 250 extra gigabytes of index memory, and next to the engineers who run the evaluation and the cutover. The general cost model for such trade-offs is in [Self-Hosted vs. API: Total Cost of Ownership](/ai-systems-architecture/en/economics/understanding-cost/tco/).
+
+The query side adds little cost but a hard constraint. Assume, for illustration, 2 million queries a day at 20 tokens each: 40 million tokens, 5.20 USD a day at 0.13 USD per million. During shadow evaluation every query is embedded twice, once per space, which doubles a negligible number. What it adds is latency if the two embeddings are computed sequentially in the request path, which is why shadow queries run off the request path, as the next section shows.
+
+## Migrating Between Embedding Models Without Breaking Retrieval
+
+A model migration is a blue/green deployment of an index generation: build the new generation next to the old one, verify it, switch traffic atomically, and keep the old one for rollback, as in [Blue/Green Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/blue-green-deployment/). What is specific to embeddings is the unit of the switch. The deployable unit is the pair of an index generation and its query encoder configuration. Switching one without the other, even for a moment, sends queries embedded in one space against vectors in another, and the result is not an error but a ranked list of unrelated chunks.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Planned
+    Planned --> Backfilling: space id and golden set fixed
+    Backfilling --> Backfilling: checkpointed batch done
+    Backfilling --> CatchingUp: corpus snapshot embedded
+    CatchingUp --> Shadowing: dual-write lag near zero
+    Shadowing --> Backfilling: coverage gap found
+    Shadowing --> Live: recall and overlap gates pass
+    Shadowing --> Abandoned: candidate fails gates
+    Live --> RollbackReady: old pair kept serving-ready
+    RollbackReady --> Retired: rollback window closed
+    Retired --> [*]
+    Abandoned --> [*]
+```
+*Lifecycle of an index generation during a model migration. Every transition into Live is a switch of the index and query encoder pair together.*
+
+The `Backfilling` state embeds a snapshot of the corpus from the canonical text store, in checkpointed batches so that a crash resumes from the last completed batch rather than from the beginning. Documents that change during the backfill are the reason for `CatchingUp`. From the moment the backfill starts, the ingestion pipeline writes every new or changed chunk to both generations, each under its own space identity. This is the expand phase of an expand/contract migration, described for schemas in [Zero-Downtime Database Migrations](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/zero-downtime-db-migrations/): both representations are maintained until readers move, and only then is the old one contracted. Deletes are dual-written too, which is what keeps an erased document from surviving in either generation. The update mechanics themselves, how changes are detected and propagated, belong to [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/).
+
+The `Shadowing` state is the evaluation that a golden set cannot provide alone. A sample of production queries is embedded in both spaces off the request path, both generations are searched, and the results are compared, following the approach in [Shadow Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/shadow-deployment/). Two measurements matter. Coverage is the share of chunk identifiers present in the old generation that are also present in the new one, which must be 100% minus intentional deletions; a gap sends the generation back to backfill. Overlap at k is the share of the old top-k results that also appear in the new top-k; it is not a quality metric, since a better model is supposed to return different results, but it locates the queries where the two models disagree, and those queries are the ones to review and to add to the golden set. The promotion gate is the golden-set recall broken down by language and query type, with no segment regressing beyond a set tolerance, not the average.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as Retrieval service
+    participant RG as Generation registry
+    participant EO as Encoder, old space
+    participant EN as Encoder, new space
+    participant IO as Index gen 7
+    participant IN as Index gen 8
+    C->>R: query
+    R->>RG: resolve live pair
+    RG-->>R: gen 7 with old space id
+    R->>EO: embed query, old space
+    R->>IO: search
+    IO-->>R: top-k
+    R-->>C: results
+    par Shadow, off request path
+        R->>EN: embed query, new space
+        R->>IN: search
+        IN-->>R: shadow top-k, logged for comparison
+    end
+    Note over RG: Cutover flips the live pair to gen 8 with new space id in one write
+```
+*Query routing during shadowing and cutover. The registry returns the index and the space identity together, so the service cannot pair an index with the wrong encoder.*
+
+The registry lookup in steps 2 and 3 is the correctness argument. The retrieval service never holds the encoder configuration and the index name as two separate settings that could be changed by two deploys; it resolves one record that names both. Cutover is a single write to that record, which makes it atomic from the service's point of view, and rollback is the same write in reverse, effective on the next query, as long as the old generation is still `RollbackReady` and still receiving dual writes. The parallel block in steps 8 to 10 runs after the response is returned, so shadowing adds load but no user-facing latency. Caches of the resolved pair must have a short lifetime, or some service instances will keep using the old pair after the flip, which is harmless during rollback-ready operation only because the old generation is still current.
+
+### Avoiding a Full Re-Embed: Adapters, Pinning, and the Lexical Leg
+
+Three techniques reduce or postpone the cost of a migration, each with a precise scope. A query-side adapter learns a mapping from the new model's query vectors into the old model's space, so that the existing index keeps serving while queries are encoded by the new model. Vejendla (*Drift-Adapter*, EMNLP 2025) reported that such adapters recovered 95 to 99% of the Recall@10 and MRR (mean reciprocal rank) of a full re-embedding, added less than 10 microseconds of query latency, and cut recompute cost by more than a hundred times relative to full re-indexing or dual-index serving, on the benchmarks in the paper. These are author-reported results from a single paper. An adapter is a bridge for a migration that cannot run immediately, for example when a provider retires the query model before the backfill can finish; it caps quality at the old model's document representations, so it does not deliver the improvement that motivated the switch, and it needs paired embeddings from both models to train and its own golden-set evaluation.
+
+Pinning avoids forced migrations entirely when the weights are under your control. A self-hosted model, stored with its tokenizer and configuration as an artifact with a content hash, can serve the same space for as long as the index exists. Hosted models offer no such guarantee: the provider's deprecation schedule becomes the migration schedule, with the lead-time analysis in [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/). The difference makes the lifecycle a selection criterion, not an afterthought.
+
+The lexical leg of hybrid search does not depend on the embedding model. A system that runs BM25 alongside dense retrieval keeps a model-independent retrieval path through every migration, and a degraded dense leg during a botched cutover is partly masked by it. That is a safety net, not a migration strategy, and the masking also hides the regression from monitoring unless the dense leg is measured on its own.
+
+:::tip[Re-embed from stored text, never from the old vectors]
+Plan every index so that a full re-embed is possible from the canonical text and the recorded space identity alone, without the old model. The day a provider retires a model, the old vectors cannot be converted into anything, and the only inputs that still matter are the exact strings that were embedded, including enrichment prefixes, and a golden set to prove the new generation is not worse.
+:::
+
+## Configuring and Measuring the Embedding Layer
+
+The configuration that matters is the space identity plus the operational settings of the backfill. Recording it as a single versioned object, owned by the index generation, is what makes the registry lookup above possible.
+
+```yaml
+# Illustrative space and generation record; keys are this platform's, not a product's
+space_id: emb-v3-1024-int8-docq
+model: provider-or-local-name@pinned-version
+document_mode: search_document    # or the model's documented prefix
+query_mode: search_query
+output_dimension: 1024            # truncated outputs re-normalized
+normalize: true
+dtype: int8
+max_input_tokens: 2048
+on_overlength: reject             # never silent truncation
+distance: cosine                  # must match the index metric
+preprocessing: canonical-v5+ctx-prefix-v2
+generation: 8
+backfill:
+  checkpoint_every_chunks: 50000
+  max_share_of_quota: 0.6         # leave headroom for live traffic
+```
+
+Three settings carry most of the risk. `on_overlength` turns the provider's truncation into an explicit decision: rejecting over-length chunks sends them back to the chunker, while accepting truncation silently drops their tails from the vector. `distance` must match what the model was trained for and what the index computes; with normalized vectors cosine and dot product agree, and with unnormalized ones they do not. `preprocessing` names the versions of every transformation applied before the call, so that a change to the context prefix generated during enrichment is recognized as a space change, which it is.
+
+Measurement runs at three points. Before selection and before every promotion, golden-set recall at the retrieval depth, broken down by language and query type, decides. During shadowing, coverage and overlap at k locate gaps and disagreements. In production, a small set of signals detects the failures below before users do: the count of vectors per space identity in each generation, which must show exactly one; the rate of truncated or rejected inputs at ingestion; the distribution of vector norms, which moves when normalization changes; and the distribution of top-1 similarity scores per query, whose median shifts sharply when queries and documents stop sharing a space. Score distributions are not comparable across models, so each generation gets its own baseline. Diagnosis of a recall drop that reaches users follows the evidence chain in [Diagnosing RAG Failures: Retrieval or Generation?](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/), where the index generation and space identity are among the first fields to check.
+
+## Failure Modes and Operations
+
+Embedding failures rarely raise errors. Vectors of the right length are accepted by every vector store regardless of the space they came from, and similarity search always returns k results. The symptom is relevance, which is measured, if at all, by evals and user feedback hours or days later.
+
+```mermaid
+timeline
+    title Mixed-space writes after a partial rollout, illustrative
+    Day 1 1000 : Ingestion workers deployed with new model config
+               : Query service still on old config
+    Day 1 1000 to Day 3 : New and changed chunks written in new space
+                        : Same index, same dimension, no errors
+    Day 3 0900 : Support reports answers missing recent policy changes
+    Day 3 1400 : Top-1 score median for fresh docs found far below baseline
+    Day 3 1600 : Writers rolled back, 41k chunks re-embedded in old space
+```
+*An illustrative incident. The new model had the same output dimension as the old one, so nothing rejected the writes.*
+
+This is the most common embedding incident, and it hits the newest documents first, which are often the ones users ask about. Ingestion and query services are deployed independently, and the model configuration lives in each of them. When one is upgraded without the other, the index fills with vectors from two spaces. Old documents remain findable; changed ones vanish from dense retrieval because their new vectors are unrelated to queries in the old space. The fix is structural: both services resolve the space identity from the generation registry instead of from their own configuration, the vector store rejects writes whose space identity does not match the generation, and a per-generation count of space identities alerts on any second value.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Mixed spaces in one index | Writer and reader configs change separately | Recently changed documents stop being retrieved | Count of space ids per generation above one; top-1 score drop for fresh docs | Registry-resolved identity; reject mismatched writes; re-embed affected chunks |
+| Mode mismatch | Missing prefix or wrong input type on one path | Recall drop across the board, no errors | Golden-set recall; score distribution shift at deploy | Mode fields in the space identity; contract tests on the query path |
+| Silent truncation | Chunk longer than the model's input limit | Facts in chunk tails never retrieved but still cited | Truncation counter at ingestion; tokens per chunk versus limit | Reject over-length inputs; re-chunk to the new limit |
+| Normalization drift | Dimension truncation or dtype change without re-normalizing | Ranking skewed toward large-norm vectors | Vector norm distribution | Normalize after truncation; choose cosine when unsure |
+| Partial backfill at cutover | Promotion before coverage is complete | Some documents unreachable after cutover | Coverage gate; per-source chunk counts old versus new | Gate promotion on coverage; roll back the pair |
+| Stale thresholds | Similarity thresholds carried over from the old model | Too many or too few abstentions; cache hits on wrong answers | Abstention rate and cache hit rate step change at cutover | Recalibrate every threshold per generation |
+| Backfill starves live traffic | Backfill and queries share one quota | Rate-limit errors on query embedding, rising latency | 429 rate per caller class | Separate quotas or priorities; cap backfill share |
+| Forced migration | Provider retires the embedding model | Deadline-driven re-index, possibly before evaluation | Deprecation notices tracked per space id | Lifecycle in selection; query-side adapter as a bridge; pinned self-hosted weights |
+
+The stale-threshold row is easy to underestimate. A "no relevant evidence" rule that abstains below a cosine score of 0.75 encodes a fact about the old model's score distribution. A new model may score everything between 0.3 and 0.6, abstaining on every query, or between 0.8 and 0.95, never abstaining. Every threshold is a parameter of the generation, recalibrated on the golden set before promotion. The same applies to poisoning defenses that rely on similarity, covered in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/), because a migration re-embeds whatever adversarial text is in the corpus along with everything else.
+
+:::caution[Same dimension does not mean same space]
+Vector stores validate the length of a vector, not its origin. A migration between two models with the same output dimension, or a change of mode parameter, passes every schema check and corrupts retrieval silently. Treat space identity as a required, validated field of every write, not as documentation.
+:::
+
+## Choosing a Model and Deciding When to Migrate
+
+Choose the embedding model on a golden set drawn from production queries, in every language the system serves, with the production chunker and at the retrieval depth the pipeline uses, after shortlisting from the retrieval subset of MTEB or MMTEB. Include dimension and numeric type in the evaluation, and prefer the smallest configuration whose recall stays within tolerance in every segment, because storage and memory are paid for the life of the index while the quality difference is measured once. Do not choose from a leaderboard average, and do not choose a model whose input limit is below the chunk sizes the chunker produces.
+
+Prefer a self-hosted, pinned model when the corpus is large, long-lived, regulated, or subject to residency limits, because it removes provider-driven migrations and keeps the corpus inside the boundary. Prefer a hosted model when the corpus is moderate, the team cannot operate GPU capacity, and the measured quality gain is real; in that case track the provider's deprecation schedule per space identity and keep the canonical text and golden set ready for a re-embed at any time.
+
+Migrate when the golden set shows a recall gain that matters for the product in the segments that matter, when the current model's lifecycle forces it, or when a reduced dimension or type with equal recall cuts memory enough to pay for the project. Do not migrate for a leaderboard rank, and do not migrate a corpus whose canonical text was not stored; fix the ingestion pipeline first. Do not start a migration without a generation registry that pairs index and encoder, a dual-write path that includes deletes, and a coverage gate. Use a query-side adapter only as a time-limited bridge when a forced deadline arrives before the backfill can complete, never as the destination.
+
+Do not use dense embeddings at all where the queries are identifiers, codes, or exact phrases, where lexical search already meets the recall target, or where the content is structured data better queried at its source; the choice between retrieval shapes is in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/).
+
+## Further Reading
+
+- Niklas Muennighoff, Nouamane Tazi, Loïc Magne, and Nils Reimers, *MTEB: Massive Text Embedding Benchmark*, EACL, 2023.
+- Kenneth Enevoldsen and colleagues, *MMTEB: Massive Multilingual Text Embedding Benchmark*, ICLR, 2025.
+- Aditya Kusupati and colleagues, *Matryoshka Representation Learning*, NeurIPS, 2022.
+- John X. Morris, Volodymyr Kuleshov, Vitaly Shmatikov, and Alexander M. Rush, *Text Embeddings Reveal (Almost) As Much As Text*, EMNLP, 2023.
+- Harshil Vejendla, *Drift-Adapter: A Practical Approach to Near Zero-Downtime Embedding Model Upgrades in Vector Databases*, EMNLP, 2025.
+- Jianlv Chen and colleagues, *BGE M3-Embedding: Multi-Lingual, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation*, arXiv 2402.03216, 2024.

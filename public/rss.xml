@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Thu, 24 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Fri, 25 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Embedding Model Selection and Re-Indexing Cost</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/</link>
+      <guid isPermaLink="false">retrieval/ingestion-indexing/embedding-models#2026-12-25</guid>
+      <pubDate>Fri, 25 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How to choose an embedding model on your own corpus, what binds an index to one model, and what re-embedding costs in tokens, time, and memory.</description>
+    </item>
     <item>
       <title>Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/</link>
