@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Fri, 25 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sat, 26 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Güncellik ve Artımlı Indexleme</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/</link>
+      <guid isPermaLink="false">retrieval/ingestion-indexing/incremental-indexing#2026-12-26</guid>
+      <pubDate>Sat, 26 Dec 2026 06:00:00 +0000</pubDate>
+      <description>RAG index&#x27;leri kaynak değişikliklerini nasıl yakalar, düzenleme ve silmeleri karışık sürüm olmadan uygular, bayatlığı SLO ve mutabakatla sınırlar.</description>
+    </item>
     <item>
       <title>Embedding Model Seçimi ve Yeniden Indexleme Maliyeti</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/</link>

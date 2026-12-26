@@ -1,3 +1,319 @@
 ---
 title: Güncellik ve Artımlı Indexleme
+description: RAG index'leri kaynak değişikliklerini nasıl yakalar, düzenleme ve silmeleri karışık sürüm olmadan uygular, bayatlığı SLO ve mutabakatla sınırlar.
+lastUpdated: 2026-12-26
 ---
+
+Güncellik (freshness), bir retrieval index'inin kaynaklarıyla ne kadar süre çelişebileceğine konan sınırdır: bir kaynak sistemde commit edilen bir değişiklik (bir politikanın düzenlenmesi, bir sayfanın silinmesi, bir yetkinin daraltılması) ile retrieval'ın bu değişikliği yansıttığı an arasındaki süre. Artımlı indexleme (incremental indexing), index'i yeniden kurmadan bu sınırı küçük tutan mekanizmadır: hangi dokümanların değiştiğini tespit eder, yalnızca onları yeniden işler ve eski chunk'larını yerinde değiştirir. Bu mekanizmaya sahip olmayan bir RAG sistemi ya index'i bir takvime göre yeniden kurar ve tam bir yeniden kurulum aralığı kadar eski yanıtlar verir ya da değişiklikleri elle biriktirir; ta ki birisi asistanın geçen ay geri çekilen bir politikayı hâlâ alıntıladığını fark edene kadar.
+
+Zorluk "düzenlenen dosyayı yeniden indexle" adımında değil, onun etrafındaki her şeydedir. Değişiklik akışları olayları düşürür, çoğaltır ve sıralarını karıştırır. Silmeler, en yaygın tespit yöntemine görünmezdir. Bir doküman onlarca chunk'tır ve bunları değiştirmek, bir vector store'un atomik hale getirmediği çok kayıtlı bir güncellemedir. Approximate nearest neighbor index'lerinin çoğu silmeyi işaretleyerek yapar; dolayısıyla index değişim yükü altında bozulur. Kullanıcının gördüğü yanıt da index güncellemesinin dokunmadığı cache'lerden geçer.
+
+Temel trade-off bayatlık, maliyet ve kısmi hata altında doğruluk arasındadır. Gecelik tam yeniden kurulum basittir, her zaman yakınsar ve hiçbir zaman bir gün artı bir kurulum süresinden daha bayat olmaz. Olay güdümlü artımlı bir pipeline bayatlığı dakikalara indirebilir; ama sıralama, idempotency, garbage collection ve mutabakat (reconciliation) ekler ve bunların her biri sessizce başarısız olabilir. Doğru tasarım, ürünün güncellik gereksinimini karşılayan en yavaş tasarım artı olayları kaybolduğunda artımlı yolu yakınsatan bir mutabakat yoludur.
+
+```mermaid
+flowchart LR
+    SRC["Source commit"] --> DET["Change detection"]
+    DET --> Q["Change queue, per-doc ordering"]
+    Q --> DEB["Debounce and coalesce"]
+    DEB --> PIPE["Parse, chunk, embed"]
+    PIPE --> W["Index write"]
+    W --> VIS["Index visibility, refresh or consistency level"]
+    VIS --> RET["Retrieval"]
+    RET --> CACHE["Answer and semantic caches"]
+    CACHE --> USER["User sees the change"]
+    REC["Reconciliation, full listing diff"] -.->|"repairs missed changes"| Q
+```
+*Bir kaynak commit'inden değişmiş bir yanıta uzanan güncellik yolu. Her kutu gecikme ekler; noktalı yol, tespit adımının kaçırdığı değişiklikleri geri kazanan tek yoldur.*
+
+Herhangi bir mekanizmadan önce yolun iki özelliği önemlidir. Güncellik uçtan ucadır: index güncelken bir semantic cache, eski sürümden üretilmiş bir yanıtı time to live süresi boyunca sunmaya devam edebilir. Normal işleyişin tek bir giriş noktası vardır, değişiklik tespiti; hataları en az görünen aşama da odur. Noktalı mutabakat yolu, her gerçek kaynak sistemde tespitin kayıplı olması yüzünden vardır.
+
+## Güncellik Sözleşmesi ve Kapsamadıkları
+
+Bir güncellik sözleşmesi işlem ve kaynak başına, gecikme üzerinde bir yüzdelik sınırı olarak ifade edilir: örneğin politika deposundaki düzenlemelerin %95'i 10 dakika içinde, silmelerin %99'u 15 dakika içinde retrieval'a yansır ve türü ne olursa olsun her değişiklik 24 saat içinde yansır. Silmeler ve yetki değişiklikleri ayrı satırlar alır, çünkü hata maliyetleri farklıdır. Geciken bir düzenleme güncelliğini yitirmiş bir yanıt verir; geciken bir silme geri çekilmiş bir dokümanı sunar; geciken bir yetki değişikliği bir dokümanı artık okuyamayabilecek birine sunar. 24 saatlik satır yakınsama sınırıdır ve onu yalnızca mutabakat garanti edebilir, çünkü olay yolu değişiklik kaybettiğinde bile geçerli olması gereken sınır budur.
+
+Sözleşmenin, ifade etmesi uygulamasından kolay olan bir doğruluk yarısı vardır. Her kaynak doküman için retrieval ya o dokümanın tam olarak bir sürümünün, yani pipeline'ın işlediği en son sürümün chunk'larını döndürür ya da doküman silinmişse hiçbir şey döndürmez. İki sürüm hiçbir zaman aynı sorgu için yarışmaz ve silinmiş bir doküman, silmesi işlendikten sonra hiçbir zaman döndürülmez. Gecikme sınırını karşılayan ama bazen aynı dokümanın eski ve yeni chunk'larını yan yana döndüren bir pipeline hızlıdır ve yanlıştır: generator aynı otoriteye sahip iki çelişkili ifade görür ve grounding hangisinin kaynak gösterileceğini ayırt edemez.
+
+Sözleşmenin kapsamadıkları da aynı derecede önemlidir. Kaynağı doğru yapmaz: iki klasör aynı politikanın 2025 ve 2026 sürümlerini ayrı dosyalar olarak tutuyorsa ikisi de güncel dokümandır ve güncellik ikisini de sadakatle indexler. Index'in dışında, ondan türetilmiş hiçbir şeyin bayatlığını sınırlamaz: cache'lenmiş yanıtlar, konuşma memory'si, graph community raporları ve fine-tuning ile elde edilmiş ağırlıkların hepsinin kendi geçersizleştirmesi vardır. İçeriğin kendi geçerlilik tarihi hakkında da hiçbir şey söylemez: dün düzenlenmiş bir doküman geçen yıl süresi dolmuş bir kuralı anlatıyor olabilir.
+
+:::note[Index'in güncelliği ile içeriğin geçerliliği]
+Index güncelliği, retrieval'ın kaynaklarla uyuşup uyuşmadığını ölçer. İçerik geçerliliği, yani kaynağın dünyayı hâlâ doğru anlatıp anlatmadığı, kaynağın ve sahiplerinin bir özelliğidir. İkisini metadata birleştirir: kaynak sistemden kopyalanan bir yürürlük tarihi, bir son geçerlilik tarihi ya da bir "yerine geçen" referansı, retrieval'ın süresi dolmuş içeriği filtrelemesini veya sıralamada geri itmesini ve generator'ın "şu tarih itibarıyla" ifadesi kullanmasını sağlar. Kaynak metadata'sının çıkarılması [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) sayfasına aittir; bu sayfa yalnızca bu alanlar değiştiğinde içerikle birlikte yeniden indexlenmesini şart koşar.
+:::
+
+### Çalışılmış Örnek: Kaynak Commit'inden Yanıta Gecikme Bütçesi
+
+Örnek olarak, push bildirimleri olan bir doküman deposu üzerinde olay güdümlü bir pipeline varsayın. Bildirim, p95'te commit'ten 30 saniye sonra gelir. Kuyrukta 20 saniye bekler. Pipeline 120 saniye debounce uygular; böylece bir editörün otomatik kayıt patlaması yirmi değil, tek bir yeniden indexlemeye dönüşür. Parsing p95'te 45 saniye, bir mikro batch içinde chunking ve embedding 30 saniye, index yazımı ve onu aranabilir kılan refresh 5 saniye sürer. Toplam 250 saniyedir; dört dakikadan biraz fazla, 10 dakikalık bir SLO'nun rahatça içinde.
+
+```mermaid
+gantt
+    title Illustrative p95 lag budget for one edit, in seconds
+    dateFormat X
+    axisFormat %s
+    section Pipeline
+    Notification delay   :a1, 0, 30s
+    Queue wait           :a2, after a1, 20s
+    Debounce window      :a3, after a2, 120s
+    Parse                :a4, after a3, 45s
+    Chunk and embed      :a5, after a4, 30s
+    Write and refresh    :a6, after a5, 5s
+    section Answer path
+    Semantic cache TTL   :a7, after a6, 3600s
+```
+*Her sayı bir varsayımdır. Pipeline toplam 250 saniye sürer; ardından gelen bir saatlik cache time to live'ı kullanıcının gördüğü gecikmeye hâkim olur.*
+
+Grafik, gecikme bütçelerinin neden uçtan uca yazılması gerektiğini gösterir. Pipeline'daki en büyük kalem debounce penceresidir; iki dakikalık bayatlığı çok daha az yeniden işlemeyle takas eden bilinçli bir tercihtir. En büyük kalem ise pipeline'da değildir: bir saatlik time to live'a sahip bir semantic cache, index doğru hale geldikten sonra 3.600 saniyeye kadar eski sürümden üretilmiş bir yanıtı sunmaya devam eder; bu da en kötü durumu 3.850 saniye yapar. Push bildirimlerini 15 dakikada bir polling ile değiştirmek başa 900 saniyeye kadar ekler. İkisi de gecikmeyi index yazımında ölçen bir metriğe görünmezdir. Cache için çözüm, her kaydın hit oranını düşüren daha kısa bir time to live değil, aşağıda ele alınan, kaynak doküman sürümlerine bağlı geçersizleştirmedir.
+
+### Index'in Ötesinde Güncellik: Cache'ler, Türetilmiş Artefaktlar ve Tarihler
+
+Bir index güncellemesi retrieval'ın ne döndürdüğünü değiştirir. Önceki retrieval'lardan hesaplanmış olanı değiştirmez ve bir RAG sistemindeki birçok depo tam olarak bunu tutar.
+
+Semantic ve birebir yanıt cache'leri, soruya göre anahtarlanmış üretilmiş yanıtları tutar. Bir dokümanın 6. sürümünden üretilmiş cache'lenmiş bir yanıt, 8. sürüm canlıya geçtikten çok sonra da time to live'ına göre geçerli kalır. Sürüme bağlı geçersizleştirme bunu çözer: her cache kaydı üretildiği doküman kimliklerini ve sürümlerini kaydeder; bir registry geçişi ya da tombstone, eski sürüme atıf yapan her kaydı çıkaran bir olay yayınlar. Olay tabanlı ve sürümlü anahtarlar dahil genel geçersizleştirme teknikleri [Önbellek Geçersizleştirme: TTL, Olay Tabanlı ve Versiyonlu Anahtarlar](https://gorkemsari.github.io/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasındadır; AI'a özgü kısım, bir yanıtın bağımlılık kümesinin ancak retrieval'dan sonra bilinmesidir, bu yüzden [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasında tartışıldığı gibi üretim anında kayda yazılmalıdır. Provider tarafındaki prompt cache'leri doğruluk için geçersizleştirme gerektirmez: birebir token önekleriyle eşleşirler, dolayısıyla değişmiş doküman metni yalnızca ıskalar.
+
+Türetilmiş artefaktlar aynı bağımlılığı taşır. Bir doküman özeti, çıkarılmış bir varlık, bir graph community raporu ya da agent memory'sine yazılmış bir olgu belirli bir sürümden hesaplanmıştır ve hiçbiri chunk'ların yeniden indexlenmesiyle güncellenmez. Her birinin, [AI Çıktıları için Data Lineage ve Provenance](/ai-systems-architecture/tr/data-governance/quality-provenance/lineage-provenance/) sayfasının konusu olan kaynak doküman sürümlerine bir lineage'a ve registry bir değişiklik bildirdiğinde onu yeniden kuran ya da çıkaran bir sahibe ihtiyacı vardır. En zor durum memory'dir; çünkü sonradan değişmiş bir dokümandan yazılmış bir olgu, memory katmanı bir referans kaydetmediyse dokümana hiçbir atıf taşımadan oturumlar boyunca kalıcı olur; bu depo [Agent State ve Memory Yönetimi](/ai-systems-architecture/tr/agents/agent-patterns/state-and-memory/) sayfasında ele alınır.
+
+Zamana duyarlı sorular güncel bir index'ten fazlasını gerektirir. Biri diğerinin yerine geçtiği için iki güncel doküman çeliştiğinde retrieval ikisini de döndürür ve context hangisinin hangisi olduğunu söylemedikçe generator'ın yenisini tercih etmesinin güvenilir bir yolu yoktur. Güç sırasına göre üç önlem işe yarar: kaynak metadata'sı süresi dolmuş ya da yerine yenisi gelmiş olarak işaretlenen dokümanları filtrelemek; generator'ın tarihi belirtebilmesi ve grounding denetleyicisinin onu doğrulayabilmesi için her chunk'ın yürürlük tarihini ve son değiştirilme tarihini context'e geçirmek; ve sıralamada yeniliğe ağırlık vermeyi yalnızca yeniliğin doğru eşitlik bozucu olduğu sorgu sınıflarında uygulamak, çünkü yeniliği genel olarak öne çıkarmak kararlı referans materyalini bu haftanın küçük düzenlemelerinin altına iter.
+
+:::tip[Güncelliği canary dokümanlarla, uçtan uca ölçün]
+Her prodüksiyon kaynağına bir takvime göre benzersiz bir token içeren sentetik bir doküman yazın, onu düzenleyin, sonra silin ve beklenen yanıt görünüp kaybolana kadar yalnızca index'i değil, yanıt yolunun tamamını sorgulayın. Ölçülen süreler; tespit, kuyruklar, index görünürlüğü ve cache'ler dahil, kaynak başına düzenleme ve silmeler için gerçek güncellik gecikmesidir. Yanıtı değişmeyi bırakan bir canary, bir kaynağın değişiklik yolunun bozulduğuna dair en erken alarmdır; çoğu zaman mutabakattan ya da bir kullanıcıdan günler önce. Canary'leri gerçek kullanıcıların retrieve edemeyeceği bir tenant ya da yetki kapsamında tutun.
+:::
+
+## Değişiklikleri Tespit Etmek, İz Bırakmayanlar Dahil
+
+Değişiklik tespiti, güncel durumu index'in tuttuğundan farklı olabilecek doküman kimliklerinin akışını üretir. Kullanımda beş mekanizma vardır ve gerçek kurulumlar en az ikisini birleştirir, çünkü her biri farklı biçimde başarısız olur.
+
+Zaman damgası polling'i, kaynaktan saklanan bir imleçten, yani high-water mark'tan sonra değiştirilmiş her öğeyi ister ve imleci görülen en yeni zaman damgasına ilerletir. Kaynaktan bir değiştirilme zamanı alanından başka hiçbir şey gerektirmez; çoğu connector'da varsayılan olmasının sebebi budur. İki yapısal kör noktası vardır. İmleçle aynı zaman damgasında değiştirilmiş ya da poller'ınkinden biraz geride bir saatle commit edilmiş öğeler, her polling bir önceki pencereyle bir pay kadar örtüşüp tekilleştirme yapmadıkça atlanabilir. Silinmiş bir öğenin de bildireceği bir değiştirilme zamanı yoktur: yalnızca var olmayı bırakır, dolayısıyla polling onu hiç görmez.
+
+Sürdürülebilir token'lı değişiklik akışları ikisini de çözer. Kaynak bir değişiklik günlüğü tutar ve istemciye bu günlükteki konumunu gösteren bir token verir. Microsoft Graph'ın drive öğeleri için delta sorgusu, değişmiş öğelerin sayfalarını ve ardından bir sonraki tur için bir `deltaLink` döndürür ve silinmiş öğeleri bir `deleted` facet'iyle işaretler; dokümantasyonu, akışın her değişikliği değil her öğenin en son durumunu gösterdiğini, aynı öğenin birden fazla kez görünebileceğini ve son görünenin geçerli olduğunu, fazla eski bir token'ın tam bir listelemeyi başlatan bir bağlantıyla `410 Gone` döndürdüğünü ve ardından istemcinin sonucu kendi durumuyla karşılaştırması gerektiğini belirtir (Aralık 2026 itibarıyla). Google Drive'ın changes API'si aynı kalıbı bir başlangıç sayfa token'ı, sayfalar sürdükçe `nextPageToken` ve bir sonraki polling için `newStartPageToken` ile izler. Akışlar silmelerin en iyi kaynağıdır ve hata biçimleri token'ın süresinin dolmasıdır; bu, artımlı bir istemciyi tek bir durum kodundan başka uyarı olmadan tam bir yeniden listelemeye dönüştürür.
+
+Push bildirimleri istemciye bir şeyin değiştiğini söyler; böylece istemci boştaki bir kaynağı polling ile yoklamaz. Bunlar veri değil, ipucudur. Google'ın `changes.watch` bildirimleri değişiklik ayrıntısı taşımaz, bu yüzden istemci bir bildirim geldiğinde değişiklik akışını sorgular. Microsoft Graph subscription'larının sınırlı bir ömrü vardır; Aralık 2026 itibarıyla subscription referansına göre drive öğeleri için en fazla 42.300 dakika (30 günden biraz az) ve yenilenmezlerse teslimatı bırakırlar. Amazon S3 olay bildirimleri, olayların gerçekleştiği sırayla gelmez; olayın `sequencer` alanı tek bir nesne anahtarı için, yalnızca nesne oluşturma ve silme olaylarını sıralar ve AWS ayrı bir index tutulurken bu değerin saklanıp karşılaştırılmasını önerir (S3 dokümantasyonu, Aralık 2026 itibarıyla). Dolayısıyla yalnızca bildirime dayanan bir tasarım; bir subscription süresi dolduğunda, alıcı uç nokta kaynağın retry penceresinden uzun süre kapalı kaldığında ya da sıralama varsayıldığında değişiklik kaybeder.
+
+Change data capture, bir veritabanı kaynağının commit günlüğünü okur ve silmeler dahil her satır değişikliğini anahtar başına commit sırasıyla yayar; snapshot alma ve günlük saklama dahil mekanikleri [Değişiklik Verisi Yakalama (CDC): Gerçek Zamanlı Senkronizasyon](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) sayfasındadır. Bir RAG index'ine özgü olan, satırın nadiren retrieval birimi olmasıdır: bir ürünün öznitelik tablosundaki bir değişiklik, üretilmiş bir ürün açıklamasının metnini değiştirebilir; bu yüzden yakalama akışının satırlardan onlardan kurulan dokümanlara eşlenmesi gerekir.
+
+Tam listeleme farkı (full listing diff), kaynaktaki her kimliği ve sürümü listeler ve listeyi index'in registry'siyle karşılaştırır. Değişiklik akışı olmayan kaynaklardaki silmeler ve diğer tüm yolların kaybettiği değişiklikler dahil her şeyi tespit eden tek mekanizmadır ve her çalıştırmada kaynağın tam bir listelemesine mal olur. Önce klasör ya da aralık başına özetleri karşılaştırıp yalnızca özeti farklı olan aralıklara inmek, karşılaştırmayı corpus boyutuyla değil sapma miktarıyla orantılı hale getirir; bu, [Anti-Entropy: Okuma Onarımı ve Merkle Ağaçları](https://gorkemsari.github.io/distributed-systems/tr/data-management/replication/anti-entropy-merkle/) sayfasında anlatılan anti-entropy tekniğinin replikalar arasında değil, bir kaynak ile onun index'i arasında uygulanmasıdır.
+
+| Mekanizma | Silmeleri görür | Sıralama | Tipik gecikme | Sessiz hata | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Zaman damgası polling'i | Hayır | Yok; imleç örtüşmesi gerekir | Polling aralığı | Saat kayması ve eşit zaman damgası atlamaları | Yalnızca değiştirilme zamanı alanı olan kaynaklar; her zaman mutabakatla birlikte |
+| Token'lı değişiklik akışı | Evet, değişiklik kaydı olarak | Akış başına, çoğu zaman yalnızca en son durum | Akışın polling aralığı | Token süresinin dolması ve tam yeniden listeleme | Akış sunan SaaS doküman depoları (drive'lar, wiki'ler, ticket sistemleri) |
+| Push bildirimleri | Kaynağa bağlı | Genellikle garanti edilmez | Saniyeler | Süresi dolmuş ya da düşmüş subscription; kaybolan teslimatlar | Bir akış ya da polling üzerinde gecikmeyi düşürmek; asla tek başına |
+| Change data capture | Evet | Anahtar başına commit sırası | Saniyeler | Bir kesinti sırasında günlük saklama süresinin aşılması | Günlüğünü okuyabildiğiniz veritabanı tabanlı corpus'lar |
+| Tam listeleme farkı | Evet | Geçerli değil | Mutabakat aralığı | Neredeyse yok, listeleme maliyeti karşılığında | Her kaynak için yakınsama garantisi |
+
+Yönetilen indexer'lar aynı tercihleri açıkça yapar. Azure AI Search'ün blob indexer'ları değişiklikleri depolama zaman damgalarından otomatik olarak tespit eder; ancak dokümantasyonu bir indexer'ın nesne silmeyi izlemediğini belirtir: native blob soft delete ya da bir soft-delete metadata sütunu biçiminde bir silme tespit politikası yapılandırılmadıkça silinmiş blob'lar yetim dokümanlar bırakır ve politikanın ilk indexer çalıştırmasından itibaren yerinde olması gerekir, çünkü politika eklenmeden önce yapılan silmeler index'te kalır (Aralık 2026 itibarıyla). Tasarım dersi bu ürünün ötesine genellenir. Silme tespiti bir kaynak bağlanırken verilen bir karardır ve bu karar olmadan bağlanan bir kaynak ilk günden yetim biriktirir.
+
+:::caution[Değiştirilme zamanına dayalı polling bir silmeyi asla görmez]
+"İmleçten bu yana ne değişti" diye soran bir connector düzenlemeleri ve oluşturmaları alır, silmelere ise yapısal olarak kördür; çünkü silinmiş bir öğenin değiştirilme zamanı yoktur. Yalnızca böyle bir connector'la beslenen bir RAG index'i, hukuki sebeplerle silinmiş olanlar dahil her silinmiş dokümanı sonsuza kadar retrieve edilebilir tutar. Her polling connector'ını bir silme mekanizmasıyla eşleştirin: kaldırmaları bildiren bir değişiklik akışı, kaynakta bir soft-delete bayrağı ya da silme SLO'sunun tolere edebileceği bir takvimle tam listeleme farkı.
+:::
+
+## Bir Değişikliği Uygulamak: Karışık Sürüm Olmadan Doküman Bazında Değiştirme
+
+Bir doküman kimliğinin değiştiği bilindiğinde pipeline, o dokümanın chunk'larını retrieval'ın aynı anda iki sürümünü asla döndürmeyeceği ve onu tamamen kaybetmeyeceği biçimde değiştirmelidir. Doğruluğun birimi doküman, depolamanın birimi ise chunk'tır; dolayısıyla değiştirme, genellikle çok kayıtlı transaction sunmayan bir depoda çok kayıtlı bir güncellemedir. Bunu güvenli kılan mekanizma bir doküman registry'sidir: vector store'un dışında, her kaynak doküman için bir satır tutan, küçük ve güçlü tutarlı bir tablo. Satırda dokümanın kimliği, görülen en yüksek kaynak sürümü, retrieval'ın döndürebileceği canlı sürüm, varsa o anda kurulmakta olan sürüm, durumu ve canlı chunk'ları üreten pipeline ve chunker sürümleri bulunur.
+
+Her değişiklik altı adımda uygulanır. Birincisi, olay bir ipucu olarak ele alınır: bir dokümanı ve kaynak sağlıyorsa bir sürümü (bir entity tag, bir sequencer, bir değişiklik günlüğü konumu) adlandırır. Bu sürüm registry'de kayıtlı en yüksek sürümden yeni değilse olay ya bir kopyadır ya da sırasız gelmiştir ve düşürülür. İkincisi, pipeline olay yüküne güvenmek yerine dokümanın güncel durumunu kaynaktan okur. Bu tek kural pipeline'ı sıralama karışıklığına duyarsız yapar: hangi olay gelirse gelsin pipeline en son içeriği indexler ve kaydettiği sürüm okuduğu sürümdür. Üçüncüsü, içerik bölümün diğer sayfalarında anlatıldığı gibi parsing, chunking ve embedding'den geçer ve her yeni chunk kaydı doküman sürümünü ve dokümanın güncel erişim kontrol listesini taşır. Dördüncüsü, yeni chunk'lar index'e yeni sürüm altında yazılır; retrieval hâlâ onları yok sayar. Beşincisi, registry'nin canlı sürümü bir compare-and-set ile eski sürümden yenisine çevrilir; bu, tüm güncellemenin tek atomik adımıdır. Altıncısı, eski sürümün chunk'ları garbage collection olarak asenkron biçimde silinir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Source system
+    participant C as Change consumer
+    participant G as Doc registry
+    participant P as Parse chunk embed
+    participant X as Vector index
+    participant R as Retriever
+    S-->>C: change hint, doc D, version 7
+    C->>G: is 7 newer than seen version 6
+    G-->>C: yes, proceed
+    C->>S: read current content of D
+    S-->>C: content at version 8
+    C->>P: process D at version 8
+    P->>X: upsert chunks of D v8, ACL attached
+    C->>G: compare-and-set live 6 to 8
+    Note over R,X: retriever drops chunks whose version is not live
+    R->>X: search
+    X-->>R: candidates incl. D v6 and D v8 chunks
+    R->>G: live versions for candidate docs
+    G-->>R: D is at 8
+    R->>R: keep v8, drop v6, backfill
+    C->>X: delete chunks of D v6
+```
+*Tek bir değişikliğin uygulanması. İpucu 7. sürümü adlandırdı, kaynak zaten 8'deydi ve pipeline 8'i indexledi. Retrieval'ın döndürdüğünü yalnızca 8. adım değiştirir.*
+
+Diyagram, doğruluk argümanını taşıyan iki özelliği gösterir. 4. ve 5. adımlar sıralama karışıklığını zararsız kılar: 7. sürümün ipucu 8. sürümün indexlenmesine yol açtı ve 8. sürümün ipucu daha sonra geldiğinde, registry 8'i zaten gördüğü için 2. adım onu düşürür. 8. adım ile 12-14. adımlar, değiştirmeyi retrieval açısından atomik yapar: compare-and-set'e kadar yeni chunk'lar vardır ama filtrelenir; ondan sonra eskiler filtrelenir; hiçbir anda ikisi birden kabul edilmez. Dolayısıyla 15. adımdaki garbage collection doğruluk yolunda değildir ve ondan önceki bir çökme, bir süpürücünün kaldıracağı yalnızca görünmez chunk'lar bırakır.
+
+Çökme güvenliği, her adımı idempotent ve sürüme göre anahtarlı yapmaktan gelir. 7. adımdan sonraki bir çökme, hiçbir registry satırının işaret etmediği yeni chunk'lar bırakır; aynı sürümü yeniden işlemek onları aynı chunk kimlikleri altında yeniden yazar, çünkü [Chunking Stratejileri](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) sayfasında belirtildiği gibi chunk kimlikleri doküman kimliğinden, doküman sürümünden, chunker sürümünden ve chunk aralığından türetilir. 8. adımdan sonraki bir çökme, retrieval'ın zaten yok saydığı eski chunk'lar bırakır. Periyodik bir süpürücü, sürümü dokümanı için ne canlı ne de kurulmakta olan her chunk'ı siler. Teslimatın kendisi at-least-once'tır ve tüketici doküman ve sürüm üzerinden tekilleştirme yapar; bu, [Inbox Deseni ve Idempotent Consumer'lar](https://gorkemsari.github.io/distributed-systems/tr/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/) sayfasındaki desendir.
+
+Sürüm filtresi, bir aday kümesindeki birkaç düzine farklı doküman için tek bir toplu registry sorgusuna mal olur ve aday eler; bu yüzden retriever'ın boşlukları doldurmak için fazladan getirmesi gerekir. Her chunk üzerinde index içi bir `live` bayrağı bu sorguyu ortadan kaldırır; ama onu yeni sürümde açıp eski sürümde kapatmak iki yazımdır ve bir sorgunun iki sürümü birden mi yoksa hiçbirini mi göreceğine bu durumda deponun tutarlılığı karar verir. Registry filtresi daha güvenli varsayılandır.
+
+```text
+on_change(doc_id, hinted_version):
+    reg = registry.get(doc_id)
+    if hinted_version is known and hinted_version <= reg.seen_version: return   # duplicate or stale
+    current = source.read(doc_id)                     # fetch latest, ignore event payload
+    if current is NOT_FOUND: return tombstone(doc_id)
+    v = current.version
+    if v <= reg.live_version: return
+    registry.mark_building(doc_id, v)
+    chunks = chunk(parse(current.content), chunker_version)
+    for c in chunks:
+        c.vector = embed_cache.get(hash(c.embed_input, space_id)) or embed(c)
+        c.acl = current.acl                           # ACL travels with the content
+    index.upsert(chunks, doc_version=v)
+    registry.cas_live(doc_id, expected=reg.live_version, new=v)   # the atomic switch
+    gc_queue.push(doc_id, reg.live_version)           # old chunks, deleted later
+```
+
+Erişim kontrol listesinin içerikle aynı kayıtlarda taşınmasının sebebi [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında verilen sebeptir: içeriği değişmiş ve yetkileri daraltılmış bir doküman, yeni içerik ve eski yetkilerle asla görünür olmamalıdır. Yalnızca yetkiyi etkileyen bir değişiklik, aynı doküman için kuyrukta bekleyen her içerik değişikliğinden önce, canlı sürümün chunk'ları üzerinde bir metadata güncellemesi olarak uygulanır ve kendine ait, daha sıkı bir SLO'ya sahiptir; kalan pencereyi o sayfada anlatılan geç bağlanan kontrol kapsar.
+
+### Silme Bir Durumdur, Eksik Bir Satır Değil
+
+Bir silme sabit bir sırayla uygulanır. Registry satırı önce tombstone durumuna geçer; bu, aynı sürüm filtresi üzerinden dokümanı retrieval'dan anında çıkarır. Ardından chunk'larının fiziksel silinmesi, sonra dokümandan türetilmiş her şeyin geçersizleştirilmesi gelir: ona atıf yapan cache'lenmiş yanıtlar, üretilmiş özetler, graph raporları ve memory kayıtları. Son olarak, saklama kuralları izin verdikten sonra tombstone'un kendisi ve eski index nesillerindeki ve snapshot'lardaki her kopya temizlenir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Building: first seen in source
+    Building --> Live: chunks written, registry switched
+    Live --> Rebuilding: newer source version detected
+    Rebuilding --> Live: new version switched, old chunks queued for GC
+    Rebuilding --> Live: build failed, previous version stays live
+    Live --> AclUpdating: permission-only change
+    AclUpdating --> Live: ACL metadata updated on live chunks
+    Live --> Tombstoned: delete detected
+    Rebuilding --> Tombstoned: delete detected during build
+    Tombstoned --> Purged: chunks, derived artifacts, snapshots removed
+    Tombstoned --> Building: document restored in source
+    Purged --> [*]
+```
+*Registry'de tek bir kaynak dokümanın yaşam döngüsü. Retrieval yalnızca Live sürümü döndürür; Tombstoned, herhangi bir fiziksel silme çalışmadan önce dokümanı retrieval'dan çıkarır.*
+
+Operasyonel ağırlığı iki geçiş taşır. Başarısız bir yeniden kurulum önceki sürümle `Live` durumuna döner: yeni sürümü parse edilemeyen bir doküman son sağlam sürümünü sunmaya devam eder. Bu genellikle doğru varsayılandır, ama doküman artık bayattır ve güncellik metriklerinin onu sayabilmesi için registry'nin bu durumu göstermesi gerekir. `Tombstoned` durumundan `Building` durumuna geri dönüş, geri dönüşüm kutusundan yapılan geri yüklemeleri kapsar; bazı kaynaklar bunu yeni bir oluşturma, bazıları silmenin geri alınması olarak bildirir. İkisini de "güncel durumu oku ve yeniden kur" olarak ele almak tüketiciyi basit tutar. Bir listelemeden kaybolup bir saat sonra yeniden görünen bir doküman, eski bir tombstone'lu kopyadan diriltilmemelidir, çünkü yokken yetkileri değişmiş olabilir.
+
+:::danger[Tombstone bir dokümanı gizler, silmez]
+Tombstone'lu bir doküman retrieval'a görünmez; ama chunk'ları, vektörleri ve türetilmiş artefaktları index'te, silindi olarak işaretlenmiş graph düğümlerinde, rollback için tutulan eski index nesillerinde, snapshot'larda ve yedeklerde hâlâ bulunabilir. Embedding'ler girdi metinlerinin büyük bölümünü geri kazanmak için tersine çevrilebilir; dolayısıyla bu kopyalar dokümanla aynı hassas veriyi taşır. Bir silme aynı zamanda bir silme yükümlülüğüyse ancak fiziksel silme, onu yalnızca işaretlemiş yapıların sıkıştırılması (compaction) ve her kopyanın süresinin dolması tamamlandığında, doküman başına izlenerek tamamlanmış sayılır. Yükümlülükler [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasındadır.
+:::
+
+### Yalnızca Değişeni Yeniden Embed Etmek
+
+Tek bir paragraftaki düzenleme, bütün dokümanın değil bir iki chunk'ın embedding'ine mal olmalıdır. Bunun gerçekleşip gerçekleşmediğine iki mekanizma karar verir. Birincisi, birebir embedding girdisinin, yani chunk metni artı varsa önekinin hash'i ile [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında anlatılan embedding uzayı kimliğine göre anahtarlanmış, içerik adresli bir embedding cache'idir. Metni değişmemiş bir chunk, doküman sürümü kimliğin parçası olduğu için yeni bir chunk kimliği alır, ama saklanan vektörü yeniden kullanır. İkincisi, chunker'ın yerelliğidir: bir düzenlemenin, düzenlemeden uzaktaki chunk'ların sınırlarını değiştirip değiştirmediği.
+
+Chunking stratejisi tam da yerellik noktasında bir artımlı indexleme kararına dönüşür. Yapıya duyarlı chunking, doküman modelinden gelen bölüm ve paragraf sınırlarından keser; böylece bir paragraf eklemek o bölümün chunk'larını değiştirir, diğerlerini byte düzeyinde aynı bırakır. Sabit boyutlu token pencerelerinin hiç yerelliği yoktur: başa yakın 40 token eklemek sonraki her pencereyi 40 token kaydırır, dolayısıyla düzenleme noktasından sonraki her chunk'ın metni yenidir ve cache'i ıskalar. Recursive bölme ikisinin arasında durur; sınırları ayırıcılara oturur ama boyut bütçesi bir bölüm içinde yine de zincirleme etki yapabilir.
+
+Üretilmiş zenginleştirme yerelliği tamamen silebilir. Her chunk'ın embedding girdisi, [Ingestion Pipeline'ları](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/) sayfasında anlatılan teknikle bütün dokümandan üretilmiş bir bağlam cümlesi içeriyorsa her düzenleme dokümanı değiştirir; bu da ilke olarak her chunk'ın bağlamını, dolayısıyla her embedding girdisini değiştirir. Her düzenlemede bağlamları yeniden üreten bir pipeline, düzenlenen her dokümanın her chunk'ı için bir üretim çağrısı ve bir embedding öder. Pratik uzlaşma, bağlamları yalnızca değişen bölümlerdeki chunk'lar için yeniden üretmek ve dokümanın değişen payı bir eşiği aştığında tam bir yeniden üretim planlamaktır; değişmeyen chunk'ların biraz eski bir sürüm için yazılmış bir bağlam taşımasını kabul ederek.
+
+Örnek olarak, ortalama 500 token'lık 25 chunk içeren 400.000 dokümanlık bir corpus varsayın; bu 10 milyon chunk ve 5 milyar token eder. Her gün 8.000 doküman düzenlenir, 600 doküman oluşturulur ve 400 doküman silinir. Yapıya duyarlı chunking ve embedding cache'i ile bir düzenlemenin ortalama 3 chunk'ı değiştirdiğini varsayın: 24.000 düzenlenmiş chunk artı yeni dokümanların 15.000 chunk'ı 39.000 chunk, günde 19,5 milyon token eder. OpenAI'ın `text-embedding-3-small` için listelediği milyon token başına 0,02 dolarlık fiyatla (model sayfası, Aralık 2026 itibarıyla) bu günde 0,39 dolardır. Sabit pencerelerde düzenlemelerin düzgün dağıldığını varsayın; ortalama olarak dokümanın chunk'larının yarısı düzenlemeden sonra gelir ve değişir, düzenlenen doküman başına yaklaşık 13 chunk: 104.000 artı 15.000, 119.000 chunk, 59,5 milyon token, günde 1,19 dolar eder. 5 milyar token'lık tam gecelik bir yeniden embedding gece başına 100 dolara mal olur.
+
+Para, sonucun en küçük kısmıdır. Tasarıma diğer iki sonuç karar verir. Dakikada 5 milyon token'lık varsayılan bir embedding kotasıyla tam yeniden embedding 1.000 dakika, yaklaşık 17 saat sürer; yani "gecelik" bir yeniden kurulum bir geceye sığmaz ve bayatlığı takvim değil yeniden kurulum aralığı belirler. Ayrıca değiştirilen her chunk, index'in içinde bir silmedir. Yapıya duyarlı chunking 24.000 düzenlenmiş chunk artı silinmiş dokümanların 10.000 chunk'ını, günde 34.000 chunk'ı, yani index'in %0,34'ünü değiştirir; sabit pencereler 104.000 artı 10.000, günde 114.000 chunk'ı, yani %1,14'ünü değiştirir. Compaction olmadan 30 gün sonra index kayıtlarının yaklaşık %10'u birinci tasarımda, yaklaşık %34'ü ikinci tasarımda silinmiş kayıtlardır; bir sonraki alt bölümün konusu olan yük budur.
+
+### Index'in İçinde: Görünürlük, Silmeler ve Compaction
+
+Bir index yazımı, değişikliğin retrieve edilebilir olduğu an değildir; bir index silmesi de bir vektörün maliyet üretmeyi bıraktığı an değildir. İkisi de depoya bağlıdır ve farklar, güncelliğin yazma onayından çıkarılmak yerine her depoda ölçülmesini gerektirecek kadar büyüktür.
+
+Bir yazımdan sonraki görünürlük deponun tutarlılık modelini izler. Elasticsearch yazımları bir refresh ile aranabilir yapar; refresh varsayılan olarak her saniye çalışır, ama yalnızca son 30 saniyede en az bir arama isteği almış index'lerde (Elasticsearch dokümantasyonu, Aralık 2026 itibarıyla); dolayısıyla boştaki bir index'te bir yazımdan sonraki ilk sorgu refresh'in bedelini öder. Milvus istek başına bir tutarlılık seviyesi sunar: Strong, Bounded Staleness, Session ya da Eventually; dokümantasyonu varsayılanın Bounded Staleness olduğunu belirtir, yani çağıran aksini istemedikçe bir arama en son yazımları kaçırabilir (Milvus 2.6 dokümantasyonu, Aralık 2026 itibarıyla). Pinecone index'lerini eventually consistent olarak tanımlar; serverless index'ler için her yazımla bir log sequence number ve her sorguyla en yüksek indexlenmiş sıra numarasını döndürür; böylece bir istemci belirli bir yazımın yansıyıp yansımadığını kontrol edebilir (Aralık 2026 itibarıyla). Bir dokümanı yazma onayında "indexlendi" olarak işaretleyip ardından bir doğrulama sorgusu çalıştıran bir pipeline eski durumu görebilir ve yanlış biçimde yazımın başarısız olduğu sonucuna varabilir.
+
+Approximate nearest neighbor index'lerinde silmeler genellikle işarettir. HNSW (hierarchical navigable small world; yapısı [Vector Index Temelleri: HNSW, IVF ve Quantization](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında anlatılır) gibi bir graph index'inde bir düğümü doğrudan kaldırmak, aramaların içinden geçtiği yolları keserdi; bu yüzden kütüphaneler onun yerine düğümü işaretler. hnswlib'in `mark_deleted` fonksiyonu bir öğeyi sonuçların dışında bırakır; `replace_deleted` seçeneği ise silinmiş bir öğenin yerini yeni bir öğe için yeniden kullanır ve dokümantasyonu bunun bellek tasarrufu sağladığını not eder; bu da işaretlemenin tek başına belleği serbest bırakmadığını ima eder. pgvector'da silinmiş bir satır vacuum'a kadar ölü bir tuple'dır ve dokümantasyonu HNSW index'lerini vacuum'lamanın uzun sürebileceğini not edip önce eşzamanlı yeniden indexleme önerir. Elasticsearch ve OpenSearch'ün altındaki Lucene gibi segment tabanlı motorlar silmeleri segment başına kaydeder ve dokümanları segmentler birleştiğinde düşürür; dolayısıyla bir güncelleme, bir silme artı yeni bir segmente bir eklemedir.
+
+Silindi olarak işaretlenmiş kayıtlar maliyet üretmeye devam eder. Bellek ve disk kaplarlar, aramalar onları graph bağlantıları olarak hâlâ dolaşabilir ve onları filtrelemek, aramanın döndürülen her canlı sonuç için daha fazla iş yapması demektir; yoğun değişim altında kalan graph da yeniden kurulmuş bir graph'a göre daha az taze ekleme ile oluşmuştur. Belirli bir silinmiş payda recall'un ve gecikmenin ne kadar bozulacağı implementasyona ve veriye bağlıdır ve başka bir sistemin sayılarından varsayılacak bir şey değildir: ölçüm, index başına golden set recall'u ve p95 arama gecikmesinin silinmiş paya karşı izlenmesi ve ikisinden biri kımıldadığı payda bir compaction ya da yeniden kurulumun tetiklenmesidir. Yukarıdaki örnek corpus'ta chunking tercihi bu payı ay başına üç kat değiştirir; bu da yerellik için doğrudan bir argümandır.
+
+Kurtarma, compaction ya da tam yeniden kurulumdur. Segment motorları arka planda birleştirme yapar; graph index'leri çoğu zaman çevrimdışı olarak yeni bir index nesline yeniden kurulur ve [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında model değişiklikleri için anlatılan nesil geçişiyle değiştirilir. Bir yeniden kurulum sırasında artımlı akış ya iki nesle birden uygulanmalı ya da yeniden kurulum snapshot'ının alındığı noktadan itibaren yeni nesle yeniden oynatılmalıdır; aksi halde geçiş, kurulum sırasında yapılan her değişikliği kaybeder.
+
+## Güncelliği Yapılandırmak ve Ölçmek
+
+Önemli olan yapılandırma kaynak başınadır: değişikliklerin nasıl tespit edildiği, nasıl mutabakat yapıldığı, hangi SLO'lara tabi oldukları ve sistemin geri kalanını tek bir kaynağın patlamasından koruyan sınırlar. Aşağıdaki biçim açıklayıcıdır, herhangi bir ürünün formatı değildir.
+
+```yaml
+source: policy-repo
+detection:
+  primary: change_feed            # delta token per drive
+  push: subscription              # lowers lag; renewed at 50% of lifetime
+  poll_interval: 5m               # feed polled even when no push arrives
+  deletes: change_feed            # must never be "none"
+reconciliation:
+  mode: listing_diff              # ids + versions vs registry
+  interval: 6h
+  digest_ranges: per_folder       # descend only into differing folders
+apply:
+  debounce: 120s                  # coalesce autosave bursts per doc
+  priority: [acl, delete, edit, bulk]
+  max_reembed_tokens_per_min: 1000000   # backpressure on mass edits
+slo:
+  edit_p95: 10m
+  delete_p99: 15m
+  acl_p99: 5m
+  convergence: 24h
+```
+
+Riskin çoğunu üç ayar taşır. `deletes` ayrı bir satır olarak vardır; böylece bir kaynak, silme tespiti sessizce eksik halde bağlanamaz. `priority` değişiklik kuyruğunu sıralar; böylece hata maliyetleri daha yüksek olan yetki değişiklikleri ve silmeler hiçbir zaman bir düzenleme birikiminin arkasında takılmaz. `max_reembed_tokens_per_min` tek bir kaynağın tüketebileceği embedding verimini sınırlar; böylece toplu bir düzenleme, her kaynağı durduran bir kota tükenmesi yerine yaşı görünür olan ve eriyen bir birikime dönüşür; bu, [Geri Baskı: Yükü Kaynağa Geri Döndürmek](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/backpressure/) sayfasında anlatılan sıradan akış kontrolünün bir token bütçesine uygulanmasıdır.
+
+Ölçüm, her değişiklikte kaynak commit zamanının pipeline boyunca registry'ye taşınmasını gerektirir; böylece gecikme, pipeline çıkış zamanı eksi pipeline giriş zamanı olarak değil, görünürlük zamanı eksi commit zamanı olarak hesaplanır. Bu alan yerindeyken metrikler şunlardır:
+
+- Kaynağa ve işleme (düzenleme, silme, ACL) göre `freshness_lag_seconds`; p50, p95 ve p99 olarak, index görünürlüğünde ve ayrıca canary'nin yanıt yolunda hesaplanır;
+- Kaynak başına `oldest_pending_change_age`; pipeline durduğunda büyümeye devam eder, oysa yalnızca tamamlanmış değişiklikler üzerinden hesaplanan gecikme yüzdelikleri sağlıklı görünür;
+- Kaynak başına `last_event_age`, herhangi bir değişiklik olayının gelmesinden bu yana geçen süre; normalde her gün değişen bir kaynakta düşmüş bir subscription'ı ya da bozuk bir akışı tespit eder;
+- Çalıştırma ve kaynak başına `reconciliation_diff`; eksik (kaynakta var, registry'de yok), yetim (registry'de var, kaynakta silinmiş) ve sürüm uyuşmazlığı olarak ayrılır ve olay yolunun ne kadar kaybettiğini ölçer;
+- `stale_events_dropped`, sürüm kontrolünün reddettiği sırasız ya da kopya olayların sayısı; ani artışı hatalı davranan bir connector'a işaret eder;
+- Index ya da segment başına `deleted_share` ve kaynak başına günlük `reembed_tokens`.
+
+Kalitenin kendi kontrolü gerekir, çünkü güncel bir index yine de yanlış sürümden yanıtlar döndürebilir. Her biri canary'ler gibi bir takvime göre değiştirilen bir dokümana bağlı, zamana duyarlı sorulardan oluşan küçük bir golden set, bayat yanıt oranını ölçer: SLO geçtikten sonra yerine yenisi gelmiş sürüme atıf yapan ya da onu ifade eden yanıtların oranı. Bu tür setlerin kurulması [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasında, retrieval kalitesindeki ani bir sıçramanın aksine yavaş kayma ise [Kalite İzleme ve Drift Tespiti](/ai-systems-architecture/tr/llmops/observability/quality-drift/) sayfasında ele alınır.
+
+Güvenlik açısından sonuç, hızlı yolun aynı zamanda bir saldırı yolu olmasıdır. Düzenlenen her dokümanı dakikalar içinde retrieve edilebilir kılan bir pipeline, zehirlenmiş bir düzenlemeyi de dakikalar içinde retrieve edilebilir kılar ve tek bir wiki sayfasına yazma yetkisi olan bir saldırganın artık gecelik bir yeniden kurulumu beklemesi gerekmez. Dış ya da düşük güvenli yazımları kabul eden kaynaklar, artımlı yolda da toplu yoldaki aynı injection ve zehirleme taramasına ve belki de düşük güvenli değişiklikler canlıya geçmeden önce bir bekletmeye ihtiyaç duyar; bu konu [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında tartışılır. Değişiklik bildirimleri de güven sınırının dışından gelen girdilerdir; onları ipucu olarak ele alıp güncel durumu her zaman pipeline'ın kendi kimlik bilgileriyle kaynaktan okumak, sahte bir bildirimin en fazla gereksiz bir yeniden indexlemeyi tetikleyebileceği anlamına gelir.
+
+## Hata Modları ve Operasyon
+
+Güncellik hataları neredeyse hiçbir zaman hata fırlatmaz. Pipeline yeşildir, index yanıt verir ve tek belirti geçen hafta doğru olan bir yanıttır. Tekrarlayan olay biçimi, aşağı akıştaki her şey sağlıklı kalırken teslimatı kesen bir değişiklik yoludur.
+
+```mermaid
+timeline
+    title Illustrative incident, lapsed change subscription
+    Day 0 : Subscription renewal job fails on an expired credential
+          : Subscription lapses, no more push events from the drive
+    Day 0 to 6 : Edits and deletes in the drive stop reaching the index
+               : Pipeline lag metrics stay green, no changes to process
+    Day 4 : Legal withdraws a pricing policy, file deleted in source
+    Day 6 : Customer quotes the withdrawn policy back from the assistant
+    Day 6 : Weekly reconciliation finds 1900 orphans and 5200 stale docs
+    Day 7 : Feed polling restored, backlog drained, last_event_age alert added
+```
+*Açıklayıcı bir olay zaman çizelgesi. Pipeline baştan sona sağlıklıydı; bozuk olan tek bileşen, ona neyi işleyeceğini söyleyen bileşendi.*
+
+Olayın genellenen üç dersi vardır. İşlenmiş değişiklikler üzerinden hesaplanan gecikme yüzdelikleri, değişiklik üretmeyi bırakmış bir kaynağı tespit edemez, çünkü hesaplayacak bir şey yoktur; `last_event_age` ve canary 1. günde alarm verirdi. Yalnızca push'a dayanan tasarımın ikinci bir yolu yoktu; push'lardan bağımsız olarak değişiklik akışını sabit aralıkla polling ile sorgulamak, akışın token'ı konumu koruduğu için hasarı tek bir polling aralığıyla sınırlardı. Haftalık mutabakat aralığı da en kötü durum maruziyetini bir hafta olarak belirledi; bu aralık listelemenin maliyetinden değil, silme SLO'sundan türetilmeliydi.
+
+| Hata | Tetikleyici | Belirti | Tespit | Önlem ve kurtarma |
+|---|---|---|---|---|
+| Kesilen değişiklik yolu | Subscription süresinin dolması, akış token'ının süresinin dolması, kimlik bilgisi rotasyonu | Kaynak index'te donmuş, pipeline yeşil | `last_event_age`, değişmeyen canary yanıtı, mutabakattaki eksik ve yetim sayıları | Akışları sabit aralıkla sorgulamak; erken yenilemek; mutabakat; birikimi eritmek |
+| Kaçırılan silmeler | Silme tespiti olmayan polling connector'ı | Silinmiş ya da geri çekilmiş dokümanlara atıf | Mutabakatta yetim sayısı; canary silmesi hiç kaybolmuyor | Kaynak başına silme tespiti; registry'de tombstone; türetilmiş artefaktları temizlemek |
+| Sırasız üzerine yazma | Eski olay yenisinden sonra işlenmiş, olay yüküne güvenilmiş | Yenisi canlıyken eski sürüm canlıya dönmüş | Kaynaklar sırayı karıştırırken sıfıra yakın `stale_events_dropped`; registry'de sürüm gerilemeleri | Monoton sürüm kontrolü; olay yükü yerine güncel durumu okumak |
+| Karışık sürümler | Geçiş olmadan yaz-sonra-sil; GC başarısız | Yanıtlar tek bir dokümanın iki sürümüne atıf yapıyor | Sonuç trace'lerinde doküman başına birden fazla canlı sürüm | Sorgu anında registry sürüm filtresi; canlı olmayan chunk'lar için süpürücü |
+| Yeniden embedding fırtınası | Şablon ya da altbilgi değişikliği her dokümanı düzenliyor | Tüm kaynaklarda birikim yaşı tırmanıyor; kota hataları | `oldest_pending_change_age`, dakika başına `reembed_tokens`, doküman başına değişiklik büyüklüğü | Kaynak başına token bütçesi; öncelik şeritleri; toplu değişiklikleri tespit edip planlamak |
+| Değişim kaynaklı index bozulması | İşaret olarak silmeler, compaction yok | Recall düşüyor, p95 arama gecikmesi artıyor | `deleted_share` ile golden recall ve gecikmenin karşılaştırılması | Ölçülmüş bir eşikte compaction ya da nesil yeniden kurulumu; yerel chunking |
+| Polling imleci atlamaları | Saat kayması, imleçte eşit zaman damgaları | Birkaç düzenleme hiç indexlenmiyor | Polling sınırlarında kümelenen mutabakat sürüm uyuşmazlıkları | Her polling'de örtüşme penceresi; idempotent tekilleştirme |
+| Bayat cache'lenmiş yanıtlar | Cache TTL'i pipeline gecikmesinden uzun | Index güncel, kullanıcılar eski yanıtı görüyor | Yanıt yolundaki canary ile index'teki canary'nin karşılaştırılması | Registry geçişi ve tombstone'da sürüme bağlı çıkarma |
+| Yeniden kurulum sırasında kaybolan değişiklikler | Artımlı akış yeni nesle uygulanmamış | Kurulum sırasında yapılan değişiklikler geçişte geri dönüyor | Bir nesil geçişinin hemen ardından mutabakat farkında sıçrama | Geçişten önce çift uygulama ya da snapshot konumundan yeniden oynatma |
+
+Yeniden embedding fırtınasının sebebi meşru bir faaliyettir: her dokümanda güncellenen bir yasal uyarı metni ya da her sayfanın işaretlemesini yeniden yazan bir wiki migration'ı. Bir bütçe olmadan embedding kotasını tüketir ve yetki değişiklikleri kozmetik düzenlemelerin arkasında sıraya girer. İmzası, yani dakikalar içinde binlerce dokümanda aynı fark, pipeline'ın onu planlanmış bir toplu şeride yönlendirmesini sağlar; embedding'den önce kalıp metni ayıklayan temizleme kuralları da hiçbir embedding değişikliği üretmemesini sağlayabilir.
+
+Güncellik hatalarının çoğundan kurtarma aynı işlemdir: etkilenen kaynak için mutabakat çalıştırmak, her farkı silmeleri ve yetki değişikliklerini öne alan bir öncelikle kuyruğa koymak ve `oldest_pending_change_age` değerinin erimesini izlemek. Bunu hızlı yapan registry'dir. Doküman başına kaydedilmiş kaynak sürümleriyle fark, iki listenin karşılaştırılmasıdır; bunlar olmadan tek güvenli kurtarma, yukarıda hesaplanan süre ve kota maliyetiyle kaynağın dokümanlarının tamamen yeniden kurulmasıdır.
+
+## Bir Güncellik Tasarımı Seçmek
+
+Karar, işlem başına ifade edilmiş güncellik gereksiniminden ve kaynakların neyi bildirebildiğinden başlar. Sistemlerin çoğunu üç tasarım kapsar ve her sonraki tasarım öncekilerin yakınsama mekanizmasını değiştirmez, içerir.
+
+| Tasarım | Tipik bayatlık | Silme yönetimi | Ana maliyet | Ana risk | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Nesil geçişli planlı tam yeniden kurulum | Yeniden kurulum aralığı artı kurulum süresi | Örtük, listelemeden yeniden kurulur | Her çalıştırmada tam yeniden işleme; kota süresi | Kurulum süresinin aralığı aşması | Küçük ya da yavaş değişen corpus'lar; akışı olmayan kaynaklar; gün düzeyinde SLO'lar |
+| Akışlardan ya da polling'den artımlı batch | Batch aralığı, dakikalardan saatlere | Açık, bir silme yolu gerekir | Registry, sürümleme, GC, mutabakat | Kaçırılan silmeler, kesilen akışlar | Kurumsal corpus'ların çoğu; saat düzeyinde SLO'lar; büyük corpus'lar |
+| Push'larla olay güdümlü streaming | Saniyelerden dakikalara | Açık, olaylardan ve akışlardan | Yukarıdakilerin hepsi artı push subscription'ları ve sıralama | Sessiz subscription hatası, değişim fırtınaları | Hızlı değişen içerikte dakika düzeyinde SLO'lar: ticket'lar, kataloglar, olaylar |
+
+Tüm corpus güncellik gereksiniminin rahatça içinde yeniden işlenebiliyorsa ve bunun maliyeti kabul edilebilirse planlı tam yeniden kurulum kullanın. Registry ya da garbage collection gerektirmez, yapısı gereği yakınsar ve pipeline, chunker ve embedding modeli değişikliklerinin zaten ihtiyaç duyduğu yoldur. Yeniden kurulum süresi aralığa yaklaştığında kullanmayın; çalışılmış örneğin gösterdiği gibi bu, "gecelik" ifadesinin düşündürdüğünden daha erken olur.
+
+Corpus gereken sıklıkta yeniden kurulamayacak kadar büyükse ya da SLO saatlerle ölçülüyorsa artımlı batch işleme kullanın. Registry'yi, sürüm filtresini ve silme tespitini ilk kaynaktan itibaren kurun ve mutabakatı yakınsama sınırından türetilmiş bir aralıkla planlayın. Silmeleri hiçbir mekanizmayla tespit edilemeyen bir kaynağı artımlı bir pipeline'a bağlamayın; onu planlı yeniden kurulumla indexleyin ya da hiç indexlemeyin.
+
+Olay güdümlü streaming'i yalnızca dakika düzeyinde bir güncellik gereksinimi ürün için gerçekse kullanın; örneğin ticket durumunu yansıtması gereken bir destek asistanı ya da geri çekilmiş bir fiyatı alıntılamaması gereken bir katalog asistanı. Değişiklik akışının polling ile sorgulanmasını ikinci yol, mutabakatı üçüncü yol olarak tutun. Ayda bir değişen politikalardan oluşan bir corpus için streaming kurmayın; subscription'lar, sıralama mantığı ve fırtına koruması, kazandırdıkları dakikalardan pahalıya gelir.
+
+Her tasarımda güncelliği kullanıcının gördüğü yerde ölçün: bir saatlik bir yanıt cache'inin arkasındaki dört dakikalık bir index gecikmesi, bir saatlik bir güncelliktir.
+
+## İleri Okuma
+
+- Microsoft, *driveItem: delta* and *subscription resource type*, Microsoft Graph documentation.
+- Google, *Retrieve changes* (Drive API changes and start page tokens), Google Workspace developer documentation.
+- Amazon Web Services, *Event message structure* (the `sequencer` key), Amazon S3 User Guide.
+- Microsoft, *Change and delete detection using indexers for Azure Storage in Azure AI Search*, Azure AI Search documentation.
+- Yu. A. Malkov and D. A. Yashunin, *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017 (chapter 11, keeping derived data systems in sync).

@@ -1,3 +1,319 @@
 ---
 title: Freshness and Incremental Indexing
+description: How RAG indexes detect source changes, apply edits and deletes without mixed versions, bound staleness with SLOs, and fail when change feeds go silent.
+lastUpdated: 2026-12-26
 ---
+
+Freshness is the bound on how long a retrieval index may disagree with its sources: the time between a change committed in a source system (a policy edited, a page deleted, a permission narrowed) and the moment retrieval reflects it. Incremental indexing is the mechanism that keeps that bound small without rebuilding the index: it detects which documents changed, re-processes only those, and replaces their old chunks in place. A RAG system without it either rebuilds on a schedule, and serves answers up to a full rebuild interval old, or accumulates changes by hand until someone notices that the assistant still quotes a policy that was withdrawn last month.
+
+The difficulty is not "re-index the edited file" but everything around it. Change feeds drop events, duplicate them, and reorder them. Deletes are invisible to the most common detection method. A document is dozens of chunks, and replacing them is a multi-record update that a vector store does not make atomic. Most approximate nearest neighbor indexes delete by marking, so the index degrades under churn. And the answer a user sees passes through caches that the index update does not touch.
+
+The core trade-off is between staleness, cost, and correctness under partial failure. A nightly full rebuild is simple, always converges, and is never more than a day plus a build time stale. An event-driven incremental pipeline can bring staleness down to minutes, but it adds ordering, idempotency, garbage collection, and reconciliation, and every one of those can fail silently. The right design is the slowest one that meets the product's freshness requirement, plus a reconciliation path that makes the incremental one converge when its events are lost.
+
+```mermaid
+flowchart LR
+    SRC["Source commit"] --> DET["Change detection"]
+    DET --> Q["Change queue, per-doc ordering"]
+    Q --> DEB["Debounce and coalesce"]
+    DEB --> PIPE["Parse, chunk, embed"]
+    PIPE --> W["Index write"]
+    W --> VIS["Index visibility, refresh or consistency level"]
+    VIS --> RET["Retrieval"]
+    RET --> CACHE["Answer and semantic caches"]
+    CACHE --> USER["User sees the change"]
+    REC["Reconciliation, full listing diff"] -.->|"repairs missed changes"| Q
+```
+*The freshness path from a source commit to a changed answer. Every box adds lag; the dotted path is the only one that recovers changes the detection step missed.*
+
+Two properties of the path matter before any mechanism. Freshness is end to end: the index can be current while a semantic cache serves an answer built from the old version for its whole time to live. And normal operation has a single entry point, change detection, which is also the stage whose failures are least visible; the dotted reconciliation path exists because detection is lossy in every real source system.
+
+## The Freshness Contract and What It Does Not Cover
+
+A freshness contract is stated per operation and per source, as a percentile bound on lag: for example, 95% of edits in the policy repository visible to retrieval within 10 minutes, 99% of deletes within 15 minutes, and every change, of any kind, within 24 hours. Deletes and permission changes get their own lines because their failure costs differ. A late edit serves an outdated answer; a late delete serves a withdrawn document; a late permission change serves a document to someone who may no longer read it. The 24-hour line is the convergence bound, which only reconciliation can guarantee, because it is the bound that must hold even when the event path loses changes.
+
+The contract has a correctness half that is easier to state than to implement. For every source document, retrieval returns either the chunks of exactly one version of it, that version being the most recent one the pipeline has processed, or nothing if the document was deleted. Two versions never compete for the same query, and a deleted document is never returned after its delete has been processed. A pipeline that meets the lag bound but sometimes returns old and new chunks of the same document side by side is fast and wrong: the generator sees two contradictory statements with the same authority, and grounding cannot tell which one to cite.
+
+What the contract does not cover is just as important. It does not make the source correct: if two folders hold the 2025 and 2026 versions of the same policy as separate files, both are current documents, and freshness indexes both faithfully. It does not bound the staleness of anything derived from the index outside it: cached answers, conversation memory, graph community reports, and fine-tuned weights all have their own invalidation. And it says nothing about the content's own validity date: a document edited yesterday can describe a rule that expired last year.
+
+:::note[Freshness of the index versus validity of the content]
+Index freshness measures whether retrieval agrees with the sources. Content validity, whether the source still describes the world, is a property of the source and its owners. The two are joined by metadata: an effective date, an expiry date, or a superseded-by reference copied from the source system lets retrieval filter or down-rank expired content, and lets the generator state "as of" dates. Source metadata extraction belongs to [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/); this page only requires that those fields are re-indexed with the content when they change.
+:::
+
+### Worked Example: A Lag Budget From Source Commit to Answer
+
+Assume, for illustration, an event-driven pipeline over a document repository with push notifications. A notification arrives 30 seconds after the commit at p95. It waits 20 seconds in the queue. The pipeline debounces for 120 seconds, so that an editor's burst of autosaves becomes one re-index instead of twenty. Parsing takes 45 seconds at p95, chunking and embedding 30 seconds in a micro-batch, and the index write plus the refresh that makes it searchable 5 seconds. The sum is 250 seconds, a little over four minutes, comfortably inside a 10-minute SLO.
+
+```mermaid
+gantt
+    title Illustrative p95 lag budget for one edit, in seconds
+    dateFormat X
+    axisFormat %s
+    section Pipeline
+    Notification delay   :a1, 0, 30s
+    Queue wait           :a2, after a1, 20s
+    Debounce window      :a3, after a2, 120s
+    Parse                :a4, after a3, 45s
+    Chunk and embed      :a5, after a4, 30s
+    Write and refresh    :a6, after a5, 5s
+    section Answer path
+    Semantic cache TTL   :a7, after a6, 3600s
+```
+*Every number is an assumption. The pipeline totals 250 seconds; a one-hour cache time to live after it dominates the user-visible lag.*
+
+The chart shows why lag budgets have to be written end to end. The largest pipeline item is the debounce window, a deliberate choice that trades two minutes of staleness for far less re-processing. The largest item overall is not in the pipeline: a semantic cache with a one-hour time to live keeps serving an answer built from the old version for up to 3,600 seconds after the index is correct, which makes the worst case 3,850 seconds. Replacing push notifications with polling every 15 minutes would add up to 900 seconds at the front. Both are invisible to a metric that measures lag at the index write. The fix for the cache is invalidation keyed to source document versions, discussed below, rather than a shorter time to live that lowers the hit rate for every entry.
+
+### Freshness Beyond the Index: Caches, Derived Artifacts, and Dates
+
+An index update changes what retrieval returns. It does not change what was already computed from earlier retrievals, and several stores in a RAG system hold exactly that.
+
+Semantic and exact answer caches hold generated answers keyed by question. A cached answer built from version 6 of a document stays valid by its time to live long after version 8 is live. Version-keyed invalidation fixes this: each cache entry records the document identifiers and versions it was built from, and a registry switch or tombstone publishes an event that evicts every entry citing the old version. The general invalidation techniques, including event-based and versioned keys, are in [Cache Invalidation: TTL, Event-Based, and Versioned Keys](https://gorkemsari.github.io/distributed-systems/en/data-management/distributed-caching/cache-invalidation/); the AI-specific part is that the dependency set of an answer is known only after retrieval, so it must be written into the entry at generation time, as [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/) discusses. Provider-side prompt caches need no invalidation for correctness: they match exact token prefixes, so changed document text simply misses.
+
+Derived artifacts carry the same dependency. A document summary, an extracted entity, a graph community report, or a fact written into agent memory was computed from a specific version, and none of them is updated by re-indexing the chunks. Each needs lineage to its source document versions, the subject of [Lineage and Provenance](/ai-systems-architecture/en/data-governance/quality-provenance/lineage-provenance/), and an owner that rebuilds or evicts it when the registry reports a change. Memory is the hardest case, because a fact written from a document that has since changed persists across sessions without any reference to the document unless the memory layer recorded one; [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/) covers that store.
+
+Time-sensitive questions need more than a fresh index. When two current documents disagree because one supersedes the other, retrieval returns both, and the generator has no reliable way to prefer the newer one unless the context says which is which. Three measures help, in order of strength: filter out documents whose source metadata marks them expired or superseded; pass each chunk's effective date and last-modified date into the context, so that the generator can state the date and the grounding checker can verify it; and apply a recency boost in ranking only for query classes where recency is the right tiebreak, since boosting recency globally pushes stable reference material below this week's minor edits.
+
+:::tip[Measure freshness with canary documents, end to end]
+Write a synthetic document with a unique token into each production source on a schedule, edit it, then delete it, and query the full answer path, not just the index, until the expected answer appears and disappears. The measured times are the real freshness lag for edits and deletes per source, including detection, queues, index visibility, and caches. A canary that stops changing its answer is the earliest alarm that a source's change path is broken, often days before reconciliation or a user would show it. Keep canaries in a tenant or permission scope that real users cannot retrieve.
+:::
+
+## Detecting Changes, Including the Ones That Leave No Trace
+
+Change detection produces the stream of document identifiers whose current state may differ from what the index holds. Five mechanisms are in use, and real deployments combine at least two, because each one fails differently.
+
+Timestamp polling asks the source for every item modified after a stored cursor, the high-water mark, and advances the cursor to the newest timestamp seen. It needs nothing from the source but a modified-time field, which is why it is the default in most connectors. It has two structural blind spots. Items modified at the same timestamp as the cursor, or committed with a clock slightly behind the poller's, can be skipped unless every poll overlaps the previous window by a margin and deduplicates. And a deleted item has no modified time to report: it simply stops existing, so polling never sees it.
+
+Change feeds with resumable tokens fix both. The source keeps a change log and hands the client a token for its position in it. Microsoft Graph's delta query for drive items returns pages of changed items followed by a `deltaLink` for the next round, and marks deleted items with a `deleted` facet; its documentation states that the feed shows the latest state of each item rather than every change, that the same item may appear more than once and the last occurrence wins, and that a token that is too old returns `410 Gone` with a link to start a full enumeration, after which the client must diff the result against its own state (as of December 2026). Google Drive's changes API follows the same pattern with a start page token, `nextPageToken` while pages remain, and `newStartPageToken` for the next poll. Feeds are the best source of deletes, and their failure mode is the token expiry, which turns an incremental client into a full re-enumeration with no warning beyond one status code.
+
+Push notifications tell the client that something changed, so that it does not poll an idle source. They are hints, not data. Google's `changes.watch` notifications carry no change details, so the client polls the change feed when one arrives. Microsoft Graph subscriptions have a bounded lifetime, at most 42,300 minutes (just under 30 days) for drive items according to its subscription reference as of December 2026, and stop delivering if they are not renewed. Amazon S3 event notifications do not arrive in the order the events occurred; the event's `sequencer` field orders events for one object key, only for object creation and deletion, and AWS recommends storing and comparing it when maintaining a separate index (S3 documentation, as of December 2026). A notification-only design therefore loses changes when a subscription lapses, when the receiving endpoint is down longer than the source's retry window, or when ordering is assumed.
+
+Change data capture reads the commit log of a database source and emits every row change, including deletes, in commit order per key; its mechanics, including snapshotting and log retention, are in [Change Data Capture](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/). What is specific to a RAG index is that the row is rarely the retrieval unit: a change to a product's attribute table may change the text of a generated product description, so the capture stream has to be mapped from rows to the documents built from them.
+
+Full listing diff enumerates every identifier and version in the source and compares the listing with the index's registry. It is the only mechanism that detects everything, including deletes in sources with no change feed and changes that every other path lost, and it costs a full enumeration of the source per run. Comparing per-folder or per-range digests first, and descending only into ranges whose digest differs, makes the comparison proportional to the amount of divergence rather than to the corpus size; this is the anti-entropy technique described in [Anti-Entropy: Read Repair and Merkle Trees](https://gorkemsari.github.io/distributed-systems/en/data-management/replication/anti-entropy-merkle/), applied between a source and its index rather than between replicas.
+
+| Mechanism | Sees deletes | Ordering | Typical lag | Silent failure | When to prefer |
+|---|---|---|---|---|---|
+| Timestamp polling | No | None; cursor overlap needed | Poll interval | Clock skew and equal-timestamp skips | Sources with only a modified-time field; always paired with reconciliation |
+| Change feed with tokens | Yes, as change entries | Per feed, often latest state only | Poll interval of the feed | Token expiry forcing full re-enumeration | SaaS document stores that offer one (drives, wikis, ticketing) |
+| Push notifications | Depends on source | Usually not guaranteed | Seconds | Expired or lapsed subscription; dropped deliveries | Lowering lag on top of a feed or polling, never alone |
+| Change data capture | Yes | Commit order per key | Seconds | Log retention exceeded during an outage | Database-backed corpora you can read the log of |
+| Full listing diff | Yes | Not applicable | Reconciliation interval | Almost none, at enumeration cost | The convergence guarantee for every source |
+
+Managed indexers make the same choices explicitly. Azure AI Search's blob indexers detect changes automatically from storage timestamps, but its documentation states that an indexer does not track object deletion: deleted blobs leave orphan documents unless a deletion detection policy is configured, either native blob soft delete or a soft-delete metadata column, and the policy must be in place from the first indexer run, because deletions made before it was added stay in the index (as of December 2026). The design lesson generalizes beyond that product. Delete detection is a decision made when a source is connected, and a source connected without it accumulates orphans from the first day.
+
+:::caution[Modified-time polling never sees a delete]
+A connector that asks "what changed since the cursor" receives edits and creations and is structurally blind to deletions, because a deleted item has no modified time. A RAG index fed only by such a connector keeps every deleted document retrievable forever, including documents deleted for legal reasons. Pair every polling connector with a deletion mechanism: a change feed that reports removals, a soft-delete flag in the source, or a full listing diff on a schedule that the delete SLO can tolerate.
+:::
+
+## Applying a Change: Per-Document Replacement Without Mixed Versions
+
+Once a document identifier is known to have changed, the pipeline has to replace that document's chunks so that retrieval never returns two versions of it at once and never loses it entirely. The unit of correctness is the document, but the unit of storage is the chunk, so the replacement is a multi-record update in a store that usually offers no multi-record transaction. The mechanism that makes it safe is a document registry, a small strongly consistent table outside the vector store, with one row per source document: its identifier, the highest source version seen, the live version that retrieval may return, the version currently being built if any, its state, and the pipeline and chunker versions that produced the live chunks.
+
+Each change is applied in six steps. First, the event is treated as a hint: it names a document and, where the source provides one, a version (an entity tag, a sequencer, a change-log position). If that version is not newer than the highest one recorded in the registry, the event is a duplicate or arrived out of order, and it is dropped. Second, the pipeline reads the document's current state from the source instead of trusting the event payload. That single rule makes the pipeline insensitive to reordering: whichever event arrives, the pipeline indexes the latest content, and the version it records is the version it read. Third, the content goes through parsing, chunking, and embedding as described in the chapter's other pages, and each new chunk record carries the document version and the document's current access control list. Fourth, the new chunks are written to the index under the new version, while retrieval still ignores them. Fifth, the registry's live version is switched from the old version to the new one with a compare-and-set, which is the single atomic step of the whole update. Sixth, the old version's chunks are deleted asynchronously, as garbage collection.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Source system
+    participant C as Change consumer
+    participant G as Doc registry
+    participant P as Parse chunk embed
+    participant X as Vector index
+    participant R as Retriever
+    S-->>C: change hint, doc D, version 7
+    C->>G: is 7 newer than seen version 6
+    G-->>C: yes, proceed
+    C->>S: read current content of D
+    S-->>C: content at version 8
+    C->>P: process D at version 8
+    P->>X: upsert chunks of D v8, ACL attached
+    C->>G: compare-and-set live 6 to 8
+    Note over R,X: retriever drops chunks whose version is not live
+    R->>X: search
+    X-->>R: candidates incl. D v6 and D v8 chunks
+    R->>G: live versions for candidate docs
+    G-->>R: D is at 8
+    R->>R: keep v8, drop v6, backfill
+    C->>X: delete chunks of D v6
+```
+*Applying one change. The hint named version 7, the source was already at 8, and the pipeline indexed 8. Only step 8 changes what retrieval returns.*
+
+The diagram shows the two properties that carry the correctness argument. Steps 4 and 5 make reordering harmless: the hint for version 7 caused the indexing of version 8, and when the hint for version 8 arrives later, step 2 drops it because the registry has already seen 8. Steps 8 and 12 to 14 make the replacement atomic from retrieval's point of view: until the compare-and-set, the new chunks exist but are filtered out; after it, the old ones are filtered out; at no instant are both accepted. The garbage collection in step 15 is therefore not on the correctness path, and a crash before it leaves only invisible chunks for a sweeper to remove.
+
+Crash safety follows from making each step idempotent and keyed on the version. A crash after step 7 leaves new chunks that no registry row points to; re-processing the same version rewrites them under the same chunk identifiers, because chunk identifiers derive from the document identifier, the document version, the chunker version, and the chunk span, as [Chunking Strategies](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/) specifies. A crash after step 8 leaves old chunks that retrieval already ignores. A periodic sweeper deletes every chunk whose version is neither live nor building for its document. Delivery itself is at least once, and the consumer deduplicates on document and version, the pattern in [Inbox Pattern and Idempotent Consumers](https://gorkemsari.github.io/distributed-systems/en/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/).
+
+The version filter costs one batched registry lookup for the few dozen distinct documents in a candidate set, and it removes candidates, so the retriever must over-fetch to backfill. An in-index `live` flag on every chunk avoids the lookup, but flipping it on the new version and off the old one is two writes, and the store's consistency then decides whether a query can see both versions or neither. The registry filter is the safer default.
+
+```text
+on_change(doc_id, hinted_version):
+    reg = registry.get(doc_id)
+    if hinted_version is known and hinted_version <= reg.seen_version: return   # duplicate or stale
+    current = source.read(doc_id)                     # fetch latest, ignore event payload
+    if current is NOT_FOUND: return tombstone(doc_id)
+    v = current.version
+    if v <= reg.live_version: return
+    registry.mark_building(doc_id, v)
+    chunks = chunk(parse(current.content), chunker_version)
+    for c in chunks:
+        c.vector = embed_cache.get(hash(c.embed_input, space_id)) or embed(c)
+        c.acl = current.acl                           # ACL travels with the content
+    index.upsert(chunks, doc_version=v)
+    registry.cas_live(doc_id, expected=reg.live_version, new=v)   # the atomic switch
+    gc_queue.push(doc_id, reg.live_version)           # old chunks, deleted later
+```
+
+The access control list rides on the same records as the content for the reason given in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/): a document whose content changed and whose permissions were narrowed must never become visible with the new content and the old permissions. A permission-only change is applied as a metadata update on the live version's chunks, ahead of any queued content change for the same document, and it gets its own, tighter SLO; the late-bound check described on that page covers the remaining window.
+
+### Deletes Are a State, Not a Missing Row
+
+A delete is applied in a fixed order. The registry row moves to a tombstoned state first, which removes the document from retrieval immediately through the same version filter. The physical delete of its chunks follows, then the invalidation of everything derived from the document: cached answers that cite it, generated summaries, graph reports, and memory entries. Finally, after the retention rules allow it, the tombstone itself and any copy in older index generations and snapshots are purged.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Building: first seen in source
+    Building --> Live: chunks written, registry switched
+    Live --> Rebuilding: newer source version detected
+    Rebuilding --> Live: new version switched, old chunks queued for GC
+    Rebuilding --> Live: build failed, previous version stays live
+    Live --> AclUpdating: permission-only change
+    AclUpdating --> Live: ACL metadata updated on live chunks
+    Live --> Tombstoned: delete detected
+    Rebuilding --> Tombstoned: delete detected during build
+    Tombstoned --> Purged: chunks, derived artifacts, snapshots removed
+    Tombstoned --> Building: document restored in source
+    Purged --> [*]
+```
+*Lifecycle of one source document in the registry. Retrieval returns only the Live version; Tombstoned removes the document from retrieval before any physical delete runs.*
+
+Two transitions carry the operational weight. A failed rebuild returns to `Live` with the previous version: a document whose new version cannot be parsed keeps serving its last good version, which is usually the right default, but it means the document is now stale, and the registry has to expose that state so that freshness metrics count it. The transition from `Tombstoned` back to `Building` covers restores from a recycle bin, which some sources report as a new creation and others as an un-delete; treating both as "read current state and rebuild" keeps the consumer simple. A document that disappears from a listing but reappears an hour later must not be resurrected from an old tombstoned copy, because its permissions may have changed while it was gone.
+
+:::danger[A tombstone hides a document; it does not erase it]
+A tombstoned document is invisible to retrieval but its chunks, vectors, and derived artifacts may still exist in the index, in marked-deleted graph nodes, in older index generations kept for rollback, and in snapshots and backups. Embeddings can be inverted to recover much of their input text, so these copies hold the same sensitive data as the document. When a delete is an erasure obligation, it is complete only after physical deletion, compaction of the structures that only marked it, and expiry of every copy, tracked per document. The obligations are in [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/).
+:::
+
+### Re-Embedding Only What Changed
+
+An edit to one paragraph should cost one or two chunk embeddings, not a whole document's. Two mechanisms decide whether it does. The first is a content-addressed embedding cache keyed on a hash of the exact embedding input, the chunk text plus any prefix, together with the embedding space identity described in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/). A chunk whose text did not change gets a new chunk identifier, because the document version is part of the identifier, but it reuses the stored vector. The second is the chunker's locality: whether an edit changes the boundaries of chunks far from the edit.
+
+Locality is where chunking strategy becomes an incremental-indexing decision. Structure-aware chunking cuts at section and paragraph boundaries from the document model, so inserting a paragraph changes the chunks of that section and leaves the others byte-identical. Fixed-size token windows have no locality at all: inserting 40 tokens near the start shifts every later window by 40 tokens, so every chunk after the edit point has new text and misses the cache. Recursive splitting sits between them, because its boundaries snap to separators but its size budget can still cascade within a section.
+
+Generated enrichment can erase locality entirely. If each chunk's embedding input includes a context statement generated from the whole document, the technique described in [Ingestion Pipelines](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/), then any edit changes the document, which in principle changes every chunk's context, which changes every embedding input. A pipeline that regenerates contexts on every edit pays a generation call and an embedding for every chunk of every edited document. The practical compromise is to regenerate contexts only for chunks in changed sections and to schedule a full regeneration when the share of the document that changed crosses a threshold, accepting that unchanged chunks carry a context written for a slightly older version.
+
+Assume, for illustration, a corpus of 400,000 documents at an average of 25 chunks of 500 tokens, which is 10 million chunks and 5 billion tokens. Each day 8,000 documents are edited, 600 are created, and 400 are deleted. With structure-aware chunking and the embedding cache, assume an edit changes 3 chunks on average: 24,000 edited chunks plus 15,000 chunks of new documents is 39,000 chunks, 19.5 million tokens a day. At OpenAI's listed price for `text-embedding-3-small` of 0.02 dollars per million tokens (model page, as of December 2026), that is 0.39 dollars a day. With fixed windows, assume edits land uniformly, so on average half of a document's chunks follow the edit and change, about 13 per edited document: 104,000 plus 15,000 is 119,000 chunks, 59.5 million tokens, 1.19 dollars a day. A full nightly re-embed of 5 billion tokens would cost 100 dollars a night.
+
+The money is the smallest part of the result. Two other consequences decide the design. At an assumed embedding quota of 5 million tokens a minute, the full re-embed takes 1,000 minutes, almost 17 hours, so a "nightly" rebuild does not fit in a night and the rebuild interval, not the schedule, sets the staleness. And every replaced chunk is a delete inside the index. Structure-aware chunking replaces 24,000 edited chunks plus 10,000 chunks of deleted documents, 34,000 a day, 0.34% of the index; fixed windows replace 104,000 plus 10,000, 114,000 a day, 1.14%. Without compaction, after 30 days about 10% of the index entries are deleted entries under the first design and about 34% under the second, which is the load the next subsection is about.
+
+### Inside the Index: Visibility, Deletes, and Compaction
+
+An index write is not the moment a change becomes retrievable, and an index delete is not the moment a vector stops costing anything. Both depend on the store, and the differences are large enough that freshness has to be measured on each store rather than inferred from its write acknowledgement.
+
+Visibility after a write follows the store's consistency model. Elasticsearch makes writes searchable at a refresh, which by default runs every second but only on indices that received at least one search request in the last 30 seconds (Elasticsearch documentation, as of December 2026), so an idle index makes its first query after a write pay for the refresh. Milvus exposes a per-request consistency level, Strong, Bounded Staleness, Session, or Eventually, and its documentation states that Bounded Staleness is the default, so a search may miss the most recent writes unless the caller asks otherwise (Milvus 2.6 documentation, as of December 2026). Pinecone describes its indexes as eventually consistent; for serverless indexes it returns a log sequence number with each write and the highest indexed sequence number with each query, so a client can check whether a given write is reflected (as of December 2026). A pipeline that marks a document "indexed" at the write acknowledgement and then runs a verification query can observe the old state and conclude, wrongly, that the write failed.
+
+Deletes in approximate nearest neighbor indexes are usually marks. In a graph index such as HNSW (hierarchical navigable small world, whose structure is explained in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/)), removing a node outright would cut the paths that searches follow through it, so libraries mark it instead. hnswlib's `mark_deleted` omits an element from results, and its `replace_deleted` option reuses the slot of a deleted element for a new one, which its documentation notes saves memory, implying that marking alone does not free it. In pgvector, a deleted row is a dead tuple until vacuum, and its documentation notes that vacuuming HNSW indexes can take a while and recommends reindexing concurrently first. Segment-based engines such as Lucene, under Elasticsearch and OpenSearch, record deletes per segment and drop the documents when segments merge, so an update is a delete plus an insert into a new segment.
+
+Marked-deleted entries keep costing. They occupy memory and disk, searches may still traverse them as graph connections, and filtering them out means the search does more work per live result returned; under heavy churn the remaining graph is also built from fewer fresh insertions than a rebuilt one would be. How much recall and latency degrade at a given deleted share depends on the implementation and the data, and is not something to assume from another system's numbers: the measurement is the golden-set recall and the p95 search latency per index, tracked against the deleted share, with a compaction or rebuild triggered at the share where either moves. For the illustrative corpus above, the chunking choice changes that share by a factor of three per month, which is a direct argument for locality.
+
+Compaction or a full rebuild is the recovery. Segment engines merge in the background; graph indexes are often rebuilt offline into a new index generation and switched, using the generation switch described for model changes in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/). During a rebuild, the incremental stream must be applied to both generations or replayed onto the new one from the point the rebuild snapshot was taken, or the switch loses every change made during the build.
+
+## Configuring and Measuring Freshness
+
+The configuration that matters is per source: how changes are detected, how they are reconciled, the SLOs they are held to, and the limits that protect the rest of the system from one source's burst. The shape below is illustrative, not any product's format.
+
+```yaml
+source: policy-repo
+detection:
+  primary: change_feed            # delta token per drive
+  push: subscription              # lowers lag; renewed at 50% of lifetime
+  poll_interval: 5m               # feed polled even when no push arrives
+  deletes: change_feed            # must never be "none"
+reconciliation:
+  mode: listing_diff              # ids + versions vs registry
+  interval: 6h
+  digest_ranges: per_folder       # descend only into differing folders
+apply:
+  debounce: 120s                  # coalesce autosave bursts per doc
+  priority: [acl, delete, edit, bulk]
+  max_reembed_tokens_per_min: 1000000   # backpressure on mass edits
+slo:
+  edit_p95: 10m
+  delete_p99: 15m
+  acl_p99: 5m
+  convergence: 24h
+```
+
+Three settings carry most of the risk. `deletes` exists as its own line so that a source cannot be connected with delete detection silently absent. `priority` orders the change queue so that permission changes and deletes are never stuck behind a backlog of edits, because their failure costs are higher. `max_reembed_tokens_per_min` bounds the embedding throughput a single source can consume, so that a mass edit becomes a draining backlog with a visible age instead of a quota exhaustion that stalls every source; this is ordinary flow control as described in [Backpressure](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/backpressure/), applied to a token budget.
+
+Measurement needs the source commit time on every change, carried through the pipeline into the registry, so that lag is computed as visibility time minus commit time and not as pipeline exit time minus pipeline entry time. With that field in place, the metrics are the following:
+
+- `freshness_lag_seconds` by source and operation (edit, delete, ACL), as p50, p95, and p99, computed at index visibility and separately at the canary's answer path;
+- `oldest_pending_change_age` per source, which keeps growing when the pipeline stalls while lag percentiles, computed only over completed changes, look healthy;
+- `last_event_age` per source, the time since any change event arrived, which detects a lapsed subscription or a broken feed on a source that normally changes daily;
+- `reconciliation_diff` per run and source, split into missing (in source, not in registry), orphaned (in registry, deleted in source), and version mismatch, which measures how much the event path lost;
+- `stale_events_dropped`, the count of out-of-order or duplicate events rejected by the version check, whose sudden rise points at a misbehaving connector;
+- `deleted_share` per index or segment, and `reembed_tokens` per day per source.
+
+Quality needs its own check, because a fresh index can still return answers from the wrong version. A small golden set of time-sensitive questions, each tied to a document that is changed on a schedule like the canaries, measures the stale-answer rate: the fraction of answers that cite or state the superseded version after the SLO has passed. The construction of such sets is covered in [Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/), and slow drift in retrieval quality, as opposed to a step change, in [Quality Drift](/ai-systems-architecture/en/llmops/observability/quality-drift/).
+
+The security implication is that the fast path is also an attack path. A pipeline that makes any edited document retrievable within minutes makes a poisoned edit retrievable within minutes, and an attacker with write access to one wiki page no longer has to wait for a nightly rebuild. Sources that accept external or low-trust writes need the same injection and poisoning screening on the incremental path as on the bulk path, and possibly a hold before low-trust changes go live, as discussed in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). Change notifications are inputs from outside the trust boundary too; treating them as hints and always reading the current state from the source with the pipeline's own credentials means a forged notification can at most trigger a redundant re-index.
+
+## Failure Modes and Operations
+
+Freshness failures almost never raise errors. The pipeline is green, the index answers, and the only symptom is an answer that was right last week. The incident shape that recurs is a change path that stops delivering while everything downstream of it stays healthy.
+
+```mermaid
+timeline
+    title Illustrative incident, lapsed change subscription
+    Day 0 : Subscription renewal job fails on an expired credential
+          : Subscription lapses, no more push events from the drive
+    Day 0 to 6 : Edits and deletes in the drive stop reaching the index
+               : Pipeline lag metrics stay green, no changes to process
+    Day 4 : Legal withdraws a pricing policy, file deleted in source
+    Day 6 : Customer quotes the withdrawn policy back from the assistant
+    Day 6 : Weekly reconciliation finds 1900 orphans and 5200 stale docs
+    Day 7 : Feed polling restored, backlog drained, last_event_age alert added
+```
+*An illustrative incident timeline. The pipeline was healthy throughout; the only broken component was the one that tells it what to process.*
+
+The incident has three lessons that generalize. Lag percentiles computed over processed changes cannot detect a source that stopped producing changes, because there is nothing to compute them over; `last_event_age` and the canary would have fired on day 1. A push-only design had no second path; polling the change feed on a fixed interval, regardless of pushes, would have bounded the damage to one poll interval, because the feed's token kept the position. And the weekly reconciliation interval set the worst-case exposure at a week; it should have been chosen from the delete SLO, not from the cost of the listing.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Lapsed change path | Subscription expiry, feed token expiry, credential rotation | Source frozen in index, pipeline green | `last_event_age`, canary answer unchanged, reconciliation missing and orphan counts | Poll feeds on a fixed interval; renew early; reconcile; drain backlog |
+| Missed deletes | Polling connector without delete detection | Deleted or withdrawn documents cited | Orphan count in reconciliation; canary delete never disappears | Delete detection per source; tombstone in registry; purge derived artifacts |
+| Out-of-order overwrite | Older event processed after a newer one, payload trusted | Old version live after a newer one was | `stale_events_dropped` near zero while sources reorder; version regressions in registry | Monotonic version check; fetch current state instead of using payloads |
+| Mixed versions | Write-then-delete without a switch; GC failed | Answers cite two versions of one document | Distinct live versions per document in result traces | Registry version filter at query time; sweeper for non-live chunks |
+| Re-embed storm | Template or footer change edits every document | Backlog age climbs for all sources; quota errors | `oldest_pending_change_age`, `reembed_tokens` per minute, change magnitude per doc | Per-source token budget; priority lanes; detect bulk changes and schedule them |
+| Index churn degradation | Deletes as marks, no compaction | Recall down, p95 search latency up | `deleted_share` versus golden recall and latency | Compaction or generation rebuild at a measured threshold; local chunking |
+| Polling cursor skips | Clock skew, equal timestamps at the cursor | A few edits never indexed | Reconciliation version mismatches clustered at poll boundaries | Overlap window on every poll; idempotent deduplication |
+| Stale cached answers | Cache TTL longer than pipeline lag | Index fresh, users see old answer | Canary through answer path versus canary at index | Version-keyed eviction on registry switch and tombstone |
+| Lost changes during rebuild | Incremental stream not applied to the new generation | Changes made during the build revert at switch | Reconciliation diff spikes right after a generation switch | Dual-apply or replay from the snapshot position before switching |
+
+The re-embed storm is caused by legitimate activity: a disclaimer updated in every document, or a wiki migration that rewrites every page's markup. Without a budget, it consumes the embedding quota and permission changes queue behind cosmetic edits. Its signature, the same diff in thousands of documents within minutes, lets the pipeline route it to a scheduled bulk lane, and cleaning rules that strip boilerplate before embedding can make it produce no embedding change at all.
+
+Recovery from most freshness failures is the same operation: run reconciliation for the affected source, enqueue every difference at a priority that puts deletes and permission changes first, and watch `oldest_pending_change_age` drain. What makes it fast is the registry. With source versions recorded per document, the diff is a comparison of two listings; without them, the only safe recovery is a full rebuild of the source's documents, at the time and quota cost computed above.
+
+## Choosing a Freshness Design
+
+The decision starts from the freshness requirement, stated per operation, and from what the sources can report. Three designs cover most systems, and each later one includes the convergence mechanism of the earlier ones rather than replacing it.
+
+| Design | Typical staleness | Delete handling | Main cost | Main risk | When to prefer |
+|---|---|---|---|---|---|
+| Scheduled full rebuild with generation switch | Rebuild interval plus build time | Implicit, rebuilt from listing | Full re-processing per run; quota time | Build time outgrows the interval | Small or slowly changing corpora; sources without feeds; day-level SLOs |
+| Incremental batch from feeds or polling | Batch interval, minutes to hours | Explicit, needs a delete path | Registry, versioning, GC, reconciliation | Missed deletes, lapsed feeds | Most enterprise corpora; hour-level SLOs; large corpora |
+| Event-driven streaming with pushes | Seconds to minutes | Explicit, from events and feeds | All of the above plus push subscriptions and ordering | Silent subscription failure, churn storms | Minute-level SLOs on fast-changing content: tickets, catalogs, incidents |
+
+Use a scheduled full rebuild when the whole corpus can be re-processed well inside the freshness requirement and the cost of doing so is acceptable. It needs no registry and no garbage collection, it converges by construction, and it is also the path that pipeline, chunker, and embedding model changes need anyway. Do not use it once the rebuild time approaches the interval, which, as the worked example shows, happens earlier than "nightly" suggests.
+
+Use incremental batch processing when the corpus is too large to rebuild at the required frequency, or when the SLO is measured in hours. Build the registry, the version filter, and delete detection from the first source, and schedule reconciliation at an interval derived from the convergence bound. Do not connect a source to an incremental pipeline whose deletes cannot be detected by any mechanism; index it by scheduled rebuild instead, or not at all.
+
+Use event-driven streaming only when a minute-level freshness requirement is real for the product, for example a support assistant that must reflect ticket status, or a catalog assistant that must not quote a withdrawn price. Keep polling of the change feed as a second path and reconciliation as a third. Do not build streaming for a corpus of policies that change monthly; the subscriptions, ordering logic, and storm protection cost more than the minutes they save.
+
+In every design, measure freshness where the user sees it: a four-minute index lag behind a one-hour answer cache is a one-hour freshness.
+
+## Further Reading
+
+- Microsoft, *driveItem: delta* and *subscription resource type*, Microsoft Graph documentation.
+- Google, *Retrieve changes* (Drive API changes and start page tokens), Google Workspace developer documentation.
+- Amazon Web Services, *Event message structure* (the `sequencer` key), Amazon S3 User Guide.
+- Microsoft, *Change and delete detection using indexers for Azure Storage in Azure AI Search*, Azure AI Search documentation.
+- Yu. A. Malkov and D. A. Yashunin, *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017 (chapter 11, keeping derived data systems in sync).
