@@ -1,3 +1,89 @@
 ---
 title: Ingestion and Indexing
+description: How source files become parsed documents, chunks, embedding vectors, and versioned index generations, and how that index stays current as sources change.
+lastUpdated: 2026-12-27
 ---
+
+Everything a retrieval system can return was decided offline, before the first query: which text was extracted from each file, where that text was cut into chunks, which coordinate system the chunks were embedded into, and which version of each document the index currently holds. This chapter covers that offline path, from source bytes to a searchable index that keeps agreeing with its sources. A passage the parser dropped, a boundary that split an answer, or a vector from the wrong model cannot be repaired by any search, reranker, or prompt downstream.
+
+The tension that runs through the chapter is between retrieval quality and the cost of changing your mind. Every stage has an option that raises quality: a layout model instead of plain text extraction, structure-aware boundaries instead of fixed windows, a larger embedding model, an event-driven pipeline instead of a nightly rebuild. Each of those options also binds the index more tightly to a specific parser, chunker, model, or change feed, and the bill arrives when any of them changes, because a change at one stage invalidates the output of every stage after it. All four pages reach the same answer to that tension: store each stage's output as a versioned artifact with recorded identity, so that a change becomes a measured, bounded re-run instead of a full rebuild of unknown scope, and measure every stage by its effect on retrieval recall rather than by its own score.
+
+Provider features, prices, and papers appear in the topic pages as dated examples verified in December 2026; the designs hold as of December 2026, and every number there is sourced or labeled as illustrative.
+
+## How the Four Topics Depend on Each Other
+
+The pages follow the data: ingestion produces the document model the chunker reads, the chunker produces the units the embedding model encodes, the model fixes the index's space, and incremental indexing re-runs the chain for each changed document.
+
+```mermaid
+flowchart LR
+    SRC["Source systems"] --> ING
+    ING["Ingestion pipeline: parse, clean, enrich"] -->|"canonical document model, section paths, offsets"| CHK
+    CHK["Chunking strategies"] -->|"chunk records with spans and stable ids"| EMB
+    EMB["Embedding model selection"] -->|"space identity per index generation"| IDX["Index"]
+    INC["Freshness and incremental indexing"] -->|"re-runs the chain per changed document"| ING
+    INC -->|"live version and deletes"| IDX
+    CHK -->|"deterministic chunk ids"| INC
+    EMB -->|"re-embed only changed chunks"| INC
+    IDX --> SR["Search and ranking"]
+    SR --> DIAG["RAG failure diagnosis"]
+    DIAG -->|"ingestion loss, boundary cut, stale chunk"| ING
+```
+*Dependencies between the chapter's four topics. Edge labels name the artifact one page hands to the next; the edge from diagnosis back to ingestion is how failures found at request time are attributed to an offline stage.*
+
+Two edges carry most of the coupling. Chunk identifiers that the chunking page requires to be deterministic are what let incremental indexing replace only the chunks of a document that actually changed. And the space identity that the embedding page defines is the reason the index is drawn as a separate node: the index is not a property of the corpus but of the corpus, the chunker, and the model together, switched one document at a time by the incremental page and one generation at a time by the embedding page.
+
+## The Topics
+
+[Ingestion Pipelines: Parsing, OCR, Cleaning, and Enrichment](/ai-systems-architecture/en/retrieval/ingestion-indexing/ingestion-pipeline/) answers how PDFs, scans, Office files, and web pages become clean, structured, attributable text. It covers per-page routing between text-layer extraction, OCR, layout models, and vision-language models, the canonical document model, cleaning, enrichment, and the quarantine. It matters because ingestion failures never raise errors: a flattened table or an empty scanned page produces well-formed chunks, and the loss shows up weeks later as retrieval misses that no request-time tuning can fix.
+
+[Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/) answers where a document should be cut, how large a chunk may grow, and what context each chunk carries. It compares the four boundary signals, the techniques that decouple the unit matched from the unit read, and the measurements that decide between them. It matters because the chunk is the smallest unit the system can find, return, and cite, and one boundary choice sets both the share of answers cut in half and the token cost every query pays to read context.
+
+[Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/) answers which embedding model to use on this corpus, what exactly binds an index to it, and what it costs to change. It defines the space identity every vector and query must share, a selection method on the system's own queries, the full cost of a re-embedding, and a migration that switches index and query encoder together. It matters because the model sets a ceiling on dense retrieval and the choice is sticky: vectors from two models cannot be mixed, so every change is a re-indexing project.
+
+[Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/) answers how long the index may disagree with its sources and how to keep that bound without rebuilding. It covers freshness contracts, change detection including deletes, per-document replacement that never serves two versions at once, and reconciliation. It matters because a stale index serves withdrawn and revoked documents with the authority of current ones, and change feeds fail silently.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| Ingestion Pipelines | How does each source file become clean, structured text with a path back to its exact source bytes? | The corpus mixes scans and born-digital files; answers depend on tables or multi-column layouts; adding a new source system; a parser or OCR dependency is upgraded |
+| Chunking Strategies | Where should documents be cut, how large should chunks be, and what context should each carry? | Retrieval returns fragments that match but do not answer; context cost per query is too high; choosing a managed product's chunking defaults; the parse gained or lost structure |
+| Embedding Model Selection | Which model fits this corpus and its queries, and what does replacing it cost? | Choosing a model for a new index; a provider announces a deprecation; recall is weak in one language or domain; considering a smaller dimension to cut memory |
+| Freshness and Incremental Indexing | How stale may the index be, and how are edits, deletes, and permission changes applied without mixed versions? | Sources change daily or faster; a deleted or withdrawn document is still being cited; a rebuild no longer fits its interval; a permission change must reach retrieval quickly |
+
+## One Chain of Versioned Artifacts
+
+Read together, the pages describe the index as the last link in a chain of stored artifacts, each identified by what produced it. A parse is identified by the source content hash and the pipeline version; a chunk by the document version, the chunker version, and its position; a vector by the space identity it was computed under; and the set of chunks retrieval may return for a document by the live version in the registry.
+
+```mermaid
+flowchart TD
+    SB["Source bytes: content hash"] --> CDM["Canonical document: hash plus pipeline version"]
+    CDM --> CH["Chunks: doc version, chunker version, span"]
+    CH --> VEC["Vectors: embedding space identity"]
+    VEC --> GEN["Index generation: one space identity"]
+    GEN --> REG["Registry: live version per document"]
+    REG --> RET["Retrieval"]
+    PV["Parser or cleaning change"] -.->|"invalidates"| CDM
+    CV["Chunker change"] -.->|"invalidates"| CH
+    MV["Model or call convention change"] -.->|"invalidates"| VEC
+    SE["Source edit or delete"] -.->|"invalidates one document"| SB
+```
+*The chapter as one artifact chain. Solid arrows are derivations; dotted arrows show where each kind of change enters and, by the solid arrows below it, everything it invalidates.*
+
+The diagram makes the first shared conclusion visible: a change costs whatever lies below its entry point, so the stored artifacts are what keep that cost bounded. With the canonical document model persisted, a new chunker or embedding model is a re-run over structured text instead of a re-parse, which is usually the most expensive stage. Deterministic chunk identifiers let a source edit re-embed only changed chunks. With a space identity stamped on every vector and declared by every index generation, a model change is a second generation built beside the first and switched atomically, the blue/green shape described in [Blue/Green Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/blue-green-deployment/). Without those records, the only safe response to any change is a full rebuild.
+
+The second is that every stage in the chain fails by succeeding. The parser reports success on a page whose table it flattened; the chunker emits valid records that cut an answer across two of them; an embedding call with the wrong mode marker returns a vector of the right length; a change subscription that lapsed produces no errors, only no events. Most also leave corpus-wide averages flat, because they are local to one source or one code path. The pages therefore converge on two habits: check each new output against a reference that does not depend on the stage's own success signal (structural counts against the previous parse of the same document, boundary-cut rate and size distribution for a chunker configuration, coverage and overlap at k against the old index generation for an embedding change, canary documents for freshness), and report recall on golden questions by source and stratum, never only as an average. The instrument that attributes a wrong answer to a stage is [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/); the metrics are defined in [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/).
+
+The third is that removal is harder than addition. A delete leaves no file behind to detect; most approximate nearest neighbor indexes only mark deleted vectors, and embeddings can be inverted to recover much of their input text, so a marked vector still holds the data; and the text of a removed document survives in places the index update never touches: superseded canonical models, generated enrichment fields, answer caches, and summaries built from it. The ingestion page requires that every derived artifact records which source version it came from, the incremental page turns deletes into an explicit state with its own lag bound and reconciliation, and both defer the obligation itself to [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/). The same lineage carries each chunk's access control list, which [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/) depends on.
+
+The fourth is that the offline path is an input channel for untrusted content. Every document an attacker can edit flows through extraction, reaches the enrichment model, and is indexed with the same standing as legitimate text. The ingestion page strips invisible text and treats enrichment output as data; the attack model is in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/), and decisions about personal data are made before indexing, as in [PII and Sensitive Data](/ai-systems-architecture/en/security/defenses/pii-handling/), because redacting at query time leaves identifiers in every derived store.
+
+## Suggested Reading Order
+
+Read the pages in sidebar order, which is the order of the data. The ingestion page comes first because it defines the canonical document model, the source spans, and the pipeline versions that every later page assumes exist. Chunking comes second because its boundaries are only as good as the structure the parse exposed, and because its chunk contract introduces the determinism requirement that incremental indexing relies on. The embedding page comes third because its selection method uses the production chunker, and its generation switch is the procedure the freshness page reuses whenever an index has to be rebuilt. Freshness comes last because it re-runs the whole chain under change.
+
+Two shortcuts are reasonable. A team with a forced embedding model deprecation can start with the embedding page, but should check against the ingestion page that the canonical text it needs for a re-embed was stored; if it was not, the migration is a re-ingestion. A team whose assistant keeps citing withdrawn or deleted documents can start with the freshness page.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes the decisions made in [RAG Architecture](/ai-systems-architecture/en/retrieval/rag-architecture/): that retrieval, rather than a long context or a query against a system of record, is the right shape for the corpus, and which evidence path the index serves. On the distributed-systems side, the pages build on [The Inbox Pattern and Idempotent Consumers](https://gorkemsari.github.io/distributed-systems/en/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/) for repeated deliveries, [Change Data Capture (CDC)](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) for database sources, and [Backpressure](https://gorkemsari.github.io/distributed-systems/en/resilience/flow-control/backpressure/) for rate-limited parsing and embedding services.
+
+The next chapter, [Search and Ranking](/ai-systems-architecture/en/retrieval/search-ranking/), takes the index as given and decides recall at the cut-off: [Vector Index Fundamentals: HNSW, IVF, and Quantization](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/) owns the index structures, deletes inside them, and vector compression that this chapter only refers to, and [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/) owns the lexical leg that covers identifiers and codes that embeddings handle poorly. Beyond the part, caches that must be invalidated when a document changes are in [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/); provider model lifecycles that force re-embedding are in [Model Versioning, Deprecation, and Migration](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/versioning-migration/); the golden sets every page measures against are built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/); and a complete assembly of these choices is in [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).

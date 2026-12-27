@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 44 / 188 done.
+Progress: 45 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -53,7 +53,7 @@ Progress: 44 / 188 done.
 | 041 | done | topic | deep | `retrieval/ingestion-indexing/chunking` | Chunking Strategies: Fixed, Recursive, Semantic, and Structure-Aware | 2026-12-24, 5963 words |
 | 042 | done | topic | deep | `retrieval/ingestion-indexing/embedding-models` | Embedding Model Selection and Re-Indexing Cost | 2026-12-25, 5217 words |
 | 043 | done | topic | deep | `retrieval/ingestion-indexing/incremental-indexing` | Freshness and Incremental Indexing | 2026-12-26, 5946 words |
-| 044 | todo | chapter-overview | - | `retrieval/ingestion-indexing` | Ingestion and Indexing |  |
+| 044 | done | chapter-overview | - | `retrieval/ingestion-indexing` | Ingestion and Indexing | 2026-12-27, 1795 words |
 | 045 | todo | topic | - | `retrieval/search-ranking/vector-indexes` | Vector Index Fundamentals: HNSW, IVF, and Quantization |  |
 | 046 | todo | topic | - | `retrieval/search-ranking/vector-stores` | Choosing a Vector Store: pgvector vs. Dedicated Databases |  |
 | 047 | todo | topic | - | `retrieval/search-ranking/hybrid-search-reranking` | Hybrid Search and Reranking |  |

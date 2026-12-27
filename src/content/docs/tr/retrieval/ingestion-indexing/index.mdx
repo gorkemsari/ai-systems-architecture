@@ -1,3 +1,89 @@
 ---
 title: Ingestion ve Indexing
+description: Kaynak dosyaların parse edilmiş dokümanlara, chunk'lara, embedding vektörlerine ve sürümlü index nesillerine dönüşümü ve index'in güncel tutulması.
+lastUpdated: 2026-12-27
 ---
+
+Bir retrieval sisteminin döndürebileceği her şey, ilk sorgudan önce, çevrimdışı olarak belirlenmiştir: her dosyadan hangi metnin çıkarıldığı, bu metnin chunk'lara nereden kesildiği, chunk'ların hangi koordinat sistemine embed edildiği ve index'in şu anda her dokümanın hangi sürümünü tuttuğu. Bu bölüm, kaynak byte'lardan kaynaklarıyla uyumunu koruyan, aranabilir bir index'e uzanan bu çevrimdışı yolu ele alır. Parser'ın düşürdüğü bir pasaj, bir yanıtı ikiye bölen bir sınır ya da yanlış modelden gelen bir vektör, sonraki hiçbir arama, reranker ya da prompt tarafından onarılamaz.
+
+Bölüm boyunca süren gerilim, retrieval kalitesi ile fikir değiştirmenin maliyeti arasındadır. Her aşamanın kaliteyi artıran bir seçeneği vardır: düz metin çıkarma yerine bir layout modeli, sabit pencereler yerine yapıya duyarlı sınırlar, daha büyük bir embedding modeli, gecelik yeniden kurulum yerine olay güdümlü bir pipeline. Bu seçeneklerin her biri index'i belirli bir parser'a, chunker'a, modele ya da değişiklik akışına daha sıkı bağlar ve fatura bunlardan biri değiştiğinde gelir; çünkü bir aşamadaki değişiklik, ondan sonraki her aşamanın çıktısını geçersiz kılar. Dört sayfa da bu gerilime aynı yanıtı verir: her aşamanın çıktısını kimliği kaydedilmiş, sürümlü bir artefakt olarak saklamak; böylece bir değişiklik kapsamı bilinmeyen tam bir yeniden kurulum değil, ölçülmüş ve sınırlı bir yeniden çalıştırma olur. Ve her aşamayı kendi skoruyla değil, retrieval recall'u üzerindeki etkisiyle ölçmek.
+
+Sağlayıcı özellikleri, fiyatlar ve makaleler konu sayfalarında Aralık 2026'da doğrulanmış tarihli örnekler olarak geçer; tasarımlar Aralık 2026 itibarıyla geçerlidir ve oradaki her sayı ya kaynaklıdır ya da açıklayıcı (illustrative) olarak etiketlenmiştir.
+
+## Dört Konu Birbirine Nasıl Bağlıdır
+
+Sayfalar veriyi izler: ingestion, chunker'ın okuduğu doküman modelini üretir; chunker, embedding modelinin kodladığı birimleri üretir; model, index'in uzayını sabitler; artımlı indexleme ise değişen her doküman için zinciri yeniden çalıştırır.
+
+```mermaid
+flowchart LR
+    SRC["Source systems"] --> ING
+    ING["Ingestion pipeline: parse, clean, enrich"] -->|"canonical document model, section paths, offsets"| CHK
+    CHK["Chunking strategies"] -->|"chunk records with spans and stable ids"| EMB
+    EMB["Embedding model selection"] -->|"space identity per index generation"| IDX["Index"]
+    INC["Freshness and incremental indexing"] -->|"re-runs the chain per changed document"| ING
+    INC -->|"live version and deletes"| IDX
+    CHK -->|"deterministic chunk ids"| INC
+    EMB -->|"re-embed only changed chunks"| INC
+    IDX --> SR["Search and ranking"]
+    SR --> DIAG["RAG failure diagnosis"]
+    DIAG -->|"ingestion loss, boundary cut, stale chunk"| ING
+```
+*Bölümün dört konusu arasındaki bağımlılıklar. Kenar etiketleri bir sayfanın bir sonrakine devrettiği artefaktı adlandırır; teşhisten ingestion'a dönen kenar, istek anında bulunan hataların çevrimdışı bir aşamaya nasıl atfedildiğini gösterir.*
+
+Bağımlılığın büyük kısmını iki kenar taşır. Chunking sayfasının deterministik olmasını şart koştuğu chunk tanımlayıcıları, artımlı indexlemenin bir dokümanın yalnızca gerçekten değişen chunk'larını değiştirmesini mümkün kılar. Embedding sayfasının tanımladığı uzay kimliği (space identity) ise index'in ayrı bir düğüm olarak çizilmesinin nedenidir: index corpus'un bir özelliği değil, corpus, chunker ve modelin birlikte oluşturduğu bir şeydir; artımlı indexleme sayfası onu doküman doküman, embedding sayfası ise nesil nesil değiştirir.
+
+## Konular
+
+[Ingestion Pipeline'ları: Parsing, OCR, Temizleme ve Zenginleştirme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/ingestion-pipeline/), PDF'lerin, taramaların, Office dosyalarının ve web sayfalarının temiz, yapılandırılmış ve kaynağına atfedilebilir metne nasıl dönüştüğünü yanıtlar. Metin katmanından çıkarma, OCR, layout modelleri ve vision-language modelleri arasında sayfa başına yönlendirmeyi, kanonik doküman modelini, temizlemeyi, zenginleştirmeyi ve karantinayı ele alır. Önemlidir, çünkü ingestion hataları hiçbir zaman hata fırlatmaz: düzleştirilmiş bir tablo ya da boş bir taranmış sayfa düzgün biçimli chunk'lar üretir ve kayıp haftalar sonra, istek anındaki hiçbir ayarın düzeltemeyeceği retrieval ıskaları olarak ortaya çıkar.
+
+[Chunking Stratejileri: Sabit, Recursive, Semantik ve Yapıya Duyarlı](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/), bir dokümanın nereden kesilmesi gerektiğini, bir chunk'ın ne kadar büyüyebileceğini ve her chunk'ın hangi bağlamı taşıdığını yanıtlar. Dört sınır sinyalini, eşlenen birimi okunan birimden ayıran teknikleri ve aralarında karar veren ölçümleri karşılaştırır. Önemlidir, çünkü chunk sistemin bulabildiği, döndürebildiği ve atıf yapabildiği en küçük birimdir; tek bir sınır seçimi hem ikiye bölünen yanıtların payını hem de her sorgunun context okumak için ödediği token maliyetini belirler.
+
+[Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/), bu corpus'ta hangi embedding modelinin kullanılacağını, bir index'i ona tam olarak neyin bağladığını ve değiştirmenin neye mal olduğunu yanıtlar. Her vektörün ve sorgunun paylaşması gereken uzay kimliğini, sistemin kendi sorguları üzerinde bir seçim yöntemini, yeniden embedding'in toplam maliyetini ve index ile sorgu encoder'ını birlikte değiştiren bir geçişi tanımlar. Önemlidir, çünkü model dense retrieval'a bir tavan koyar ve seçim yapışkandır: iki modelin vektörleri karıştırılamaz, dolayısıyla her değişiklik bir yeniden indexleme projesidir.
+
+[Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/), index'in kaynaklarıyla ne kadar süre çelişebileceğini ve bu sınırın yeniden kurulum yapmadan nasıl korunacağını yanıtlar. Güncellik sözleşmelerini, silmeler dahil değişiklik tespitini, hiçbir zaman aynı anda iki sürüm sunmayan doküman başına değiştirmeyi ve mutabakatı (reconciliation) ele alır. Önemlidir, çünkü bayat bir index geri çekilmiş ve yetkisi kaldırılmış dokümanları güncel olanlarla aynı otoriteyle sunar ve değişiklik akışları sessizce bozulur.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Ingestion Pipeline'ları | Her kaynak dosya, kaynağın tam byte'larına geri giden bir yolu olan temiz ve yapılandırılmış metne nasıl dönüşür? | Corpus taramaları ve dijital doğan dosyaları bir arada içerdiğinde; yanıtlar tablolara ya da çok sütunlu düzenlere dayandığında; yeni bir kaynak sistem eklenirken; bir parser ya da OCR bağımlılığı yükseltildiğinde |
+| Chunking Stratejileri | Dokümanlar nereden kesilmeli, chunk'lar ne büyüklükte olmalı ve her biri hangi bağlamı taşımalı? | Retrieval eşleşen ama yanıt vermeyen parçalar döndürdüğünde; sorgu başına context maliyeti fazla yüksek olduğunda; yönetilen bir ürünün chunking varsayılanları seçilirken; parse yapı kazandığında ya da kaybettiğinde |
+| Embedding Model Seçimi | Bu corpus'a ve sorgularına hangi model uyar ve onu değiştirmek neye mal olur? | Yeni bir index için model seçilirken; bir sağlayıcı deprecation duyurduğunda; recall bir dilde ya da alanda zayıf olduğunda; belleği azaltmak için daha küçük bir boyut düşünülürken |
+| Güncellik ve Artımlı Indexleme | Index ne kadar bayat olabilir ve düzenlemeler, silmeler ve yetki değişiklikleri karışık sürüm olmadan nasıl uygulanır? | Kaynaklar günlük ya da daha sık değiştiğinde; silinmiş ya da geri çekilmiş bir dokümana hâlâ atıf yapıldığında; yeniden kurulum artık aralığına sığmadığında; bir yetki değişikliğinin retrieval'a hızla ulaşması gerektiğinde |
+
+## Sürümlü Artefaktlardan Oluşan Tek Bir Zincir
+
+Birlikte okunduğunda sayfalar index'i, her biri kendisini üreten şeyle tanımlanan saklı artefaktlardan oluşan bir zincirin son halkası olarak anlatır. Bir parse, kaynak içerik hash'i ve pipeline sürümüyle tanımlanır; bir chunk, doküman sürümü, chunker sürümü ve konumuyla; bir vektör, hesaplandığı uzay kimliğiyle; retrieval'ın bir doküman için döndürebileceği chunk kümesi ise registry'deki canlı sürümle.
+
+```mermaid
+flowchart TD
+    SB["Source bytes: content hash"] --> CDM["Canonical document: hash plus pipeline version"]
+    CDM --> CH["Chunks: doc version, chunker version, span"]
+    CH --> VEC["Vectors: embedding space identity"]
+    VEC --> GEN["Index generation: one space identity"]
+    GEN --> REG["Registry: live version per document"]
+    REG --> RET["Retrieval"]
+    PV["Parser or cleaning change"] -.->|"invalidates"| CDM
+    CV["Chunker change"] -.->|"invalidates"| CH
+    MV["Model or call convention change"] -.->|"invalidates"| VEC
+    SE["Source edit or delete"] -.->|"invalidates one document"| SB
+```
+*Tek bir artefakt zinciri olarak bölüm. Düz oklar türetmeleri gösterir; noktalı oklar her değişiklik türünün nereden girdiğini ve altındaki düz oklar üzerinden neleri geçersiz kıldığını gösterir.*
+
+Diyagram ilk ortak sonucu görünür kılar: bir değişikliğin maliyeti, giriş noktasının altında kalan her şeydir; bu maliyeti sınırlı tutan da saklanan artefaktlardır. Kanonik doküman modeli saklandığında yeni bir chunker ya da embedding modeli, genellikle en pahalı aşama olan yeniden parse yerine yapılandırılmış metin üzerinde bir yeniden çalıştırmadır. Deterministik chunk tanımlayıcıları, bir kaynak düzenlemesinin yalnızca değişen chunk'ları yeniden embed etmesini sağlar. Uzay kimliği her vektöre damgalandığında ve her index neslinde beyan edildiğinde, model değişikliği ilkinin yanında kurulan ve atomik olarak geçilen ikinci bir nesildir; bu, [Mavi/Yeşil Dağıtım](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/blue-green-deployment/) sayfasında anlatılan biçimdir. Bu kayıtlar olmadan her değişikliğe verilebilecek tek güvenli yanıt tam bir yeniden kurulumdur.
+
+İkincisi, zincirdeki her aşamanın başarılı görünerek bozulmasıdır. Parser, tablosunu düzleştirdiği bir sayfa için başarı raporlar; chunker, bir yanıtı ikisine bölen geçerli kayıtlar üretir; yanlış mod işaretleyicisiyle yapılan bir embedding çağrısı doğru uzunlukta bir vektör döndürür; süresi dolmuş bir değişiklik aboneliği hata üretmez, yalnızca olay üretmez. Bunların çoğu corpus geneli ortalamaları da kıpırdatmaz, çünkü tek bir kaynağa ya da tek bir kod yoluna özgüdür. Bu yüzden sayfalar iki alışkanlıkta buluşur: her yeni çıktıyı aşamanın kendi başarı sinyaline bağlı olmayan bir referansla karşılaştırmak (parse'lar için aynı dokümanın önceki parse'ına göre yapısal sayımlar, bir chunker yapılandırması için sınır kesme oranı ve boyut dağılımı, bir embedding değişikliği için eski index nesline göre kapsama ve k'da örtüşme, güncellik için canary dokümanlar) ve golden sorular üzerindeki recall'u hiçbir zaman yalnızca ortalama olarak değil, kaynak ve katman bazında raporlamak. Yanlış bir yanıtı bir aşamaya atfeden araç [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasıdır; metrikler [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasında tanımlanır.
+
+Üçüncüsü, kaldırmanın eklemekten zor olmasıdır. Bir silme, tespit edilecek bir dosya bırakmaz; approximate nearest neighbor index'lerinin çoğu silinen vektörleri yalnızca işaretler ve embedding'ler girdilerindeki metnin büyük kısmını geri kazanacak biçimde tersine çevrilebilir, yani işaretlenmiş bir vektör veriyi hâlâ taşır; kaldırılan bir dokümanın metni de index güncellemesinin hiç dokunmadığı yerlerde yaşamaya devam eder: yerini yenisine bırakmış kanonik modellerde, üretilmiş zenginleştirme alanlarında, yanıt cache'lerinde ve ondan kurulmuş özetlerde. Ingestion sayfası türetilmiş her artefaktın hangi kaynak sürümünden geldiğini kaydetmesini şart koşar, artımlı indexleme sayfası silmeleri kendi gecikme sınırı ve mutabakatı olan açık bir duruma dönüştürür ve ikisi de yükümlülüğün kendisini [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfasına bırakır. Aynı soy (lineage) her chunk'ın erişim kontrol listesini de taşır; [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) buna dayanır.
+
+Dördüncüsü, çevrimdışı yolun güvenilmeyen içerik için bir giriş kanalı olmasıdır. Bir saldırganın düzenleyebildiği her doküman extraction'dan geçer, zenginleştirme modeline ulaşır ve meşru metinle aynı statüde indexlenir. Ingestion sayfası görünmez metni ayıklar ve zenginleştirme çıktısını talimat değil veri olarak ele alır; saldırı modeli [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasındadır. Kişisel verilere ilişkin kararlar ise [PII ve Hassas Veri](/ai-systems-architecture/tr/security/defenses/pii-handling/) sayfasında anlatıldığı gibi indexlemeden önce verilir, çünkü sorgu anında maskelemek tanımlayıcıları türetilmiş her depoda bırakır.
+
+## Önerilen Okuma Sırası
+
+Sayfaları, verinin sırası olan kenar çubuğu sırasıyla okuyun. Ingestion sayfası önce gelir, çünkü sonraki her sayfanın var saydığı kanonik doküman modelini, kaynak span'lerini ve pipeline sürümlerini tanımlar. Chunking ikinci gelir, çünkü sınırları ancak parse'ın ortaya koyduğu yapı kadar iyidir ve chunk sözleşmesi artımlı indexlemenin dayandığı determinizm şartını getirir. Embedding sayfası üçüncü gelir, çünkü seçim yöntemi üretimdeki chunker'ı kullanır ve nesil geçişi, güncellik sayfasının bir index'i yeniden kurmak gerektiğinde yeniden kullandığı prosedürdür. Güncellik en son gelir, çünkü değişiklik altında bütün zinciri yeniden çalıştırır.
+
+İki kısayol makuldür. Zorunlu bir embedding modeli deprecation'ı ile karşı karşıya kalan bir ekip embedding sayfasıyla başlayabilir; ama yeniden embedding için gereken kanonik metnin saklanıp saklanmadığını ingestion sayfasına bakarak kontrol etmelidir; saklanmadıysa geçiş bir yeniden ingestion'dır. Asistanı geri çekilmiş ya da silinmiş dokümanlara atıf yapmayı sürdüren bir ekip güncellik sayfasıyla başlayabilir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm, [RAG Mimarisi](/ai-systems-architecture/tr/retrieval/rag-architecture/) bölümünde verilen kararları varsayar: corpus için doğru biçimin long context ya da kayıt sistemine bir sorgu değil retrieval olduğunu ve index'in hangi kanıt yoluna hizmet ettiğini. Dağıtık sistemler tarafında sayfalar, tekrarlanan teslimatlar için [Inbox Deseni ve Idempotent Consumer'lar](https://gorkemsari.github.io/distributed-systems/tr/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/), veritabanı kaynakları için [Değişiklik Verisi Yakalama (CDC)](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) ve rate limit'li parsing ve embedding servisleri için [Geri Baskı](https://gorkemsari.github.io/distributed-systems/tr/resilience/flow-control/backpressure/) sayfalarının üzerine kurulur.
+
+Sonraki bölüm [Arama ve Sıralama](/ai-systems-architecture/tr/retrieval/search-ranking/), index'i veri olarak alır ve kesme noktasındaki recall'a karar verir: [Vector Index Temelleri: HNSW, IVF ve Quantization](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/), bu bölümün yalnızca andığı index yapılarının, bunların içindeki silmelerin ve vektör sıkıştırmanın sahibidir; [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) ise embedding'lerin zayıf kaldığı tanımlayıcıları ve kodları karşılayan lexical kolun sahibidir. Kitabın bu kısmının ötesinde, bir doküman değiştiğinde geçersiz kılınması gereken cache'ler [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasındadır; yeniden embedding'i zorunlu kılan sağlayıcı model yaşam döngüleri [Model Versiyonlama, Deprecation ve Migration](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/versioning-migration/) sayfasındadır; her sayfanın karşısında ölçüm yaptığı golden set'ler [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasındaki gibi kurulur; bu seçimlerin eksiksiz bir birleşimi ise [Referans Mimari: Kurumsal RAG Asistanı](/ai-systems-architecture/tr/reference/reference-architectures/enterprise-rag/) sayfasındadır.
