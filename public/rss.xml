@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Sun, 27 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Mon, 28 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Vector Index Fundamentals: HNSW, IVF, and Quantization</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/</link>
+      <guid isPermaLink="false">retrieval/search-ranking/vector-indexes#2026-12-28</guid>
+      <pubDate>Mon, 28 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How HNSW graphs, IVF partitions, and scalar, binary, and product quantization trade recall for latency and memory, and how to size and measure them.</description>
+    </item>
     <item>
       <title>Ingestion and Indexing</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/ingestion-indexing/</link>

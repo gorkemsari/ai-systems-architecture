@@ -1,3 +1,281 @@
 ---
 title: "Vector Index Temelleri: HNSW, IVF ve Quantization"
+description: HNSW graph'ları, IVF bölümleri ve scalar, binary, product quantization recall'ı gecikme ve bellekle nasıl takas eder; nasıl boyutlanır ve ölçülür.
+lastUpdated: 2026-12-28
 ---
+
+Bir vector index tek bir soruyu yanıtlar: verilen bir query vektörüne, embedding modelinin eğitildiği uzaklık ölçüsüne göre hangi saklı vektörler en yakındır. Bu soruyu kesin olarak yanıtlamak, query'yi saklı her vektörle karşılaştırmak demektir. 1.024 boyutlu 30 milyon chunk'ta bu, query başına 30 milyar çarp-topla işlemi ve yaklaşık 123 GB float32 verinin okunması anlamına gelir; hiçbir etkileşimli retrieval yolu bunu karşılayamaz. Approximate nearest neighbor (ANN, yaklaşık en yakın komşu) index'leri tam taramadan kaçınmak için vektörleri, bir query'nin yalnızca küçük bir kısmını ziyaret edeceği şekilde düzenler ve ziyaret edilen kısmın zaman zaman gerçek bir komşuyu kaçırmasını kabul eder.
+
+Production sistemlerde işin neredeyse tamamını üç mekanizma yapar ve bunlar birbiriyle yarışmaz, birbirine diktir. HNSW (hierarchical navigable small world) gibi bir graph index her vektörü komşularından birkaçına bağlar ve bu bağlantılar üzerinden query'ye doğru açgözlü (greedy) biçimde yürür. IVF (inverted file) gibi bir bölümleme index'i vektörleri kümeler ve yalnızca query'ye en yakın kümeleri tarar. Quantization ise her vektörü daha az bit'e sıkıştırır; böylece index'in daha büyük kısmı belleğe sığar ve her uzaklık hesabı daha ucuza gelir. Gerçek kurulumlar bunları birleştirir: int8 vektörler üzerinde HNSW, product quantization uygulanmış kodlar üzerinde IVF, vektörlerin sıkıştırılmış hali RAM'de dururken SSD üzerinde bir graph.
+
+Temel trade-off recall, gecikme, bellek ve index'i kurma ile değiştirme maliyeti arasındaki dört yönlü bir dengedir. Bu sayfadaki her parametre bu yüzey üzerinde hareket eder: daha geniş bir graph araması recall'ı ve gecikmeyi birlikte artırır, daha kaba bir quantization belleği azaltırken sıralama hassasiyetini kaybettirir, hızlı kurulan bir yapı çoğu zaman daha yavaş arar ya da güncellemeler altında bozulur. Bu tercihlerin hiçbiri alakayı (relevance) iyileştirmez. Bir index en iyi ihtimalle aynı embedding'ler üzerindeki kesin bir aramanın döndüreceğini döndürebilir; bu sonuçların soruyu yanıtlayıp yanıtlamadığına [embedding modeli](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/), [chunking](/ai-systems-architecture/tr/retrieval/ingestion-indexing/chunking/) ve index'ten sonraki aşamalar karar verir.
+
+## Bir ANN Index'i Neyi Vaat Eder, Neyi Etmez
+
+Bir ANN index'inin sözleşmesi gerçeğe göre değil, kesin aramaya göre tanımlanır. Kalite metriği recall at k'dır: bir query için, aynı vektörler ve aynı uzaklık üzerinde kesin (brute-force) aramanın döndürdüğü k sonucu alın ve index'in kendi ilk k sonucunda bunların ne kadarını döndürdüğünü ölçün. Bir query kümesinin ortalamasında 0,95'lik recall at 10, ortalamada 10 kesin komşudan 9,5'inin bulunduğu anlamına gelir. Garanti istatistiksel ve ampiriktir. Yaygın ANN yapılarının hiçbiri tek bir query'nin recall'ına sınır koymaz; bu değer index'in, parametrelerinin, veri dağılımının ve query dağılımının birlikte sahip olduğu bir özelliktir, bir örneklem üzerinde ölçülür ve benzer trafikte tutması beklenir.
+
+Sözleşmenin kapsamadığı şeyler mimari açısından en az kapsadıkları kadar önemlidir. Döndürülen komşuların alakalı olduğunu garanti etmez, çünkü embedding uzayındaki uzaklık yalnızca bir vekildir (proxy). Kararlı sonuçları garanti etmez: aynı veriyi yeniden kurmak farklı bir graph ya da farklı kümeler, dolayısıyla aynı query için farklı bir sonuç üretebilir; bu da kesin sonuç listesi bekleyen testleri bozar. Filtrelerin, silmelerin ya da yeni yazmaların, yayınlanmış benchmark'ların ölçtüğü filtresiz ve statik durumdaki gibi davrandığını garanti etmez. Uzaklık fonksiyonunun değişmesine de dayanmaz: normalize edildiği varsayılan ama aslında normalize edilmemiş vektörler için inner product'a göre kurulmuş bir index, sessizce başka bir büyüklüğe göre sıralama yapar.
+
+```mermaid
+flowchart LR
+    Q["Query embedding"] --> C["Coarse structure: graph entry or nearest clusters"]
+    C --> V["Candidate traversal, compressed distances"]
+    V --> F["Filter predicates and deleted marks"]
+    F --> R["Rescore candidates with full vectors"]
+    R --> K["Top k by exact distance"]
+    K --> RR["Reranker and context assembly"]
+    X["Exact search over same vectors"] -.->|"defines recall at k"| K
+```
+*Tipik bir ANN index'inde query yolu. Rescoring'den önceki her aşama gerçek bir komşuyu kaybedebilir; noktalı kenar, recall'ın ölçüldüğü referanstır.*
+
+Diyagramdaki her kutu, bir komşunun kaybolabileceği ayrı bir yerdir ve kayıplar birbirine eklenir. Kaba yapı aramayı yanlış bölgede başlatabilir, gezinme bir komşuya ulaşmadan durabilir, sıkıştırılmış uzaklıklar gerçek bir komşuyu kesme noktasının altına itebilir ve filtreler o kadar çok adayı eleyebilir ki kalanlar en yakınlar olmaz. Tam hassasiyetli vektörlerle rescoring, gördüğü adaylar arasındaki sıralama hatalarını düzeltir ama hiç aday olmamış bir komşuyu geri getiremez. Recall'ın tek bir düğmeyle değil, her aşamanın genişliğiyle ayarlanmasının sebebi budur.
+
+Retrieval-augmented bir sistem için sonuç kesin bir tavandır. Index'in recall at 50 değeri 0,95 ise ve bir sorunun gold chunk'ı kesin ilk 50 içindeyse, reranker ne kadar iyi olursa olsun index bu tür soruların yaklaşık %5'inde onu reranker görmeden düşürür. [RAG Mimari Desenleri sayfasındaki recall sınırı](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) aşama recall'larını çarpar; index bu çarpımın ilk çarpanıdır ve en sık varsayılan değerlerinde bırakılandır. Bir kaçırma teşhis edilirken production sonuçlarını aynı embedding'ler üzerindeki kesin aramayla karşılaştırmak, index kaybını embedding kaybından ayıran testtir; bu, [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasında anlatılır.
+
+### Hesaplı Örnek: Kesin Arama Neden Ölçeklenmez
+
+Örnek olarak, float32 biçiminde 1.024 boyuta embed edilmiş 30 milyon chunk varsayın. Her vektör 4.096 byte'tır; ham vektörler 30 milyon çarpı 4.096 byte, yaklaşık 123 GB yer kaplar. Kesin bir arama 1.024 uzunluğunda 30 milyon nokta çarpımı, yaklaşık 31 milyar çarp-topla işlemi hesaplar. Vektör komutlarına sahip modern bir CPU'da darboğaz aritmetik değil, bellek bant genişliğidir. Bir sunucunun akışlı bir taramada saniyede 50 GB bellek bant genişliği sağladığını varsayın (örnek değer; donanımı ölçün). 123 GB'ı okumak tüm makinede query başına yaklaşık 2,5 saniye sürer; yani tek bir sunucu saniyede birden az query yanıtlar.
+
+Aynı veri üzerinde 100 adaylık bir listeyle yapılan HNSW araması tipik olarak query başına birkaç bin vektöre uzaklık hesaplar; 3.000 varsayın (örnek değer, veriye ve parametrelere bağlıdır). Bu, 3.000 çarpı 4.096 byte, yaklaşık 12 MB okuma demektir; ancak okumalar akışlı değil rastgele olduğundan gecikmeyi cache kaçırmaları belirler: tek çekirdekte yaklaşık 2 milisaniye varsayın. Index query başına işi dört mertebe azaltmıştır; bedeli 123 GB vektörü ve graph'ı RAM'de tutmak ve artık ölçülmesi gereken 1,0'ın altında bir recall'dır.
+
+Küçük koleksiyonlar için kesin arama hâlâ doğru cevaptır. 1.024 boyutlu 100.000 vektörde tarama yaklaşık 410 MB okur, aynı varsayılan bant genişliğinde kabaca 8 milisaniye sürer; kurulum, ayar ya da recall ölçümü gerektirmez. Yoğun biçimde filtrelenmiş bir alt kümenin içinde de doğru cevaptır; filtreleme bölümü bu duruma geri döner.
+
+## Graph'lar ve Bölümler: Vektörlerin Çoğunu Atlamanın İki Yolu
+
+İki index ailesi de bir query'nin dokunduğu vektör sayısını azaltır; farkları hangi vektörleri seçtiklerindedir. Bir graph, vektörden vektöre bağlantıları izleyerek query'ye doğru ilerler; bir bölümleme index'i ise doğrudan query'ye en yakın bölgelere atlar ve onları tarar.
+
+### HNSW: Gezinilebilir Bir Graph Üzerinde Greedy Arama
+
+Malkov ve Yashunin'in ortaya koyduğu HNSW basit bir gözleme dayanır. Her vektör en yakın birkaç komşusuna bağlıysa, arama herhangi bir yerden başlayıp her adımda query'ye daha yakın olan komşuya geçebilir ve hiçbir komşu iyileşme sağlamadığında durabilir. Düz bir komşuluk graph'ında bu yürüyüş yavaştır, çünkü her adımda yalnızca kısa mesafeler kat eder ve yerel minimumlara takılır. HNSW iki sorunu da bir graph hiyerarşisiyle ve tek bir yürüyücü yerine bir beam (ışın) kullanarak çözer.
+
+```mermaid
+flowchart TD
+    E["Entry point, top layer"] --> L2["Layer 2: few nodes, long links"]
+    L2 -->|"greedy descent to closest node"| L1["Layer 1: more nodes, shorter links"]
+    L1 -->|"greedy descent to closest node"| L0["Layer 0: every vector, up to 2M links each"]
+    L0 --> B["Beam search with ef_search candidates"]
+    B --> T["Return best k of the beam"]
+    I["Insert: draw a random top layer"] --> N["Find neighbors per layer with ef_construction beam"]
+    N --> P["Prune to M links with diversity heuristic"]
+    P --> L0
+```
+*HNSW arama ve ekleme. Üst katmanlar uzayda uzun sıçramalar için kullanılan seyrek örneklemlerdir; katman 0 her vektörü tutar ve komşuları beam araması burada bulur.*
+
+Arama, üst katmandaki sabit bir giriş noktasından başlar; bu katmanda yalnızca bir avuç düğüm vardır ve bağlantıları büyük mesafeler kat eder. Arama o katmandaki en yakın düğüme greedy biçimde ilerler, sonra o düğümden bir alt katmana iner ve bunu tekrarlar. Her katmanda üstündekinin kabaca M katı düğüm bulunur, çünkü eklenen her vektör kendi üst katmanını üstel olarak azalan bir dağılımdan çeker; bu yüzden iniş bir skip list gibi davranır: birkaç uzun sıçrayışın ardından giderek kısalan adımlar. Her vektörü içeren katman 0'da arama tek bir greedy yürüyücüden bir beam'e geçer. `ef_search` boyutunda bir aday listesi tutar, en yakın genişletilmemiş adayı komşularına uzaklık hesaplayarak genişletir, listedeki en kötü kayıttan daha yakın olan her komşuyu listeye ekler ve en yakın genişletilmemiş aday listedeki en kötü kayıttan uzak olduğunda durur. Listenin en iyi k elemanı döndürülür; `ef_search`'ün en az k olması gerekmesinin sebebi budur.
+
+Ekleme aynı aramayı kullanır. Yeni bir vektör üst katmanını çeker, o katmana kadar greedy olarak iner ve ardından 0'a kadar her katmanda, aday komşuları bulmak için `ef_construction` boyutunda bir listeyle beam araması yapar. Bu adaylardan katman başına en fazla M bağlantı tutar (referans implementasyonda katman 0'da 2M) ve seçim yalnızca en yakın M aday değildir. Sezgisel kural (heuristic), bir adayı ancak yeni vektöre, daha önce seçilmiş komşulardan herhangi birine olduğundan daha yakınsa tutar; bu da farklı yönleri gösteren bağlantıları öne çıkarır. Bu çeşitlilik olmadan yoğun bir kümenin kenarındaki bir vektör yalnızca kümenin içine bağlanır ve başka yerden başlayan aramalar ona ulaşamaz. Komşular da ters yönde bir bağlantı alır; kendi sınırlarını aşarlarsa bu bağlantılar yeniden budanır.
+
+Bunun neden işe yaradığına dair argüman kanıtlanmış değil, ampiriktir. Hiyerarşi, atlama sayısının koleksiyon büyüklüğüyle logaritmik benzeri bir ölçeklenmesini sağlar; çeşitlilik sezgiseli de graph'ı küme sınırları boyunca gezinilebilir tutar. İkisi de en kötü durum için bir sınır vermez: düşmanca kurgulanmış ya da yüksek derecede kümelenmiş veri, beam'in nadiren ulaştığı bölgeler üretebilir. Kanıt benchmark'lara dayanır; özellikle Aumüller ve arkadaşlarının ANN-Benchmarks paketinde graph index'leri, standart veri kümelerinde bellek içi arama için recall-throughput sınırının en iyi kısmını tutarlı biçimde işgal etmiştir. Bu veri kümeleri statik ve filtresizdir, çoğu production corpus'larından küçüktür; her kurulumun kendi eğrisini ölçmesi gerekmesinin sebebi budur.
+
+#### Üç Parametre ve Maliyetleri
+
+M, graph'ın derecesini belirler. Daha yüksek M belirli bir `ef_search` değerinde recall'ı artırır, yüksek boyutlu ve kümelenmiş veriye yardımcı olur; bellek ve kurulum süresini doğrusal olarak artırır: katman 0'da her vektör en fazla 2M komşu kimliği saklar. M 16 ve 4 byte'lık kimliklerle bu, katman 0'da vektör başına 128 byte eder; 4.096 byte'lık bir float32 vektörün yanında küçüktür, ama 128 byte'lık bir binary kodun yanında değildir. `ef_construction` eklemenin komşu ararken ne kadar çabaladığını belirler; artırmak graph kalitesini iyileştirir ve kurulumu kabaca orantılı yavaşlatır, query maliyetine etkisi yoktur. `ef_search` tek query-time düğmesidir ve bir recall hedefine göre ayarlanacak olan odur, çünkü yeniden kurulum gerektirmeden istek başına değişebilir.
+
+```mermaid
+xychart-beta
+    title "Illustrative recall at 10 vs ef_search, HNSW M 16"
+    x-axis "ef_search" [10, 20, 40, 80, 160, 320]
+    y-axis "Recall at 10" 0.6 --> 1.0
+    line [0.72, 0.84, 0.92, 0.96, 0.985, 0.995]
+```
+*HNSW'nin genellikle gösterdiği biçimde örnek bir eğri. Değerler ölçüm değildir; önce dik sonra düz olan biçim, kendi verinizdeki gerçek bir ölçümün ortaya koyacağı şeydir.*
+
+Eğrinin biçimi pratik dersin kendisidir. Recall küçük `ef_search` değerlerinde dik biçimde yükselir ve sonra düzleşir; gecikme ise kabaca doğrusal artar; yani recall'ın son yüzdesi en pahalısıdır. Retrieval derinliğinde 0,95 recall gibi bir hedefe genellikle orta düzey bir `ef_search` ile ulaşılır; 0,999'un peşine düşmek, aşağıdaki reranker'ın fark etmeyebileceği bir kazanç için gecikmeyi iki ya da üç katına çıkarabilir. Öte yandan varsayılan değer, bir RAG pipeline'ının kullandığı retrieval derinliği için çoğu zaman fazla düşüktür. pgvector'ün varsayılan `hnsw.ef_search` değeri 40'tır (pgvector 0.8.x dokümantasyonu, Aralık 2026 itibarıyla) ve bu değer düz bir HNSW taramasının döndürebileceği satır sayısını da sınırlar; reranker için 100 aday isteyen bir pipeline, `ef_search` artırılmadıkça en fazla 40 aday alır.
+
+HNSW'nin geri kalan her şeyi şekillendiren iki operasyonel özelliği vardır. Tasarım gereği bellekte yaşar: arama vektörlere ve bağlantılara rastgele bir sırayla dokunur; çalışma kümesi diske taşarsa her atlama bir disk okumasına dönüşür ve gecikme kademeli değil, mertebelerce bozulur. Silmeleri de kötü karşılar: bir düğümü kaldırmak içinden geçen yolları keser; bu yüzden implementasyonlar düğümü silinmiş olarak işaretler ve üzerinden geçmeye devam eder; graph, silinmiş oran arttıkça yeniden kurulana ya da compaction yapılana kadar bozulur. İki etki ve pgvector, hnswlib ve Lucene'in bunları nasıl ele aldığı [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasında anlatılır; buradaki nokta, değişim yükünün (churn) yalnızca bir pipeline meselesi değil, index tasarımının bir girdisi olduğudur.
+
+### IVF: Yalnızca En Yakın Bölümleri Aramak
+
+Inverted file index'i tersi bir yaklaşım izler. Kurulum sırasında vektörlerden alınan bir örneklem üzerinde k-means çalıştırarak `nlist` adet centroid üretir, her vektörü en yakın centroid'e atar ve her bölümü bir liste olarak saklar. Query sırasında query'nin tüm centroid'lere uzaklığını hesaplar, en yakın `nprobe` tanesini seçer ve yalnızca bu listelerdeki vektörleri tarar; kesin olarak ya da sıkıştırılmış uzaklıklarla. Ad, bir terimi onu içeren dokümanlara eşleyen metin aramasındaki inverted file'dan gelir; burada bir centroid'i kendi hücresindeki vektörlere eşler.
+
+```mermaid
+flowchart LR
+    S["Training sample"] --> KM["k-means: nlist centroids"]
+    KM --> A["Assign every vector to nearest centroid"]
+    A --> PL["Posting lists, one per centroid"]
+    Q["Query"] --> CD["Distance to all centroids"]
+    CD --> NP["Pick nprobe nearest cells"]
+    NP --> SC["Scan vectors in those cells"]
+    PL --> SC
+    SC --> TK["Top k"]
+```
+*IVF kurulumu (üstte) ve query'si (altta). Eğitim adımı bölüm sınırlarını sabitler; sonradan eklenen vektörler, önceki veri için çizilmiş hücrelere atanır.*
+
+Doğruluk sezgisi geometriktir. Centroid'ler uzayı Voronoi hücrelerine, yani bir centroid'e diğerlerinden daha yakın olan bölgelere ayırır. Bir query'nin en yakın komşuları genellikle query'nin kendi hücresinde ya da komşu hücrelerdedir; bu yüzden en yakın birkaç hücreyi yoklamak (probe) çoğunu bulur. Başarısızlık da aynı ölçüde geometriktir: bir hücre sınırına yakın bir query'nin gerçek komşuları sınırın öbür tarafındadır ve `nprobe` küçükse hiç taranmazlar. Bu yüzden recall `nprobe` ile artar ve `nprobe` `nlist`'e eşit olduğunda index kesin bir taramaya dönüşür.
+
+Parametreler HNSW'dekilerden farklı takas yapar. Daha büyük bir `nlist` her hücreyi küçültür, böylece her yoklama daha az vektör tarar; ama aynı komşuluğu kapsamak için daha fazla hücre gerekir ve centroid karşılaştırmasının kendisi büyür. pgvector dokümantasyonunun IVFFlat index'i için verdiği yaygın bir başlangıç noktası, bir milyon satıra kadar satır sayısı bölü 1.000, bunun ötesinde satır sayısının karekökü kadar listedir; `ivfflat.probes` varsayılan olarak 1'dir (pgvector 0.8.x, Aralık 2026 itibarıyla). 1'lik yoklama sayısı kurulumda kolaylık sağlayan bir değerdir, production ayarı değildir: sınıra yakın her query için zayıf recall verir.
+
+IVF'i, bellek içinde HNSW'ye göre birim iş başına genellikle daha düşük recall vermesine rağmen çekici kılan üç özellik vardır. Daha hızlı ve daha az bellekle kurulur, çünkü kurulum k-means artı tek bir atama geçişidir. Her listenin içindeki taraması sıralıdır; bu da SSD'lere, GPU'lara ve sıkıştırılmış kodlara uygundur. Product quantization ile de doğal biçimde birleşir; Johnson, Douze ve Jégou'nun Faiss için anlattığı milyar ölçekli sistemlerin IVF'i sıkıştırılmış kodlarla kullanmasının sebebi budur. Zayıf noktası kaymadır (drift). Centroid'ler veriyi eğitim anındaki haliyle tarif eder; corpus kaydığında, örneğin yeni bir ürün grubu, yeni bir dil ya da farklı bir doküman türü ingest edildiğinde, yeni vektörler kendilerine en yakın hücrelere yığılır, listeler dengesizleşir ve hem recall hem gecikme bozulur. pgvector dokümantasyonu IVFFlat index'inin tabloda veri olduktan sonra oluşturulması gerektiğini ve liste sayısına göre çok az veriyle kurulmuş bir index'in daha az sonuç döndürebileceğini belirtir; HNSW'nin eğitim adımı yoktur ve boş bir tabloda oluşturulabilir.
+
+SSD üzerindeki graph index'leri iki aile arasında köprü kurar. Subramanya ve arkadaşlarının DiskANN'i az atlamaya göre tasarlanmış bir graph (Vamana) kurar, tam vektörleri ve bağlantıları SSD'de saklar, RAM'de yalnızca gezinmeye yön veren sıkıştırılmış vektörleri tutar ve rescoring için tam vektörleri diskten okur. Elasticsearch'ün DiskBBQ'su ise bölümleme yolunu izler: dokümantasyonu vektörlerin hiyerarşik k-means ile küçük kümelere gruplandığını, query'nin yalnızca en yakın kümelerdeki vektörlerle karşılaştırıldığını ve vektör verisinin diskte tutulduğunu, yaklaşık %95 recall'a kadar iyi performans verdiğini anlatır (Aralık 2026 itibarıyla Enterprise lisanslı bir seçenek). İkisi de büyük vector index'lerini pahalı kılanın CPU değil RAM olması yüzünden vardır.
+
+## Quantization: Vektör Başına Daha Az Bit, Ardından Rescoring
+
+Quantization her float32 bileşenini daha küçük bir kodla değiştirir. Bir index'in RAM'e sığıp sığmayacağına karar veren belleği azaltır ve her uzaklık hesabının maliyetini düşürür. Bir aramanın hesapladığı uzaklık sayısını azaltmaz; bu graph'ın ya da bölümlerin işidir. Üç aile önemlidir ve ne kadar sıkıştırdıkları ve ne tür hata getirdikleri bakımından ayrışırlar.
+
+Scalar quantization her bileşeni, veriden öğrenilen boyut başına ya da segment başına bir aralık kullanarak 8 bit'lik (ya da 4 bit'lik) bir tamsayıya eşler ve belleği 4 (ya da 8) kat azaltır. Hatası her bileşene binen küçük, kabaca düzgün dağılmış bir yuvarlama gürültüsüdür ve modern embedding modellerinin çoğunda sıralamayı yalnızca sınırda değiştirir. Binary quantization bileşen başına tek bit, yani bir merkeze göre işareti tutar ve kodları, CPU'nun birkaç komutla hesapladığı Hamming uzaklığıyla karşılaştırır; belleği 32 kat azaltır ve büyüklük bilgisinin çoğunu kaybeder, dolayısıyla sıralaması kabadır. Jégou, Douze ve Schmid'in ortaya koyduğu product quantization (PQ) her vektörü m alt vektöre böler, her alt uzay için 256 centroid'lik bir codebook öğrenir ve her alt vektörü en yakın centroid'in bir byte'lık indisi olarak saklar. m 64 ile 1.024 boyutlu bir vektör 64 byte'a, yani 64 kat küçülür. Uzaklıklar asimetrik hesaplanır: query tam hassasiyette kalır, query'nin her alt vektöründen 256 centroid'in her birine olan uzaklıkların tablosu query başına bir kez hesaplanır ve saklı bir vektöre olan uzaklık m adet tablo okumasının toplamıdır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Q as Query service
+    participant I as Index in RAM
+    participant C as Compressed codes
+    participant F as Full vectors on disk
+    Q->>I: search k 50, oversampling 3
+    I->>C: traverse with compressed distances
+    C-->>I: 150 candidates, approximate order
+    I->>F: fetch 150 full-precision vectors
+    F-->>I: 150 x 4 KB, random reads
+    I->>I: exact distance, reorder
+    I-->>Q: top 50 by exact distance
+    Note over I,F: Rescoring fixes order among the 150, not neighbors outside them
+```
+*Quantize edilmiş bir index üzerinde iki aşamalı arama. Oversampling katsayısı, sıkıştırılmış aşamanın tam hassasiyetli rescoring'e kaç aday aktaracağını belirler.*
+
+Agresif quantization'ı kullanılabilir kılan rescoring'dir. Sıkıştırılmış aşamanın gerçek komşuları doğru sırada değil, yalnızca adayların arasında bir yere yerleştirmesi gerekir; tam hassasiyetli aşama da bu kısa listeyi kesin olarak sıralar. 2. ve 3. adımlarda index ucuz uzaklıklarla arar ve istenenin üç katı aday döndürür; 4. ile 6. adımlar arasında bu adayların tam vektörlerini okur ve yeniden sıralar. Doğruluk argümanı her iki aşamalı retrieval'dakiyle aynıdır: nihai recall, gerçek bir komşunun oversampling uygulanmış aday kümesine girme olasılığıdır; dolayısıyla oversampling katsayısı bir recall düğmesidir ve onu çevirmenin bedeli, genellikle SSD'den okunan tam hassasiyetli vektör sayısıdır.
+
+Yayınlanmış kanıtlar oldukça tutarlıdır. Qdrant'ın quantization dokümantasyonu (Aralık 2026 itibarıyla), 3.072 boyutlu OpenAI `text-embedding-3-large` için binary quantization'da 3 kat oversampling ve rescoring ile 0,9966 recall bildirir; 100.000 DBpedia vektörü üzerindeki bir rescoring taramasında ise rescoring olmadan %76 ile %77, rescoring ile %97 ile %99 arası recall gösterir; 512 boyuta kırpılmış `text-embedding-3-small` için aynı tarama rescoring olmadan %53 ile %55, rescoring ile %71 ile %91 arası recall gösterir. İki sonuç çıkar ve binary kodlara dair genel kavrayışla örtüşür. Rescoring'siz binary quantization retrieval için bir production yapılandırması değildir. Ve yüksek boyutlu embedding'lerde düşük boyutlulara göre çok daha iyi çalışır, çünkü az boyutta bileşen başına tek bit, bilginin çok büyük bir payını atar. Bunlar açık veri üzerinde üreticinin yayınladığı ölçümlerdir; belirli bir corpus için geçerli olan yapılandırma, o corpus üzerinde ölçülendir.
+
+:::caution[Düşük boyutlu modellerde binary kodlar]
+Binary quantization belleği 32 kat azalttığı için caziptir, ama recall'ı büyük ölçüde boyut sayısına ve modelin çıktı dağılımının işaret tabanlı kodlara uygun olup olmadığına bağlıdır. 384 ya da 512 boyutlu bir model, rescoring ile bile recall'ının büyük bir kısmını kaybedebilir. Benimsemeden önce kendi query'leriniz üzerinde recall'ı kesin float32 aramaya karşı ölçün; düşük boyutlu modellerde int8 ya da 4 bit'lik kodları tercih edin.
+:::
+
+Index içindeki quantization, modelin ürettiği düşük hassasiyetli embedding'lerden farklıdır. Kullanışlı int8, binary ya da kırpılmış (Matryoshka) vektörler üretmek üzere eğitilmiş bir model bu kayba göre optimize edilmiştir; rastgele bir modelin float çıktısını sonradan quantize etmek ise öyle değildir. Bir modelin düşük boyut ve tiplere dayanıp dayanamayacağı seçim sorusu [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasına aittir; index sorusu ise buna ne kadar ek sıkıştırma ve hangi rescoring ile uygulanacağıdır.
+
+### Hesaplı Örnek: Otuz Milyon Vektörü Boyutlandırmak
+
+1.024 boyutlu 30 milyon chunk ile devam edin ve reranker için 50 adaylık bir retrieval derinliği varsayın. Yapılandırma başına bellek doğrudan vektör başına byte'tan çıkar. Float32 4.096 byte, toplamda 123 GB'tır. Int8 scalar kodlar 1.024 byte, 30,7 GB'tır. Binary kodlar 128 byte, 3,8 GB'tır. m 64 ile PQ 64 byte, 1,9 GB'tır. M 16'lık bir HNSW graph'ı, vektör kodlaması ne olursa olsun, katman 0'da vektör başına yaklaşık 128 byte ve üst katmanlar için küçük bir miktar, toplamda yaklaşık 4 GB ekler.
+
+```mermaid
+xychart-beta
+    title "RAM for 30M vectors, 1024 dims, GB, HNSW M 16 included"
+    x-axis ["float32", "int8", "binary", "PQ m64"]
+    y-axis "GB" 0 --> 130
+    bar [126.8, 34.6, 7.7, 5.8]
+```
+*Kodlama başına RAM ayak izi: vektörler artı yaklaşık 3,9 GB katman 0 bağlantısı. Binary ve PQ kodlarda ayak izine vektörler değil graph bağlantıları hâkim olur.*
+
+Grafik yalnızca faturayı değil, kurulumu da değiştirir. Float32'de index replika başına 128 GB'ın epey üzerinde RAM'e sahip, belleğe göre optimize edilmiş bir makine ya da [Hash Partitioning](https://gorkemsari.github.io/distributed-systems/tr/data-management/data-partitioning/hash-partitioning/) sayfasında anlatıldığı gibi her query'de scatter-gather gerektiren birden çok makineye sharding ister; her shard kendi yerel ilk k sonucunu döndürür ve bir koordinatör bunları birleştirir, dolayısıyla kuyruk gecikmesini en yavaş shard belirler. Int8'de index tek bir büyük makineye sığar. Binary ya da PQ'da, tam hassasiyetli vektörler rescoring için SSD'de durduğu sürece küçük bir makineye rahatça sığar. Grafiğin gösterdiği bir şey daha vardır: binary kod başına 128 byte'ta, vektör başına 128 byte'lık graph bağlantıları ayak izinin yarısıdır; yani M'yi düşürmek, float32'de hiç olmadığı kadar etkili bir bellek kaldıracına dönüşür.
+
+Rescoring maliyeti oversampling'den çıkar. k 50'de 3 kat oversampling ile her query 150 tam hassasiyetli vektör, 150 çarpı 4.096 byte, yaklaşık 600 KB'ı rastgele okumalarla okur. Bir NVMe sürücünün 4 KB'lık rastgele bir okumayı yaklaşık 100 mikrosaniyede yanıtladığını ve okumaların 32 derinliğinde bir kuyrukla paralel gönderildiğini varsayın (örnek değer; cihazı ölçün). Rescoring query başına yaklaşık 0,5 milisaniye ekler; saniyede 500 query'de saniyede 75.000 rastgele okuma gerektirir; bu, modern tek bir NVMe sürücünün kaldırabileceği sınırlar içindedir ama ingestion yazmalarıyla paylaşıldığında önemsiz değildir. Recall sonucu bu bedeli ödemenin sebebidir: yalnız binary arama gold chunk'ı query'lerin %77'sinde ilk 50'si içinde döndürüyorsa ve 150 adayın rescoring'i bunu %97'ye çıkarıyorsa, önceki bölümdeki recall tavanı kabaca her dört gold chunk'tan birini kaybetmekten otuzda birini kaybetmeye taşınır.
+
+## Production'da Bir Index Seçmek ve Yapılandırmak
+
+Yapılar birleştiği için seçim tek bir algoritma değil, bir yapılandırmadır. Tablo, production kurulumlarının çoğunu kapsayan yapılandırmaları karşılaştırır.
+
+| Yapılandırma | Makul maliyette recall | 1.024 boyutlu vektör başına bellek | Kurulum ve güncelleme davranışı | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Flat (kesin tarama) | Tanım gereği 1,0 | 4.096 byte | Kurulum yok; ekleme ve silme önemsiz | Birkaç yüz binin altında vektör, dar filtreli alt kümeler, ground truth ölçümü |
+| HNSW, float32 | Yüksek, query başına ayarlanabilir | Yaklaşık 4.224 byte | Artımlı ekleme; silmeler graph'ı bozar; kurulum yavaş ve RAM'e bağlı | Shard başına RAM'e sığan büyüklüğe kadar gecikmenin kritik olduğu arama |
+| HNSW, int8 | Float32'ye yakın, rescoring isteğe bağlı | Yaklaşık 1.152 byte | HNSW gibi | On milyonlarca vektörlük corpus'ların çoğu için varsayılan |
+| HNSW, binary artı rescoring | Yüksek boyutlu modellerde oversampling ile yüksek | RAM'de yaklaşık 256 byte artı SSD'de tam vektörler | HNSW gibi, artı vektörlerin ikinci bir kopyası | Büyük corpus'lar, yüksek boyutlu embedding'ler, ana maliyet kalemi RAM |
+| IVF ile PQ | Orta, nprobe ve rescoring ile artar | Yaklaşık 64 byte artı liste ek yükü | Eğitimden sonra hızlı kurulum; veri kaydıkça bozulur | Yüz milyonlarca vektör, GPU ya da batch arama, gecikmeden çok maliyet |
+| SSD graph (DiskANN tarzı) | Daha yüksek gecikmeyle yüksek | RAM'de sıkıştırılmış kodlar, SSD'de graph ve vektörler | Kurulum ağır; güncelleme desteği implementasyona göre değişir | RAM'den çok daha büyük corpus'lar, milisaniye ölçeğinde gecikme bütçeleri |
+
+Gerçek sistemler bu yapılandırmaları farklı varsayılanlarla uygular ve varsayılanlar önemlidir, çünkü ekiplerin çoğu onları hiç değiştirmez. pgvector HNSW ve IVFFlat sunar; HNSW varsayılan olarak M 16 ve `ef_construction` 64 kullanır, `vector` sütunlarını 2.000 boyuta, `halfvec` (16 bit'lik float) sütunlarını 4.000 boyuta, `bit` sütunlarını 64.000 boyuta kadar index'ler ve dokümantasyonu binary quantization'ı, `binary_quantize(embedding)` üzerinde bir ifade index'i ve ardından tam hassasiyetli bir yeniden sıralama query'si olarak gösterir (pgvector 0.8.x, Aralık 2026 itibarıyla). Lucene üzerinde çalışan Elasticsearch HNSW'yi segment başına, varsayılan olarak M 16 ve `ef_construction` 100 ile kurar ve float vektörleri varsayılan olarak quantize eder: 9.0'da bunlar `int8_hnsw` olarak index'lenir; güncel dokümantasyonu ise vektör başına 32 kat sıkıştırma artı 14 byte düzeltme verisi olarak tarif ettiği binary bir şema olan `bbq_hnsw`'yi 384 ve üzeri boyut için varsayılan olarak listeler (lisans kapsıyorsa `bbq_disk`), varsayılan oversampling de 3 kattır (Aralık 2026 itibarıyla). Qdrant scalar (4 kat), binary (32 kat), 1,5 bit ve 2 bit binary (v1.15'ten beri) ve product quantization (64 kata kadar) sunar ve binary kodlamaları için rescoring'i varsayılan olarak açar (Aralık 2026 itibarıyla). Faiss her kombinasyonu index factory'si üzerinden sunar, örneğin `IVF4096,PQ64` ya da `HNSW32,SQ8`; bu da production başka bir yerde çalışsa bile onu çevrimdışı deneylerin olağan aracı yapar. Hangi store'un çalıştırılacağı ayrı bir karardır ve [Vector Store Seçimi](/ai-systems-architecture/tr/retrieval/search-ranking/vector-stores/) sayfasında ele alınır.
+
+Lucene'in segment mimarisinin, onu seçmeden önce bilinmesi gereken bir sonucu vardır. Her segment kendi graph'ını taşır; bu yüzden bir query her segmentin graph'ını arar ve sonuçları birleştirir, bir segment birleştirmesi (merge) de birleşen segment için bir graph kurmak zorundadır; bu da yoğun yazma trafiğini CPU açısından pahalı kılar. Segment ve merge modelinin kendisi [SSTable'lar, Memtable'lar ve Compaction](https://gorkemsari.github.io/distributed-systems/tr/data-management/storage-engines/sstables-memtable-compaction/) sayfasında anlatılandır; vektörlere özgü olan, merge maliyetinin yalnızca kopyalamayı değil graph kurulumunu da içermesidir.
+
+```sql
+-- pgvector: binary codes in an HNSW index, full-precision rescoring.
+CREATE INDEX chunks_bq ON chunks
+  USING hnsw ((binary_quantize(embedding)::bit(1024)) bit_hamming_ops)
+  WITH (m = 16, ef_construction = 128);
+SET hnsw.ef_search = 200;           -- must cover the oversampled candidate count
+SELECT id FROM (
+  SELECT id, embedding FROM chunks
+  ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize($1)
+  LIMIT 150                         -- 3x oversampling for k = 50
+) c
+ORDER BY embedding <=> $1           -- cosine distance on full vectors
+LIMIT 50;
+```
+
+Snippet iki aşamayı açıkça gösterir; yararlı olan kısmı da budur: içteki query sıkıştırılmış index'i arar, dıştaki query kesin olarak yeniden puanlar. İki ayrıntı kolayca yanlış yapılır. İçteki `LIMIT`, `hnsw.ef_search`'ün taramanın döndürmesine izin verdiği sayıyı aşamaz; bu yüzden `ef_search` oversampling ile birlikte artırılmalıdır. Dıştaki uzaklık operatörü de modelin eğitildiği metrikle eşleşmelidir; pgvector'de `<=>` cosine uzaklığı, `<#>` negatif inner product, `<->` Öklid uzaklığıdır; normalize edilmiş vektörlerde üçü aynı sırayı verir, normalize edilmemiş vektörlerde vermez.
+
+### Filtreler Index'in Davranışını Değiştirir
+
+Production query'leri neredeyse hiçbir zaman filtresiz değildir. Bir tenant kimliği, bir doküman türü, bir tarih aralığı ya da bir erişim kontrol koşulu adayları kısıtlar ve filtre aramadan sonra uygulandığında iki index ailesi de bozulur: corpus'un %2'sini okuyabilen bir kullanıcı için 40 adaylık bir HNSW beam'i filtrelendiğinde ortalamada birden az sonuç verir. Çözümler filtreli gezinme (eşleşmeyen düğümleri atlayıp yürümeye devam etmek), yeterli satır geçene kadar süren iterative scan'ler ve çok seçici filtrelerde ANN index'ini bırakıp filtrelenmiş alt küme üzerinde kesin tarama yapmaktır. Hesap ve pgvector, Elasticsearch ve Qdrant'ın bu stratejileri nasıl uyguladığı [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındadır; çünkü post-filtering'in bir kalite hatasından bir güvenlik hatasına dönüştüğü yer yetki filtreleridir.
+
+Index'e özgü olan, filtreli gezinmenin kendi hata biçimine sahip olmasıdır: filtre seçici olduğunda ve vektör yakınlığıyla ilişkisiz olduğunda, eşleşen düğümler bağlı olmayabilecek seyrek bir alt graph oluşturur ve beam, gerçek en yakınları bulmadan ulaşabildiği eşleşmeleri tüketebilir. Index'i en yaygın filtre anahtarına göre bölümlemek (tenant başına, dil başına, doküman sınıfı başına bir bölüm) o anahtar için hem recall'ı hem hızı geri getirir; bedeli kurulacak ve işletilecek daha çok sayıda, daha küçük index'tir.
+
+:::tip[Recall'ı yalnızca genel olarak değil, filtre dilimi başına ölçün]
+Filtresiz query'lerde 0,96'lık genel bir recall, corpus'un %0,1'ini okuyabilen kullanıcı hakkında hiçbir şey söylemez. Recall örneklemini gerçek filtreleriyle birlikte gerçek production query'lerinden kurun ve recall'ı retrieval derinliğinde her seçicilik bandı için raporlayın. Recall'ı en düşük dilimler, genellikle kesin taramanın ya da ayrı bir bölümün daha iyi plan olduğu yerlerdir.
+:::
+
+### Bu Sistemde Index Recall'ını Ölçmek
+
+Index recall'ı kesin aramaya karşı ölçülür; bu da onu alakaya kıyasla ucuz ölçülebilir kılar. Filtreleriyle birlikte birkaç yüz ile birkaç bin arası gerçek query'den bir örneklem alın, her birini aynı vektörler ve aynı filtreyle kesin bir taramadan geçirin ve ilk k sonucu ground truth olarak saklayın. Ardından aynı query'leri production index'inden geçirin ve retrieval derinliğinde recall'ı p50 ve p99 gecikmeyle birlikte hesaplayın. Bu hiçbir insan etiketi gerektirmez; dolayısıyla her gece ve her parametre ya da sürüm değişikliğinde çalışabilir. Alaka, yani kesin komşuların soruyu yanıtlayıp yanıtlamadığı, [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasındaki gibi kurulmuş etiketli bir golden set üzerinde, [Metrik Tasarımı](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındaki metriklerle yapılan ayrı bir ölçümdür; ikisini ayrı tutmak bir regresyonun nereye ait olduğunu belirlemeyi mümkün kılar.
+
+| Parametre | Tipik varsayılan | Artırmanın etkisi | Ayar rehberi |
+|---|---|---|---|
+| HNSW M | 16 | Daha yüksek recall, daha fazla RAM ve kurulum süresi | Yüksek boyutlu ya da kümelenmiş veride artırın; sıkıştırılmış kodlarda RAM kazanmak için düşürün |
+| HNSW ef_construction | 64 ile 100 | Daha iyi graph, daha yavaş kurulum | Kurulumda bir kez artırın; query süresine hiçbir zaman maliyeti yoktur |
+| HNSW ef_search | 40 ya da query başına | Daha yüksek recall, doğrusal gecikme artışı | Retrieval derinliğindeki recall hedefine göre ayarlayın; istenen aday sayısının altına asla inmeyin |
+| IVF nlist | satır / 1.000 ya da karekök(satır) | Daha küçük hücreler, daha fazla yoklama gerekir | Corpus büyüdükçe yeniden kurulumda yeniden hesaplayın |
+| IVF nprobe | pgvector'de 1 | Daha yüksek recall, daha çok taranan vektör | ef_search gibi ayarlayın; 1 asla bir production değeri değildir |
+| Oversampling | Çoğu zaman 2 ile 4 | Rescoring sonrası daha yüksek recall, daha çok tam vektör okuması | Recall iyileşmeyi bırakana kadar artırın; SSD okuma hızını izleyin |
+
+Bir regresyon, sabit parametrelerde recall düşüşü ya da sabit recall'da gecikme artışı olarak görünür. İlki genellikle verinin değiştiği anlamına gelir (kayma, silmeler, yeni bir embedding nesli); ikincisi genellikle çalışma kümesinin artık belleğe sığmadığı ya da bir filtrenin daha seçici hale geldiği anlamına gelir. İkisinin de kullanıcılar daha zayıf yanıtları fark etmeden görünür olması için gecelik ölçüme ihtiyaç vardır.
+
+## Hata Modları ve Operasyon
+
+Index hataları nadiren hata fırlatır. Gerçek komşular yerine bulduğu en yakın adayları döndüren bir arama, dışarıdan sağlıklı bir aramayla aynı görünür; belirti aşağı akışta, daha zayıf kanıta dayanan yanıtlar olarak ortaya çıkar.
+
+```mermaid
+timeline
+    title Illustrative IVF drift after a corpus shift
+    Week 0 : IVF trained on 20M support articles
+           : Nightly recall at 50 is 0.94
+    Week 3 : 8M product manuals ingested, new vocabulary
+           : Manuals cluster into 40 of 6000 cells
+    Week 5 : Recall at 50 on manual queries falls to 0.71
+           : p99 latency doubles from oversized lists
+    Week 6 : Alert on per-slice recall fires
+           : Retrain centroids on current sample, build new generation
+    Week 7 : Switch generations, recall back to 0.93
+```
+*Örnek bir kayma olayı. Yeni içerik query'lerin azınlığını oluşturduğu için genel recall ortalaması çöküşü iki hafta boyunca gizledi.*
+
+Zaman çizelgesi index'e en özgü hatayı gösterir. Centroid'ler kılavuzlar ortada yokken eğitilmiştir; bu yüzden yeni vektörler kendilerine en yakın bir avuç hücreye doluşur. Bu listeler devasa hale gelir; onları yoklayan her query'nin gecikmesi artar ve yoklamalar artık kılavuz query'lerinin komşuluğunu kapsamadığından bu query'lerin recall'ı düşer. Trafiğin çoğu hâlâ özgün içeriği hedeflediği için genel ortalama yavaş hareket eder; yalnızca genel recall'ı gösteren bir dashboard, bir soru kategorisi kanıtının dörtte birini kaybetmişken ılımlı bir düşüş raporlar. Kurtarma, yeniden eğitip yeni bir index nesline yeniden kurmak ve nesli değiştirmektir; kurulum boyunca artımlı akış iki nesle de uygulanır, tıpkı [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasındaki her yeniden indexlemede olduğu gibi.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Varsayılan parametrelerde hedefin altında recall | Retrieval derinliği artarken ef_search ya da nprobe varsayılanda bırakılır | İstenenden az aday, daha zayıf kanıt | Kesin aramaya karşı gecelik recall; döndürülen ve istenen sayı | Query başına genişliği artırın; ef_search'ü istenen derinliğe bağlayın |
+| Bölüm kayması | IVF eğitiminden sonra corpus kayması | Yeni içerikte recall düşüşü, liste boyutu çarpıklığı, gecikme artışı | Dilim başına recall; en büyük liste boyutu ile ortalama | Centroid'leri yeniden eğitin, yeni nesil kurun; kayan corpus'larda HNSW'yi tercih edin |
+| Silme kaynaklı bozulma | Yüksek değişim yükü, işaretli silmeler birikir | Yavaş recall düşüşü ve gecikme artışı | Index başına silinmiş oran; buna karşı recall eğilimi | Ölçülmüş bir silinmiş oranda compaction ya da yeniden kurulum |
+| Bellek taşması | Index RAM'i aşar ya da komşu iş yükünden bellek baskısı | p99 gecikme mertebelerce sıçrar | Page fault'lar, cache isabet oranı, shard başına p99 | Quantize edin, shard'layın ya da SSD için tasarlanmış bir index'e geçin; RAM eşiğinde kapasite alarmı |
+| Rescoring'siz quantization kaybı | Nihai sıralama için binary ya da PQ kodlar kullanılır | Makul görünen ama yanlış komşular, float32'nin çok altında recall | Float32 kesin aramaya karşı recall karşılaştırması | Oversampling ile rescoring'i açın; düşük boyutlu modellerde int8 kullanın |
+| Metrik uyuşmazlığı | Normalize edilmemiş vektörler üzerinde inner product index'i ya da yanlış operatör | Uzun dokümanlar ya da aykırı değerler sonuçlara hâkim olur | Modelin amaçlanan metriğiyle kesin arama kontrolü | Yazmada ve query'de normalize edin ya da doğru metrikle yeniden kurun |
+| Filtreli recall çöküşü | Seçici filtre aramadan sonra ya da seyrek gezinme sırasında uygulanır | Dar erişimli kullanıcılar az sonuç alır ya da hiç almaz | Seçicilik bandı başına recall ve sonuç sayısı | Iterative scan, küçük alt kümeler için kesin tarama, anahtar başına bölümler |
+| Yazmaları bloklayan ya da belleği tüketen kurulum | Sunan düğümde tam yeniden kurulum | Ingestion durur, out-of-memory ile süreç öldürülür | Kurulum süresi, kurulum sırasında bellek | Yeni bir nesle çevrimdışı kurun, sonra geçiş yapın |
+
+Bellek taşması satırı ayrıca vurgulanmayı hak eder, çünkü bir eğim değil bir uçurumdur. RAM'e sığan bir HNSW araması birkaç yüz mikrosaniye ile birkaç milisaniye arasında sürer; graph'ı kısmen diskte olan aynı arama ise yüzlerce atlamanın her birini bir depolama okumasına çevirir. Bu yüzden graph index'leri için kapasite planlaması ortalama kullanıma göre değil, yeniden kurulum nesli için pay bırakılmış bir RAM eşiğine göre yapılır; quantize edilmiş kodlara ya da SSD için tasarlanmış bir index'e geçiş, ilk gecikme olayından sonra değil eşikten önce planlanır.
+
+:::danger[Silinmiş vektörler hâlâ index'tedir]
+Çoğu ANN index'inde silme bir işarettir: vektör compaction ya da yeniden kurulum olana kadar bellekte ve diskte kalır ve hâlâ üzerinden geçilir. Morris ve arkadaşlarının gösterdiği gibi embedding'ler tersine çevrilerek encode ettikleri metnin büyük kısmı geri elde edilebilir (*Text Embeddings Reveal (Almost) As Much As Text*, EMNLP 2023); dolayısıyla bir silme talebi ya da yetki iptali için silinmiş bir vektör, fiziksel olarak kaldırılana kadar o veriyi taşımaya devam eder. Silmeden fiziksel kaldırmaya kadar geçen süreyi index başına izleyin ve yeniden kurulum ile compaction'ı silme prosedürüne dahil edin.
+:::
+
+Index'in kendi güvenlik yüzeyi küçük ama gerçektir. Kaynak metin kişisel veri olduğunda quantize edilmiş kodlar ve index yedekleri de türetilmiş kişisel veridir; veri yerleşimi ve saklama yükümlülüklerini devralırlar. Tenant'lar arasında paylaşılan index'ler izolasyon için filtrelere dayanır ve yukarıda anlatılan hata modlarına açıktır. ANN sonuçları yeniden kurulumlar arasında deterministik olmadığından, audit kayıtları yalnızca query'yi değil, fiilen getirilen chunk'ların kimliklerini de kaydetmelidir; böylece bir yanıt index değiştikten sonra da yeniden kurulabilir.
+
+## Her Yapı Ne Zaman Doğru Tercihtir
+
+Koleksiyon gecikme bütçesi içinde taranabilecek kadar küçükse, kabaca tek bir makinede birkaç yüz binin altında vektör varsa, ve bir filtre adayları küçük bir alt kümeye daralttığında kesin aramayı kullanın. Kusursuz recall'a sahiptir; kurulum, kayma yoktur ve silmeleri doğal olarak doğrudur. Bu tanıma uyan bir koleksiyona, bir vektör veritabanı sunuyor diye ANN index'i eklemeyin; index hiçbir kazanç sağlamadan bir recall kaybı ve bir operasyonel yüzey ekler.
+
+Sürekli ekleme alan on milyonlarca vektör üzerinde bellek içi arama için varsayılan olarak HNSW kullanın. Ham float32 vektörler RAM'e rahatça sığmadığında onu int8 scalar quantization ile eşleştirin ve `ef_search`'ü gerçek retrieval derinliğindeki bir recall hedefine göre query başına ayarlayın. HNSW'yi, compaction planı olmayan çok yüksek silme oranlı corpus'larda ya da RAM'i aşacak index'lerde olduğu gibi kullanmayın; iki hata da önce yavaş, sonra ani gelir.
+
+Bellek baskın maliyet olduğunda binary ya da product quantization'ı rescoring ile kullanın: yüz milyonlarca vektör, yüksek boyutlu embedding'ler ve birkaç yüz mikrosaniyelik SSD okumalarını kaldıran bir gecikme bütçesi. Nihai sıralama için rescoring'siz kullanmayın ve binary kodları düşük boyutlu modellerde önce ölçmeden kullanmayın.
+
+IVF'i, genellikle PQ ile birlikte, çok büyük ve görece kararlı corpus'lar, batch ya da GPU araması ve kurulum süresi ile belleğin kuyruk gecikmesinden daha önemli olduğu durumlar için kullanın. Centroid'leri yeniden eğitmek düzenli indexleme takviminin parçası değilse, içerik dağılımı sık kayan corpus'lar için kullanmayın. Corpus karşılanabilir RAM'den çok daha büyük ve gecikme bütçesi düşük milisaniyeler düzeyindeyse SSD için tasarlanmış bir graph kullanın.
+
+Bunların hepsinin üstünde, index'i bir alaka sorununu telafi etmek için ayarlamayın. Kesin komşular yanlış chunk'lar olduğunda, kesin aramaya karşı recall'ı 0,95'ten 0,99'a çıkarmak işe yaramaz; o kayıp embedding modeline, chunking'e, [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasındaki lexical kola ya da query'nin kendisine aittir. Hangi sorunun var olduğunu kesin arama karşılaştırması söyler ve herhangi bir parametre değiştirilmeden önce çalıştırılmalıdır.
+
+## İleri Okuma
+
+- Yu. A. Malkov and D. A. Yashunin, *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2020 (arXiv 2016).
+- Hervé Jégou, Matthijs Douze, and Cordelia Schmid, *Product Quantization for Nearest Neighbor Search*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2011.
+- Jeff Johnson, Matthijs Douze, and Hervé Jégou, *Billion-Scale Similarity Search with GPUs*, IEEE Transactions on Big Data, 2019.
+- Suhas Jayaram Subramanya, Devvrit, Rohan Kadekodi, Ravishankar Krishnaswamy, and Harsha Vardhan Simhadri, *DiskANN: Fast Accurate Billion-point Nearest Neighbor Search on a Single Node*, NeurIPS, 2019.
+- Martin Aumüller, Erik Bernhardsson, and Alexander Faithfull, *ANN-Benchmarks: A Benchmarking Tool for Approximate Nearest Neighbor Algorithms*, Information Systems, 2020.
+- pgvector, *README* (HNSW, IVFFlat, half-precision, and binary quantization), pgvector documentation, version 0.8.x.

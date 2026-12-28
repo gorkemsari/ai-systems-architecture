@@ -1,3 +1,281 @@
 ---
 title: "Vector Index Fundamentals: HNSW, IVF, and Quantization"
+description: How HNSW graphs, IVF partitions, and scalar, binary, and product quantization trade recall for latency and memory, and how to size and measure them.
+lastUpdated: 2026-12-28
 ---
+
+A vector index answers one question: given a query vector, which stored vectors are closest to it under the distance the embedding model was trained for. Answering it exactly means comparing the query with every stored vector. At 30 million chunks of 1,024 dimensions that is 30 billion multiply-adds and about 123 GB of float32 data read per query, which no interactive retrieval path can afford. Approximate nearest neighbor (ANN) indexes avoid the full scan by organizing vectors so that a query visits a small fraction of them, and they accept that the fraction visited sometimes misses a true neighbor.
+
+Three mechanisms do almost all of the work in production systems, and they are orthogonal rather than competing. A graph index such as HNSW (hierarchical navigable small world) links each vector to a few of its neighbors and walks those links greedily toward the query. A partition index such as IVF (inverted file) clusters the vectors and scans only the clusters nearest the query. Quantization compresses each vector to fewer bits so that more of the index fits in memory and each distance costs less. Real deployments combine them: HNSW over int8 vectors, IVF over product-quantized codes, a graph on SSD with compressed vectors in RAM.
+
+The core trade-off is a four-way one between recall, latency, memory, and the cost of building and changing the index. Every parameter on this page moves along that surface: a wider graph search raises recall and latency together, a coarser quantization cuts memory and loses ordering precision, a structure that builds fast often searches slower or degrades under updates. None of these choices improves relevance. An index can at best return what an exact search over the same embeddings would return; whether those results answer the question is decided by the [embedding model](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/), the [chunking](/ai-systems-architecture/en/retrieval/ingestion-indexing/chunking/), and the stages after the index.
+
+## What an ANN Index Promises, and What It Does Not
+
+The contract of an ANN index is stated against exact search, not against truth. Its quality metric is recall at k: for a query, take the k results an exact (brute-force) search returns over the same vectors and the same distance, and measure the fraction of them the index also returned in its top k. A recall at 10 of 0.95 averaged over a query set means that, on average, 9.5 of the 10 exact neighbors were found. The guarantee is statistical and empirical. No mainstream ANN structure bounds the recall of a single query; the figure is a property of the index, its parameters, the data distribution, and the query distribution together, measured on a sample and expected to hold on similar traffic.
+
+What the contract does not cover is as important for architecture. It does not guarantee that the returned neighbors are relevant, because distance in embedding space is only a proxy. It does not guarantee stable results: rebuilding the same data can produce a different graph or different clusters, and so a different result for the same query, which breaks tests that assert exact result lists. It does not guarantee that filters, deletes, or recent writes behave as in the unfiltered, static case that published benchmarks measure. And it does not survive a change of distance function: an index built for inner product over vectors that were assumed to be normalized, but are not, silently ranks by a different quantity.
+
+```mermaid
+flowchart LR
+    Q["Query embedding"] --> C["Coarse structure: graph entry or nearest clusters"]
+    C --> V["Candidate traversal, compressed distances"]
+    V --> F["Filter predicates and deleted marks"]
+    F --> R["Rescore candidates with full vectors"]
+    R --> K["Top k by exact distance"]
+    K --> RR["Reranker and context assembly"]
+    X["Exact search over same vectors"] -.->|"defines recall at k"| K
+```
+*The query path through a typical ANN index. Every stage before rescoring can lose a true neighbor; the dotted edge is the reference that recall is measured against.*
+
+Each box in the diagram is a separate place where a neighbor can be lost, and the losses compound. The coarse structure can start the search in the wrong region, the traversal can stop before reaching a neighbor, compressed distances can rank a true neighbor below the cut-off, and filters can remove so many candidates that the survivors are not the nearest ones. Rescoring with full-precision vectors repairs ordering errors among the candidates it sees but cannot recover a neighbor that never became a candidate. This is why recall is tuned by the width of each stage and not by a single knob.
+
+The consequence for a retrieval-augmented system is a hard ceiling. If the index has a recall at 50 of 0.95 and the gold chunk for a question is within the exact top 50, the index drops it before the reranker sees it in about 5% of such questions, regardless of how good the reranker and the model are. The [recall bound in RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) multiplies stage recalls; the index is the first factor in that product, and the one that is most often left at its defaults. When a miss is diagnosed, comparing production results with an exact search over the same embeddings is the test that separates index loss from embedding loss, as laid out in [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/).
+
+### Worked Example: Why Exact Search Stops Scaling
+
+Assume, for illustration, 30 million chunks embedded at 1,024 dimensions in float32. Each vector is 4,096 bytes, so the raw vectors take 30 million times 4,096 bytes, about 123 GB. An exact search computes 30 million dot products of length 1,024, about 31 billion multiply-adds. The arithmetic is not the bottleneck on a modern CPU with vector instructions; memory bandwidth is. Assume a server sustains 50 GB per second of memory bandwidth for a streaming scan (illustrative; measure the hardware). Reading 123 GB takes about 2.5 seconds per query on the whole machine, so a single server answers fewer than one query per second.
+
+An HNSW search on the same data, with a candidate list of 100, typically computes distances to a few thousand vectors per query; assume 3,000 (illustrative, it depends on the data and parameters). That is 3,000 times 4,096 bytes, about 12 MB of reads, but they are random rather than streaming, so latency is dominated by cache misses: assume about 2 milliseconds on one core. The index has reduced the work per query by four orders of magnitude, at the price of keeping 123 GB of vectors plus the graph in RAM, and of a recall below 1.0 that must now be measured.
+
+Exact search is still the right answer for small collections. At 100,000 vectors of 1,024 dimensions the scan reads about 410 MB, roughly 8 milliseconds at the same assumed bandwidth, and needs no build, no tuning, and no recall measurement. It is also the right answer inside a heavily filtered subset, a case the filtering section returns to.
+
+## Graphs and Partitions: Two Ways to Skip Most Vectors
+
+Both index families reduce the number of vectors a query touches; they differ in how they choose which ones. A graph follows links from vector to vector toward the query, a partition index jumps straight to the regions nearest the query and scans them.
+
+### HNSW: Greedy Search on a Navigable Graph
+
+HNSW, introduced by Malkov and Yashunin, builds on a simple observation. If every vector is linked to a handful of its nearest neighbors, a search can start anywhere and repeatedly move to whichever neighbor is closer to the query, stopping when no neighbor improves. On a plain neighbor graph that walk is slow, because it moves only short distances per step, and it gets stuck in local minima. HNSW fixes both problems with a hierarchy of graphs and with a beam instead of a single walker.
+
+```mermaid
+flowchart TD
+    E["Entry point, top layer"] --> L2["Layer 2: few nodes, long links"]
+    L2 -->|"greedy descent to closest node"| L1["Layer 1: more nodes, shorter links"]
+    L1 -->|"greedy descent to closest node"| L0["Layer 0: every vector, up to 2M links each"]
+    L0 --> B["Beam search with ef_search candidates"]
+    B --> T["Return best k of the beam"]
+    I["Insert: draw a random top layer"] --> N["Find neighbors per layer with ef_construction beam"]
+    N --> P["Prune to M links with diversity heuristic"]
+    P --> L0
+```
+*HNSW search and insertion. Upper layers are sparse samples used to jump across the space; layer 0 holds every vector and is where the beam search finds the neighbors.*
+
+Search starts at a fixed entry point in the top layer, where only a handful of nodes exist and their links span large distances. The search moves greedily to the closest node on that layer, then drops to the next layer from that node, and repeats. Each layer has roughly M times more nodes than the one above it, because each inserted vector draws its top layer from an exponentially decaying distribution, so the descent behaves like a skip list: a few long jumps followed by progressively shorter ones. At layer 0, which contains every vector, the search switches from a single greedy walker to a beam. It maintains a candidate list of size `ef_search`, repeatedly expands the closest unexpanded candidate by computing distances to its neighbors, inserts any neighbor closer than the worst entry, and stops when the closest unexpanded candidate is farther than the worst entry in the list. The best k of that list are returned, which is why `ef_search` must be at least k.
+
+Insertion uses the same search. A new vector draws its top layer, descends greedily to that layer, and then at each layer down to 0 runs a beam search with a list of size `ef_construction` to find candidate neighbors. From those candidates it keeps at most M links per layer (2M on layer 0 in the reference implementation), and the selection is not simply the M closest. The heuristic keeps a candidate only if it is closer to the new vector than to any already selected neighbor, which favors links pointing in different directions. Without that diversity, a vector at the edge of a dense cluster links only into the cluster, and searches starting elsewhere cannot reach it. Neighbors also receive a reverse link, pruned again if they exceed their own limit.
+
+The argument for why this works is empirical rather than proven. The hierarchy gives logarithmic-like scaling of the number of hops with collection size, and the diversity heuristic keeps the graph navigable across cluster boundaries. Neither yields a worst-case bound: adversarial or highly clustered data can produce regions the beam rarely reaches. The evidence is benchmark-based, notably the ANN-Benchmarks suite by Aumüller and colleagues, where graph indexes have consistently occupied the best recall-versus-throughput frontier for in-memory search on standard datasets. Those datasets are static, unfiltered, and mostly smaller than production corpora, which is why every deployment must measure its own curve.
+
+#### The Three Parameters and What They Cost
+
+M sets the graph degree. A higher M raises recall at a given `ef_search`, helps high-dimensional and clustered data, and costs memory and build time linearly: on layer 0 each vector stores up to 2M neighbor identifiers. With M of 16 and 4-byte identifiers that is 128 bytes per vector on layer 0, small next to a 4,096-byte float32 vector but not next to a 128-byte binary code. `ef_construction` sets how hard insertion searches for neighbors; raising it improves graph quality and slows the build roughly proportionally, with no effect on query cost. `ef_search` is the only query-time knob and the one to tune against a recall target, because it can change per request without a rebuild.
+
+```mermaid
+xychart-beta
+    title "Illustrative recall at 10 vs ef_search, HNSW M 16"
+    x-axis "ef_search" [10, 20, 40, 80, 160, 320]
+    y-axis "Recall at 10" 0.6 --> 1.0
+    line [0.72, 0.84, 0.92, 0.96, 0.985, 0.995]
+```
+*An illustrative curve of the shape HNSW usually shows. The values are not measurements; the shape, steep then flat, is what a real measurement on your data will reveal.*
+
+The shape of the curve is the practical lesson. Recall rises steeply at small `ef_search` and flattens, while latency grows roughly linearly with it, so the last percent of recall is the most expensive. A target such as 0.95 recall at the retrieval depth is usually reached at a moderate `ef_search`; chasing 0.999 can double or triple latency for a gain that the reranker downstream may not notice. Conversely, the default is often too low for the retrieval depth a RAG pipeline uses. pgvector's default `hnsw.ef_search` is 40 (pgvector 0.8.x documentation, as of December 2026), which also caps how many rows a plain HNSW scan can return; a pipeline that asks for 100 candidates for a reranker gets at most 40 unless `ef_search` is raised.
+
+HNSW has two operational properties that shape everything else. It is memory-resident by design: the search touches vectors and links in a random order, so if the working set spills to disk, each hop becomes a disk read and latency degrades by orders of magnitude rather than gracefully. And it handles deletes poorly: removing a node would sever paths through it, so implementations mark it deleted and keep traversing it, and the graph degrades as the deleted share grows until it is rebuilt or compacted. Both effects, and how pgvector, hnswlib, and Lucene handle them, are described in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/); here the point is that churn is an index-design input, not only a pipeline concern.
+
+### IVF: Searching Only the Nearest Partitions
+
+An inverted file index takes the opposite approach. At build time it runs k-means on a sample of the vectors to produce `nlist` centroids, assigns every vector to its nearest centroid, and stores each partition as a list. At query time it computes the distance from the query to all centroids, selects the `nprobe` closest, and scans only the vectors in those lists, exactly or with compressed distances. The name comes from text search, where an inverted file maps a term to the documents containing it; here it maps a centroid to the vectors in its cell.
+
+```mermaid
+flowchart LR
+    S["Training sample"] --> KM["k-means: nlist centroids"]
+    KM --> A["Assign every vector to nearest centroid"]
+    A --> PL["Posting lists, one per centroid"]
+    Q["Query"] --> CD["Distance to all centroids"]
+    CD --> NP["Pick nprobe nearest cells"]
+    NP --> SC["Scan vectors in those cells"]
+    PL --> SC
+    SC --> TK["Top k"]
+```
+*IVF build (top) and query (bottom). The training step fixes the partition boundaries; vectors added later are assigned to cells that were drawn for earlier data.*
+
+The correctness intuition is geometric. The centroids divide the space into Voronoi cells, regions closer to one centroid than to any other. A query's nearest neighbors usually lie in the query's own cell or in adjacent ones, so probing the few nearest cells finds most of them. The failure is equally geometric: a query near a cell boundary has true neighbors on the other side, and with a small `nprobe` they are never scanned. Recall therefore rises with `nprobe`, and at `nprobe` equal to `nlist` the index degenerates into an exact scan.
+
+The parameters trade differently from HNSW's. A larger `nlist` makes each cell smaller, so each probe scans fewer vectors, but more cells are needed to cover the same neighborhood, and the centroid comparison itself grows. A common starting point, which pgvector's documentation gives for its IVFFlat index, is rows divided by 1,000 lists for up to a million rows and the square root of the row count beyond that, with `ivfflat.probes` defaulting to 1 (pgvector 0.8.x, as of December 2026). A probe count of 1 is a build-time convenience, not a production setting: it gives poor recall for any query near a boundary.
+
+IVF has three properties that make it attractive despite generally lower recall per unit of work than HNSW in memory. It builds faster and with less memory, because building is k-means plus one assignment pass. Its scan is sequential within each list, which suits SSDs, GPUs, and compressed codes. And it composes naturally with product quantization, which is why billion-scale systems such as those described for Faiss by Johnson, Douze, and Jégou use IVF with compressed codes. Its weakness is drift. The centroids describe the data at training time; when the corpus shifts, for example after a new product line, a new language, or a different document type is ingested, new vectors pile into the cells nearest to them, the lists become unbalanced, and both recall and latency degrade. pgvector's documentation states that an IVFFlat index should be created after the table has data, and that an index built with too little data for its number of lists can return fewer results; HNSW has no training step and can be created on an empty table.
+
+Graph indexes on SSD bridge the two families. DiskANN, by Subramanya and colleagues, builds a graph (Vamana) designed for few hops, stores full vectors and links on SSD, and keeps only compressed vectors in RAM to guide the traversal, reading full vectors from disk to rescore. Elasticsearch's DiskBBQ takes the partition route instead: its documentation describes grouping vectors into small clusters with hierarchical k-means, comparing the query only with vectors in the nearest clusters, and keeping vector data on disk, with good performance up to about 95% recall (as of December 2026, an Enterprise-licensed option). Both exist because RAM, not CPU, is what makes large vector indexes expensive.
+
+## Quantization: Fewer Bits per Vector, Then Rescore
+
+Quantization replaces each float32 component with a smaller code. It reduces memory, which decides whether an index fits in RAM at all, and it reduces the cost of each distance computation. It does not reduce the number of distances a search computes; that is the job of the graph or the partitions. Three families matter, and they differ in how much they compress and in what kind of error they introduce.
+
+Scalar quantization maps each component to an 8-bit (or 4-bit) integer using a per-dimension or per-segment range learned from the data, cutting memory by 4 (or 8). Its error is a small, roughly uniform rounding noise on every component, and for most modern embedding models it changes rankings only at the margin. Binary quantization keeps one bit per component, the sign relative to a center, and compares codes with Hamming distance, which a CPU computes with a few instructions; it cuts memory by 32 and loses most of the magnitude information, so its rankings are coarse. Product quantization (PQ), introduced by Jégou, Douze, and Schmid, splits each vector into m sub-vectors, learns a codebook of 256 centroids per sub-space, and stores each sub-vector as the one-byte index of its nearest centroid. A 1,024-dimension vector with m of 64 becomes 64 bytes, a 64-fold reduction. Distances are computed asymmetrically: the query stays in full precision, a table of distances from each query sub-vector to each of the 256 centroids is computed once per query, and the distance to a stored vector is the sum of m table lookups.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Q as Query service
+    participant I as Index in RAM
+    participant C as Compressed codes
+    participant F as Full vectors on disk
+    Q->>I: search k 50, oversampling 3
+    I->>C: traverse with compressed distances
+    C-->>I: 150 candidates, approximate order
+    I->>F: fetch 150 full-precision vectors
+    F-->>I: 150 x 4 KB, random reads
+    I->>I: exact distance, reorder
+    I-->>Q: top 50 by exact distance
+    Note over I,F: Rescoring fixes order among the 150, not neighbors outside them
+```
+*Two-stage search over a quantized index. The oversampling factor sets how many candidates the compressed stage passes to full-precision rescoring.*
+
+Rescoring is what makes aggressive quantization usable. The compressed stage only needs to place the true neighbors somewhere among the candidates, not in the right order; the full-precision stage then sorts that short list exactly. In steps 2 and 3 the index searches with cheap distances and returns three times as many candidates as requested; in steps 4 to 6 it reads full vectors for those candidates and reorders them. The correctness argument is the same as for any two-stage retrieval: the final recall is the probability that a true neighbor survives into the oversampled candidate set, so the oversampling factor is a recall knob, and the cost of turning it is the number of full-precision vectors read, usually from SSD.
+
+The published evidence is reasonably consistent. Qdrant's quantization documentation (as of December 2026) reports, for binary quantization of OpenAI `text-embedding-3-large` at 3,072 dimensions, recall of 0.9966 with 3 times oversampling and rescoring, and in a rescoring sweep on 100,000 DBpedia vectors, 76% to 77% recall without rescoring against 97% to 99% with it; for `text-embedding-3-small` truncated to 512 dimensions the same sweep shows 53% to 55% without and 71% to 91% with rescoring. Two conclusions follow, and they match the general understanding of binary codes. Binary quantization without rescoring is not a production configuration for retrieval. And it works much better on high-dimensional embeddings than on low-dimensional ones, because with few dimensions one bit per component discards too large a share of the information. These are vendor-published measurements on public data; the configuration that holds for a given corpus is the one measured on it.
+
+:::caution[Binary codes on low-dimensional models]
+Binary quantization is tempting because it cuts memory 32-fold, but its recall depends heavily on dimensionality and on whether the model's output distribution suits sign-based codes. A model at 384 or 512 dimensions can lose a large part of its recall even with rescoring. Measure recall against exact float32 search on your own queries before adopting it, and prefer int8 or 4-bit codes for low-dimensional models.
+:::
+
+Quantization inside the index is distinct from reduced-precision embeddings produced by the model. A model trained to emit useful int8, binary, or truncated (Matryoshka) vectors has been optimized for that loss; quantizing an arbitrary model's float output after the fact has not. The selection question, whether a model tolerates reduced dimensions and types, belongs to [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/); the index question is how much additional compression to apply, and with what rescoring.
+
+### Worked Example: Sizing Thirty Million Vectors
+
+Continue with 30 million chunks at 1,024 dimensions, and assume a retrieval depth of 50 candidates for a reranker. The memory per configuration follows directly from bytes per vector. Float32 is 4,096 bytes, 123 GB in total. Int8 scalar codes are 1,024 bytes, 30.7 GB. Binary codes are 128 bytes, 3.8 GB. PQ with m of 64 is 64 bytes, 1.9 GB. An HNSW graph at M of 16 adds about 128 bytes per vector on layer 0 plus a small amount for upper layers, about 4 GB in total, whatever the vector encoding.
+
+```mermaid
+xychart-beta
+    title "RAM for 30M vectors, 1024 dims, GB, HNSW M 16 included"
+    x-axis ["float32", "int8", "binary", "PQ m64"]
+    y-axis "GB" 0 --> 130
+    bar [126.8, 34.6, 7.7, 5.8]
+```
+*In-RAM footprint per encoding, vectors plus about 3.9 GB of layer-0 links. With binary and PQ codes, the graph links rather than the vectors dominate.*
+
+The chart changes the deployment, not only the bill. At float32 the index needs a memory-optimized machine with well over 128 GB of RAM per replica, or sharding across several machines with a scatter-gather on every query, as described in [Hash Partitioning](https://gorkemsari.github.io/distributed-systems/en/data-management/data-partitioning/hash-partitioning/); each shard returns its local top k and a coordinator merges them, so tail latency is set by the slowest shard. At int8 the index fits on one large machine. At binary or PQ it fits comfortably on a small one, as long as the full-precision vectors live on SSD for rescoring. Note what the chart also shows: at 128 bytes per binary code, the 128 bytes of graph links per vector are half the footprint, so reducing M becomes a memory lever that it never is at float32.
+
+The rescoring cost follows from the oversampling. With 3 times oversampling at k of 50, each query reads 150 full-precision vectors, 150 times 4,096 bytes, about 600 KB, in random reads. Assume an NVMe drive serves a 4 KB random read in about 100 microseconds and that the reads are issued in parallel at a queue depth of 32 (illustrative; measure the device). The rescoring adds about 0.5 milliseconds per query, and at 500 queries per second it needs 75,000 random reads per second, within what a single modern NVMe drive sustains but not negligible when shared with ingestion writes. The recall consequence is the reason to pay it: if binary search alone returned the gold chunk within its top 50 for 77% of queries and rescoring of 150 candidates raises that to 97%, the recall ceiling from the previous section moves from losing roughly one gold chunk in four to losing one in thirty.
+
+## Choosing and Configuring an Index in Production
+
+The structures combine, so the choice is a configuration rather than a single algorithm. The table compares the configurations that cover most production deployments.
+
+| Configuration | Recall at moderate cost | Memory per 1,024-dim vector | Build and update behavior | When to prefer |
+|---|---|---|---|---|
+| Flat (exact scan) | 1.0 by definition | 4,096 bytes | No build; inserts and deletes are trivial | Under a few hundred thousand vectors, narrow filtered subsets, ground-truth measurement |
+| HNSW, float32 | High, tunable per query | About 4,224 bytes | Incremental inserts; deletes degrade the graph; build is slow and RAM-bound | Latency-critical search up to the size that fits in RAM per shard |
+| HNSW, int8 | Close to float32, rescoring optional | About 1,152 bytes | As HNSW | The default for most corpora in the tens of millions |
+| HNSW, binary plus rescoring | High with oversampling on high-dimension models | About 256 bytes in RAM plus full vectors on SSD | As HNSW, plus a second copy of vectors | Large corpora, high-dimension embeddings, RAM as the main cost |
+| IVF with PQ | Moderate, rises with nprobe and rescoring | About 64 bytes plus list overhead | Fast build after training; drifts as data shifts | Hundreds of millions of vectors, GPU or batch search, cost over latency |
+| SSD graph (DiskANN-style) | High at higher latency | Compressed codes in RAM, graph and vectors on SSD | Build is heavy; update support varies by implementation | Corpora far larger than RAM with millisecond-scale latency budgets |
+
+The real systems implement these configurations with different defaults, and the defaults matter because most teams never change them. pgvector offers HNSW and IVFFlat; HNSW defaults to M of 16 and `ef_construction` of 64, indexes `vector` columns up to 2,000 dimensions, `halfvec` (16-bit floats) up to 4,000, and `bit` up to 64,000, and its documentation shows binary quantization as an expression index on `binary_quantize(embedding)` followed by a full-precision re-ranking query (pgvector 0.8.x, as of December 2026). Elasticsearch, on Lucene, builds HNSW per segment with M of 16 and `ef_construction` of 100 by default and quantizes float vectors by default: in 9.0 they are indexed as `int8_hnsw`, and its current documentation lists `bbq_hnsw`, a binary scheme it describes as 32-fold compression plus 14 bytes of corrective data per vector, as the default for 384 dimensions and above (or `bbq_disk` where the license includes it), with 3 times oversampling by default (as of December 2026). Qdrant offers scalar (4 times), binary (32 times), 1.5-bit and 2-bit binary (since v1.15), and product quantization (up to 64 times), and enables rescoring by default for its binary encodings (as of December 2026). Faiss exposes every combination through its index factory, for example `IVF4096,PQ64` or `HNSW32,SQ8`, which makes it the usual tool for offline experiments even when production runs elsewhere. Which store to run is a separate decision, covered in [Choosing a Vector Store](/ai-systems-architecture/en/retrieval/search-ranking/vector-stores/).
+
+Lucene's segment architecture has a consequence worth knowing before choosing it. Each segment carries its own graph, so a query searches every segment's graph and merges the results, and a segment merge must build a graph for the merged segment, which makes heavy write traffic expensive in CPU. The segment and merge model itself is the one described in [SSTables, Memtables, and Compaction](https://gorkemsari.github.io/distributed-systems/en/data-management/storage-engines/sstables-memtable-compaction/); what is specific to vectors is that the merge cost includes graph construction, not only copying.
+
+```sql
+-- pgvector: binary codes in an HNSW index, full-precision rescoring.
+CREATE INDEX chunks_bq ON chunks
+  USING hnsw ((binary_quantize(embedding)::bit(1024)) bit_hamming_ops)
+  WITH (m = 16, ef_construction = 128);
+SET hnsw.ef_search = 200;           -- must cover the oversampled candidate count
+SELECT id FROM (
+  SELECT id, embedding FROM chunks
+  ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize($1)
+  LIMIT 150                         -- 3x oversampling for k = 50
+) c
+ORDER BY embedding <=> $1           -- cosine distance on full vectors
+LIMIT 50;
+```
+
+The snippet shows the two stages explicitly, which is the useful part: the inner query searches the compressed index and the outer query rescores exactly. Two details are easy to get wrong. The inner `LIMIT` cannot exceed what `hnsw.ef_search` allows the scan to return, so `ef_search` must be raised together with the oversampling. And the outer distance operator must match the metric the model was trained for; pgvector's `<=>` is cosine distance, `<#>` negative inner product, and `<->` Euclidean distance, and for normalized vectors all three give the same order, while for unnormalized vectors they do not.
+
+### Filters Change the Index's Behavior
+
+Production queries are almost never unfiltered. A tenant identifier, a document type, a date range, or an access-control predicate restricts the candidates, and both index families degrade when the filter is applied after the search: an HNSW beam of 40 candidates filtered to the 2% of the corpus a user may read yields fewer than one result on average. The fixes are filtered traversal (skip non-matching nodes but keep walking), iterative scans that continue until enough rows pass, and, for very selective filters, abandoning the ANN index for an exact scan over the filtered subset. The arithmetic and how pgvector, Elasticsearch, and Qdrant implement these strategies are in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), because permission filters are where post-filtering turns from a quality bug into a security one.
+
+What is specific to the index is that filtered traversal has its own failure: when the filter is selective and uncorrelated with vector proximity, the matching nodes form a sparse subgraph that may not be connected, and the beam can exhaust its reachable matches before finding the true nearest ones. Partitioning the index by the most common filter key (one partition per tenant, per language, per document class) restores both recall and speed for that key, at the cost of more, smaller indexes to build and operate.
+
+:::tip[Measure recall per filter slice, not only globally]
+A global recall of 0.96 on unfiltered queries says nothing about the user who can read 0.1% of the corpus. Build the recall sample from real production queries with their real filters, and report recall at the retrieval depth for each selectivity band. The slices with the lowest recall are usually where an exact scan or a dedicated partition is the better plan.
+:::
+
+### Measuring Index Recall in This System
+
+Index recall is measured against exact search, which makes it cheap to measure compared with relevance. Take a sample of real queries with their filters, a few hundred to a few thousand, run each through an exact scan over the same vectors with the same filter, and store the top k as ground truth. Then run the same queries through the production index and compute recall at the retrieval depth, together with p50 and p99 latency. This needs no human labels, so it can run nightly and on every parameter or version change. Relevance, whether the exact neighbors answer the question, is a separate measurement on a labeled golden set, built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/) with the metrics in [Metric Design](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/); keeping the two apart is what makes a regression attributable.
+
+| Parameter | Typical default | Effect of raising it | Tuning guidance |
+|---|---|---|---|
+| HNSW M | 16 | Higher recall, more RAM and build time | Raise for high-dimensional or clustered data; lower to save RAM with compressed codes |
+| HNSW ef_construction | 64 to 100 | Better graph, slower build | Raise once at build; it never costs query time |
+| HNSW ef_search | 40 or set per query | Higher recall, linear latency growth | Tune to the recall target at the retrieval depth; never below the candidate count requested |
+| IVF nlist | rows / 1,000 or sqrt(rows) | Smaller cells, more probes needed | Re-derive at rebuild as the corpus grows |
+| IVF nprobe | 1 in pgvector | Higher recall, more vectors scanned | Tune like ef_search; 1 is never a production value |
+| Oversampling | Often 2 to 4 | Higher recall after rescoring, more full-vector reads | Raise until recall stops improving; watch SSD read rate |
+
+A regression looks like a drop in recall at fixed parameters, or a latency increase at fixed recall. The first usually means the data changed (drift, deletes, a new embedding generation); the second usually means the working set no longer fits in memory or a filter became more selective. Both need the nightly measurement to be visible before users notice thinner answers.
+
+## Failure Modes and Operations
+
+Index failures rarely raise errors. A search that returns its nearest found candidates instead of the true ones looks identical to a healthy search from the outside, and the symptom surfaces downstream as answers built on weaker evidence.
+
+```mermaid
+timeline
+    title Illustrative IVF drift after a corpus shift
+    Week 0 : IVF trained on 20M support articles
+           : Nightly recall at 50 is 0.94
+    Week 3 : 8M product manuals ingested, new vocabulary
+           : Manuals cluster into 40 of 6000 cells
+    Week 5 : Recall at 50 on manual queries falls to 0.71
+           : p99 latency doubles from oversized lists
+    Week 6 : Alert on per-slice recall fires
+           : Retrain centroids on current sample, build new generation
+    Week 7 : Switch generations, recall back to 0.93
+```
+*An illustrative drift incident. The global recall average hid the collapse for two weeks because the new content was a minority of queries.*
+
+The timeline shows the most index-specific failure. The centroids were trained before the manuals existed, so the new vectors crowd into the handful of cells closest to them. Those lists become huge, which raises latency for any query that probes them, and the probes no longer cover the neighborhood of manual queries, which lowers their recall. The global average moves slowly because most traffic still targets the original content, so a dashboard showing only global recall reports a modest decline while one category of questions has lost a quarter of its evidence. The recovery is a retrain and rebuild into a new index generation and a switch, with the incremental stream applied to both generations during the build, as for any re-indexing in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/).
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Recall below target at default parameters | ef_search or nprobe left at defaults while retrieval depth grows | Fewer than requested candidates, thinner evidence | Nightly recall against exact search; returned count versus requested | Raise per-query width; tie ef_search to requested depth |
+| Partition drift | Corpus shift after IVF training | Recall drop on new content, list-size skew, latency growth | Per-slice recall; largest list size versus mean | Retrain centroids, rebuild generation; prefer HNSW for shifting corpora |
+| Delete degradation | High churn, marked deletes accumulate | Slow recall decline and latency growth | Deleted share per index; recall trend against it | Compaction or rebuild at a measured deleted share |
+| Memory spill | Index grows past RAM, or co-tenant memory pressure | p99 latency jumps by orders of magnitude | Page faults, cache hit ratio, p99 per shard | Quantize, shard, or move to an SSD-designed index; capacity alert at a RAM threshold |
+| Quantization loss without rescoring | Binary or PQ codes used for final ranking | Plausible but wrong neighbors, recall far below float32 | Recall comparison against float32 exact search | Enable rescoring with oversampling; use int8 for low-dimensional models |
+| Metric mismatch | Inner product index over unnormalized vectors, or wrong operator | Long documents or outliers dominate results | Exact-search check with the model's intended metric | Normalize at write and query, or rebuild with the correct metric |
+| Filtered recall collapse | Selective filter applied after or during sparse traversal | Users with narrow access get few or no results | Recall and result count per selectivity band | Iterative scan, exact scan for small subsets, per-key partitions |
+| Build blocking writes or exhausting memory | Full rebuild on the serving node | Ingestion stalls, out-of-memory kills | Build duration, memory during build | Build offline into a new generation, then switch |
+
+The memory spill row deserves emphasis because it is a cliff rather than a slope. An HNSW search that fits in RAM costs a few hundred microseconds to a few milliseconds; the same search with its graph partly on disk turns each of hundreds of hops into a storage read. Capacity planning for graph indexes is therefore done against a RAM threshold with headroom for the rebuild generation, not against average utilization, and the transition to quantized codes or an SSD-designed index is planned before the threshold, not after the first latency incident.
+
+:::danger[Deleted vectors are still in the index]
+A delete in most ANN indexes is a mark: the vector stays in memory and on disk, and is still traversed, until compaction or rebuild. Embeddings can be inverted to recover much of the text they encode, as Morris and colleagues showed (*Text Embeddings Reveal (Almost) As Much As Text*, EMNLP 2023), so a vector that was deleted for an erasure request or a permission revocation still holds that data until it is physically removed. Track the time from delete to physical removal per index, and include rebuilds and compaction in the erasure procedure.
+:::
+
+The security surface of the index itself is small but real. Quantized codes and backups of an index are derived personal data whenever the source text is, and they inherit its residency and retention obligations. Shared indexes across tenants rely on filters for isolation, with the failure modes described above. And because ANN results are nondeterministic across rebuilds, audit trails should record the identifiers of the chunks actually retrieved, not only the query, so that an answer can be reconstructed after the index has changed.
+
+## When Each Structure Is the Right Choice
+
+Use exact search when the collection is small enough to scan within the latency budget, roughly under a few hundred thousand vectors on one machine, and whenever a filter narrows the candidates to a small subset. It has perfect recall, no build, no drift, and trivially correct deletes. Do not add an ANN index to a collection that fits this description because a vector database offers one; the index adds a recall loss and an operational surface for no gain.
+
+Use HNSW as the default for in-memory search over tens of millions of vectors with continuous inserts. Pair it with int8 scalar quantization once raw float32 vectors no longer fit comfortably in RAM, and tune `ef_search` per query against a recall target at the actual retrieval depth. Do not use HNSW unchanged for corpora with very high delete rates and no compaction plan, or for indexes that will exceed RAM, because both failures are gradual and then sudden.
+
+Use binary or product quantization with rescoring when memory is the dominant cost: hundreds of millions of vectors, high-dimensional embeddings, and a latency budget that tolerates a few hundred microseconds of SSD reads. Do not use them without rescoring for final ranking, and do not use binary codes on low-dimensional models without measuring them first.
+
+Use IVF, usually with PQ, for very large and relatively stable corpora, batch or GPU search, and cases where build time and memory matter more than tail latency. Do not use it for corpora whose content distribution shifts often unless retraining the centroids is part of the regular indexing schedule. Use an SSD-designed graph when the corpus is far larger than affordable RAM and the latency budget is in the low milliseconds.
+
+Above all of these, do not tune the index to compensate for a relevance problem. Raising recall from 0.95 to 0.99 against exact search cannot help when the exact neighbors are the wrong chunks; that loss belongs to the embedding model, the chunking, the lexical leg in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/), or the query itself. The exact-search comparison tells which problem is present, and it should be run before any parameter is changed.
+
+## Further Reading
+
+- Yu. A. Malkov and D. A. Yashunin, *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2020 (arXiv 2016).
+- Hervé Jégou, Matthijs Douze, and Cordelia Schmid, *Product Quantization for Nearest Neighbor Search*, IEEE Transactions on Pattern Analysis and Machine Intelligence, 2011.
+- Jeff Johnson, Matthijs Douze, and Hervé Jégou, *Billion-Scale Similarity Search with GPUs*, IEEE Transactions on Big Data, 2019.
+- Suhas Jayaram Subramanya, Devvrit, Rohan Kadekodi, Ravishankar Krishnaswamy, and Harsha Vardhan Simhadri, *DiskANN: Fast Accurate Billion-point Nearest Neighbor Search on a Single Node*, NeurIPS, 2019.
+- Martin Aumüller, Erik Bernhardsson, and Alexander Faithfull, *ANN-Benchmarks: A Benchmarking Tool for Approximate Nearest Neighbor Algorithms*, Information Systems, 2020.
+- pgvector, *README* (HNSW, IVFFlat, half-precision, and binary quantization), pgvector documentation, version 0.8.x.
