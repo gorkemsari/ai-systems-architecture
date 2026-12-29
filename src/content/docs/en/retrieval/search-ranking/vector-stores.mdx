@@ -1,3 +1,247 @@
 ---
 title: "Choosing a Vector Store: pgvector vs. Dedicated Databases"
+description: How pgvector, search engines, and dedicated and serverless vector databases differ in write path, consistency, scaling limits, and cost, and when each fits.
+lastUpdated: 2026-12-29
 ---
+
+A vector store is everything around a vector index that turns it into a database: the write path that makes an embedding durable and then visible, the metadata storage and filter engine, the replication and sharding that keep it available and let it grow, backup and restore, access control, and a billing or capacity model. The index structures themselves, HNSW graphs, IVF partitions, and quantized codes, are explained in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/). Most products now ship broadly similar indexes, so two stores running HNSW with int8 codes at the same parameters return similar results at similar recall. What differs is everything else, and that is what decides whether a retrieval system stays correct, fast, and affordable after its first year.
+
+The decision usually appears as a choice between adding pgvector to an existing PostgreSQL database and adopting a dedicated vector database such as Qdrant, Milvus, Weaviate, or Pinecone, with search engines (Elasticsearch, OpenSearch) and object-storage services (Amazon S3 Vectors) as two further families. Without a deliberate choice, teams pick by benchmark charts, which measure the one property that differs least, and discover the properties that differ most in production: a re-embedding job that saturates the database the business runs on, chunks of deleted documents that keep being retrieved because two systems drifted apart, or a usage-based bill that grows with corpus size rather than with traffic.
+
+The core trade-off is where the embeddings live relative to the system of record. Placed inside the database that holds the documents and their permissions, they inherit its transactions, backups, access control, and operational practice, and they share its single-node limits and its resources with every other workload on it. Placed in a dedicated engine, they get horizontal scale, separated storage and compute, and vector-specific features, and they become a derived copy that has to be kept in sync across a system boundary with no shared transaction. Managed serverless offerings move the operational burden to the provider and replace capacity planning with a per-operation price that has its own scaling behavior.
+
+## What a Vector Store Adds to an Index
+
+The contract of a vector store extends the index contract with database guarantees. It promises that an acknowledged write is durable, that it becomes searchable within some bound (immediately, after a refresh interval, or eventually), that filters on metadata are applied during the search or after it in a documented way, that deletes stop results from being returned and are eventually reclaimed, and that data survives the loss of a node. Each of these promises differs between stores, and each has a failure mode when the application assumes the wrong one.
+
+What a vector store does not promise is equally specific. No store makes retrieval relevant; that is decided by the embedding model, the chunking, and the ranking stages. Few stores make a multi-record update atomic, so replacing the twenty chunks of an edited document is twenty independent writes in most dedicated databases. No dedicated store shares a transaction with the system of record, so consistency between a document and its vectors is an application property. And no store makes results identical across index rebuilds, which matters for audit, as [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/) explains.
+
+```mermaid
+flowchart LR
+    SOR["System of record: documents, ACLs"] --> PG["Family 1: extension in the same database"]
+    SOR -->|"sync pipeline"| SE["Family 2: search engine with vector fields"]
+    SOR -->|"sync pipeline"| VD["Family 3: dedicated vector database cluster"]
+    SOR -->|"sync pipeline"| SL["Family 4: serverless or object-storage service"]
+    PG --> T1["Shares transactions, backups, resources"]
+    SE --> T2["Lexical and vector in one engine, segment merges"]
+    VD --> T3["Horizontal shards, vector-native features"]
+    SL --> T4["No capacity to run, price per operation"]
+```
+*Four families of vector store, by where they sit relative to the system of record. Only the first one avoids a sync pipeline across a system boundary.*
+
+The first family is an index access method inside a general-purpose database: pgvector in PostgreSQL, with variants such as AlloyDB's `alloydb_scann` extension, which Google documents as a tree-based quantization index over pgvector's `vector` type, and Timescale's pgvectorscale, which adds a disk-oriented StreamingDiskANN index (both as of December 2026). The second family is a search engine that stores vectors as a field type next to inverted indexes: Elasticsearch and OpenSearch, both built on Lucene segments. The third family is a purpose-built vector database run as a cluster, self-managed or as a managed service: Qdrant, Milvus, Weaviate. The fourth family runs on object storage with compute provisioned per request: Pinecone's serverless indexes, Amazon S3 Vectors, and the disaggregated deployment modes that the third family increasingly offers.
+
+The arrows labeled "sync pipeline" carry most of the architectural weight. For families two to four, the store is a derived view, in the sense used by Kleppmann: a copy of data whose authoritative version lives elsewhere, maintained by a process that can lag, fail, and reorder. Everything that [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/) says about change detection, per-document replacement, and deletes applies to that process. For family one, part of that process disappears, because the chunks can be written in the same transaction as the document they belong to, but only when the documents themselves are in that database.
+
+## Write Paths: Where Consistency Comes From
+
+The write path determines three things an application relies on without noticing: whether a document and its chunks can change together, how long after a write a search sees it, and what a delete actually removes. The families answer these questions differently because their storage engines are different.
+
+### pgvector: Embeddings Inside the Transaction
+
+pgvector adds a `vector` type (with `halfvec`, `bit`, and `sparsevec` variants) and HNSW and IVFFlat index access methods to PostgreSQL. A chunk row with an embedding is an ordinary row. It is written through the write-ahead log, versioned by multi-version concurrency control (MVCC), replicated to standbys, and included in point-in-time recovery; pgvector's documentation states that it uses the write-ahead log, which allows for replication and point-in-time recovery (pgvector 0.8.x, as of December 2026). Row-level security policies apply to vector queries like any other query, which is how [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/) enforces tenant and ACL predicates in the database rather than in retrieval code.
+
+The property that no other family has is transactional coupling. When the document table and the chunk table are in the same database, a document edit, the deletion of its old chunks, and the insertion of its new chunks commit together or not at all. Readers using the default read-committed isolation see either the old version or the new one, never a mixture, and a crash in the middle leaves nothing to repair. The per-document replacement protocol that dedicated stores need, with its version registry and garbage collection, reduces to a transaction.
+
+```sql
+-- Replace a document's chunks atomically; readers see old or new, never both.
+BEGIN;
+UPDATE documents SET version = version + 1, updated_at = now()
+ WHERE id = $1 AND version = $2;          -- optimistic check against concurrent edits
+DELETE FROM chunks WHERE doc_id = $1;
+INSERT INTO chunks (doc_id, ord, text, acl_allow, embedding)
+SELECT $1, ord, text, $3, embedding FROM staged_chunks WHERE doc_id = $1;
+COMMIT;
+```
+
+The snippet assumes the embeddings were computed before the transaction and staged, which is the important design choice: an embedding call to a provider inside an open transaction holds row locks for the duration of a network round trip that can take seconds and can fail. Two further costs follow from MVCC. An update or delete leaves a dead tuple in the table and a dead entry in the HNSW index until vacuum reclaims it, and pgvector's documentation notes that vacuuming HNSW indexes can take a while and suggests reindexing concurrently first. And a bulk update, such as re-embedding every chunk after a model change, rewrites every row and its index entry and generates write-ahead log volume of the same order as the data, which every standby must replay.
+
+The resource model is the second defining property. The HNSW index stores its own copy of each vector next to the graph links, and like any HNSW index it performs well only when its pages are in memory, here PostgreSQL's shared buffers or the operating system page cache. Those are the same buffers that serve the transactional workload. Index builds are also memory-bound: the documentation states that indexes build significantly faster when the graph fits into `maintenance_work_mem`, emits a notice when it no longer does, warns against setting that parameter so high that it exhausts server memory, and uses 2 parallel maintenance workers by default. Scaling follows PostgreSQL: the documentation's advice is to scale vertically, to add read replicas, or to shard with Citus or a similar approach. Every replica holds the full index, so replicas multiply read throughput but not the size of corpus a node can hold in memory.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Indexer
+    participant P as PostgreSQL primary
+    participant V as Dedicated vector store
+    W->>P: BEGIN, bump document version
+    W->>P: delete old chunks, insert new chunks
+    W->>P: COMMIT
+    Note over W,P: pgvector: document and chunks change in one commit
+    alt Dual write to an external store
+        W->>V: delete old chunk ids
+        W->>V: upsert new chunks
+        V--xW: timeout on upsert, outcome unknown
+        Note over P,V: Document is version 2, store holds a partial mix
+    else Outbox in the same commit
+        W->>P: outbox row written inside the transaction
+        P-->>W: relay reads outbox after commit
+        W->>V: idempotent replace keyed by document version
+    end
+```
+*The same document edit with the vectors inside the database (steps 1-3), with a dual write to a dedicated store (first branch), and with an outbox relay (second branch).*
+
+Steps 1 to 3 show the case without a system boundary. The dual-write branch is the default design most teams write first and the one to avoid: the database commit and the vector store writes are independent, so a timeout after the delete and before the upsert leaves the document present in the database and absent or partially present in the store, and nothing records that a repair is needed. The outbox branch is the standard fix: the intent to update the vector store is written as a row in the same transaction as the document change, and a relay delivers it afterwards with retries, as described in [The Outbox Pattern](https://gorkemsari.github.io/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/). Log-based change data capture from the database achieves the same without an outbox table, per [Change Data Capture](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/). Both make the store eventually consistent with the database; neither makes it atomic.
+
+### Dedicated Stores: Logs, Segments, and Eventual Visibility
+
+Dedicated vector databases converge on a log-structured design. A write is appended to a log and acknowledged, buffered in a mutable in-memory or small on-disk structure, and later folded into immutable segments that carry their own index, with background merges that combine small segments into large ones. The designs differ in where the log and the segments live and in what a read sees before the fold.
+
+Pinecone documents this for its serverless indexes (as of December 2026). The data plane assigns each write a log sequence number and records it in a request log, at which point the write is durable and acknowledged. An index builder puts the write into an in-memory memtable and periodically flushes memtables into immutable files called slabs in object storage, merging small, lightly indexed slabs into larger ones with indexing suited to scale. A query router sends each query to executors that search the relevant slabs, cached in memory or on local SSD and fetched from object storage on a miss, and also checks the memtable, so recent writes are searchable before they reach object storage. Reads and writes are separate paths that scale independently, and every request targets one namespace.
+
+Milvus 2.6 splits the same functions across services. Its architecture documentation describes stateless proxies, a single active coordinator, streaming nodes that own shard-level write-ahead logging and serve queries over recent "growing" data, query nodes that load sealed segments from object storage and search them, and data nodes that run compaction and index building; the write-ahead log can be Kafka, Pulsar, or Woodpecker, a design that writes directly to object storage, and etcd holds metadata (as of December 2026). Its searches take a consistency level, with Bounded Staleness as the default, so a query can miss the newest writes unless it asks for Strong consistency.
+
+Qdrant runs as a cluster of nodes that each hold shards of a collection, with segments, a write-ahead log, and payload indexes per shard. Its consistency documentation (as of December 2026) sets `write_consistency_factor` to 1 by default, so a write is acknowledged when one replica has applied it; read `consistency` defaults to 1 replica, with `majority`, `quorum`, and `all` as options; and write `ordering` defaults to `weak`, which allows reordering, with `medium` and `strong` serializing writes through a leader at the cost of availability when the leader is down. The documentation states plainly that concurrent updates on one point can result in an inconsistent state. Elasticsearch and OpenSearch write to Lucene segments, make writes visible at a refresh (every second by default in Elasticsearch, on indices searched in the last 30 seconds), and build an HNSW graph per segment, rebuilding graphs when segments merge; OpenSearch's k-NN plugin uses Faiss as its default engine and deprecated the nmslib engine as of 2.19.
+
+```mermaid
+flowchart LR
+    DB["Source database commit"] --> OB["Outbox row or CDC event"]
+    OB --> RL["Relay with retries"]
+    RL --> EM["Embed and chunk, keyed by doc version"]
+    EM --> VS["Vector store: log, buffer, segments"]
+    VS --> VIS["Searchable after refresh or fold"]
+    REC["Nightly reconciliation"] -->|"compare doc versions and ids"| DB
+    REC -->|"compare doc versions and ids"| VS
+    REC -->|"repair orphans and gaps"| RL
+```
+*A dedicated store as a derived view. Visibility lags the source commit by the relay, the embedding call, and the store's own fold or refresh; reconciliation catches what the stream missed.*
+
+The diagram shows why the freshness bound of a dedicated store is the sum of stages that no single team owns: relay delay, embedding latency (including provider rate limits), the store's acknowledgement, and the store's visibility delay. It also shows the reconciliation edge that a derived view always needs. A stream that delivers at least once with idempotent writes keyed by document version converges, but only for the events it delivers; a document deleted while the relay was down, or an event dropped by a misconfigured filter, leaves an orphan or a gap that only a comparison of identifiers and versions between the two systems will find. The lag-budget arithmetic for this pipeline is worked through in [Freshness and Incremental Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/incremental-indexing/).
+
+:::danger[Orphaned vectors serve deleted and revoked content]
+When the vector store drifts from the system of record, the dangerous direction is not a missing chunk but a surviving one. A chunk whose document was deleted, or whose ACL was tightened in the source but not in the store, is still retrievable and still quoted by the model. Write the store only through an outbox or CDC stream, never by dual write from request handlers, and run a reconciliation job that counts store records with no live source version. Alert on any non-zero count for documents that were deleted for erasure or permission reasons.
+:::
+
+## Scaling Limits and Cost Models
+
+Each family has a wall, a point where adding load or data stops being incremental, and a cost model whose shape determines which workloads it suits. The walls are architectural; the prices change monthly and are given here only with dates.
+
+### Where Each Family Hits Its Wall
+
+pgvector's wall is the single node. All writes go to one primary, and the HNSW index must fit in that node's memory together with the working set of everything else the database serves. Read replicas add query throughput, each holding a full copy of the index, and replicas lag the primary, so retrieval from a replica reads the vector state as of its replay position, with the usual consequences described in [Replication Lag](https://gorkemsari.github.io/distributed-systems/en/data-management/replication/replication-lag/). With int8 or half-precision vectors, a node with a few hundred gigabytes of memory holds tens of millions of 1,024-dimension chunks; the sizing arithmetic is in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/). Beyond that, sharding PostgreSQL is possible but turns a familiar database into a distributed system with its own operational learning curve, which removes much of the reason for choosing it.
+
+Dedicated clusters push the wall out by sharding. A collection is split by a hash of the record identifier, or by a tenant key, across nodes; a query is sent to every shard, each shard returns its local top k, and a coordinator merges them, the scatter-gather pattern of [Hash Partitioning](https://gorkemsari.github.io/distributed-systems/en/data-management/data-partitioning/hash-partitioning/). Throughput and capacity scale with nodes, and tail latency is set by the slowest shard, so a single node with a cold cache or a long merge raises the p99 for every query. Sharding by tenant instead of by identifier sends each query to one shard and removes the fan-out, at the cost of skew when tenant sizes differ by orders of magnitude.
+
+Search engines hit a different wall: write amplification. Because a Lucene merge rebuilds the HNSW graph of the merged segment, continuous high-volume writes, a full re-embedding, or a high update rate cost CPU in proportion to the vectors merged, not only to the vectors written, and merges compete with queries on the same nodes. They are the strongest option when lexical search and vector search must run in one engine, as the lexical leg in [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/) needs, and the weakest when the vector workload is write-heavy.
+
+Serverless and object-storage services have no capacity wall that the customer sees, and their limits move into quotas and latency. Amazon S3 Vectors, generally available since December 2025, documents up to 2 billion vectors per index, 1 to 4,096 dimensions, up to 10,000 results per query, and write limits of up to 1,000 combined put and delete requests and up to 2,500 vectors inserted or deleted per second per index; AWS states that infrequent queries return in under a second and frequent ones in around 100 milliseconds or less (as of December 2026). That write limit is the wall for re-indexing: at 2,500 vectors per second, rewriting a 100-million-vector index takes at least 40,000 seconds, about 11 hours, per index. Serverless designs that fetch segments from object storage on a cache miss also have a cold-start wall: a namespace that has not been queried recently can pay object-storage latency on its first queries, which matters for long-tail tenants.
+
+### The Shape of Each Cost Model
+
+Provisioned stores, pgvector on a database instance or a dedicated cluster on reserved nodes, cost a fixed amount per hour regardless of traffic, plus storage. Their marginal cost per query is near zero until capacity runs out, and then it is a step: another replica, another shard, a larger instance. Their cost also includes the people who operate them, which is easy to omit and is usually the largest item for a small team; the full comparison belongs to [Self-Hosted vs. API: Total Cost of Ownership](/ai-systems-architecture/en/economics/understanding-cost/tco/) and the hosting decision to [Hosted API vs. Self-Hosted vs. Hybrid Deployment](/ai-systems-architecture/en/model-strategy/selection-and-deployment/hosted-vs-self-hosted/), whose reasoning carries over to data infrastructure.
+
+Usage-priced stores charge per operation, and the unit of an operation is the part to read carefully. Pinecone's on-demand serverless pricing (as of December 2026) bills a query 1 read unit for every 1 GB of namespace size, with a minimum of 0.25 read units, and states that `top_k`, `include_metadata`, and `include_values` do not affect query cost; an upsert costs 1 write unit per 1 KB of request with a minimum of 5; storage is billed per GB-month on the size of records, computed as identifier plus metadata plus 4 bytes per dense dimension. Its pricing page lists read units at 16 to 18 USD per million and write units at 4 to 4.50 USD per million on the Standard plan, depending on cloud and region, and storage at 0.33 USD per GB-month. For sustained high query rates Pinecone offers dedicated read nodes, billed at a fixed hourly rate per node, shard, and replica, with writes and storage still usage-priced; its documentation recommends them for large single namespaces with predictable query rates and on-demand for variable traffic and many namespaces.
+
+The consequence is that a query against a large namespace costs more than a query against a small one, by a factor equal to their size ratio, independent of how many results it returns. That makes namespace design a cost decision, not only an isolation decision.
+
+### Worked Example: Ten Million Chunks, Three Deployments
+
+Assume, for illustration, 10 million chunks embedded at 1,024 dimensions, with about 1,000 bytes of metadata and a 36-byte identifier per chunk, and an average of 20 queries per second around the clock, about 1.73 million queries a day. Prices are those listed above as of December 2026; instance prices are assumptions, labeled as such.
+
+On Pinecone on-demand, the record size is 36 plus 1,000 plus 1,024 times 4 bytes, 5,132 bytes, so a single namespace holds about 51.3 GB. Each query costs 51.3 read units. Over a 30-day month that is 1.73 million times 30 times 51.3, about 2.66 billion read units, or about 42,600 USD at 16 USD per million, plus about 17 USD of storage. The traffic does not need to grow for the bill to grow: adding documents raises the per-query price. Now assume the same corpus belongs to 200 tenants of equal size and each tenant is its own namespace, as tenant isolation often requires anyway. Each namespace is about 0.26 GB, each query costs about 0.26 read units, and the month costs about 13.3 million read units, about 210 USD. The same data and the same traffic cost two hundred times less, because each query is billed for the namespace it searches rather than the whole corpus.
+
+On pgvector, store the embeddings as `halfvec`, 2 bytes per dimension, about 2 KB per vector. The HNSW index holds its own copy of each vector plus about 128 bytes of layer-0 links at M of 16, about 22 GB in total, and the table holds the vectors, text, and metadata again. Assume a primary and one replica on memory-optimized instances with 128 GB of RAM at 1.20 USD per hour each (illustrative; check current instance pricing). The month costs 2 times 730 times 1.20, about 1,750 USD, independent of whether the system serves 1 or 50 queries per second, since one HNSW query at moderate `ef_search` costs a few milliseconds of one core. The hidden costs are elsewhere: the database administrators, the memory taken from the transactional workload, and the re-embedding job.
+
+```mermaid
+xychart-beta
+    title "Illustrative monthly cost, 51 GB single namespace vs fixed instances, k USD"
+    x-axis "Average queries per second" [1, 5, 10, 20, 50]
+    y-axis "Thousand USD per month" 0 --> 110
+    bar [2.1, 10.6, 21.3, 42.6, 106.4]
+    line [1.75, 1.75, 1.75, 1.75, 1.75]
+```
+*Bars: on-demand read cost for one 51.3 GB namespace at 16 USD per million read units (December 2026 list price). Line: an assumed primary and replica at 1.20 USD per hour each. Staff cost excluded.*
+
+The chart shows a crossover below one query per second: at about 0.8 sustained queries per second against this one large namespace, on-demand read cost equals the assumed fixed pair, and above it the gap grows linearly. That is the regime the provider's dedicated read nodes exist for, and the chart should not be read as "serverless is expensive". At 200 tenant namespaces the bars fall by a factor of 200 and stay under the line at every rate shown, and a spiky workload that averages 1 query per second with long idle periods pays nothing for the idle hours, while the fixed pair costs the same at night. The useful conclusion is structural: usage-priced stores are cheap when each query searches a small namespace or when traffic is low and bursty, and expensive when sustained traffic searches one large namespace.
+
+Re-indexing has a cost in every family. On Pinecone, rewriting the 10 million records at 5,132 bytes each is about 50 million write units when upserts are batched so that the 5-unit minimum per request does not dominate, about 200 USD at 4 USD per million. On pgvector, the same rewrite is about 20 GB of vector data rewritten in the table, another 22 GB in the index, and write-ahead log volume of the same order that every replica must replay; the money cost is small and the operational cost is a maintenance window or a carefully throttled job. The generation-switch procedure that avoids mixing embedding generations during such a rewrite is in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/).
+
+:::tip[Design namespaces and partitions for the query, not only for isolation]
+In a store that bills or scans per partition, the partition a query searches is its cost unit. Partition by the key every query already filters on, typically the tenant, so that each query searches only the data it may see. The same design helps provisioned stores: a per-tenant partition or HNSW graph in Qdrant or Weaviate, or a partitioned table with per-partition indexes in PostgreSQL, keeps filtered queries out of the low-selectivity regime described in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/).
+:::
+
+## Comparing the Families and Configuring Them
+
+The table compares the families on the properties that differ between them. Index quality is deliberately absent, because it differs less between families than between configurations of the same store.
+
+| Family | Consistency with source data | Scaling model | Cost model | Operational surface | When to prefer |
+|---|---|---|---|---|---|
+| pgvector and Postgres-compatible extensions | Same transaction as documents and ACLs; replicas lag | Vertical, plus read replicas; sharding is a project | Fixed instances | Existing database team, vacuum and index builds to manage | Documents already in Postgres, corpus fits one node in compressed form, transactional coupling or row-level security wanted |
+| Search engine with vector fields | Derived view; visible at refresh | Horizontal shards; merges rebuild graphs | Fixed nodes or managed service | Cluster, mappings, merge and refresh tuning | Lexical and vector search in one engine, existing Elasticsearch or OpenSearch estate, moderate write rates |
+| Dedicated vector database cluster | Derived view; per-request or bounded consistency | Horizontal shards and replicas, tenant-aware partitioning | Fixed nodes, or managed per node | New system to operate or a managed service to integrate | Corpus beyond one node, many tenants, quantization and on-disk index features, vector-heavy write load |
+| Serverless or object-storage service | Derived view; eventual or log-sequence visible | Provider-managed; quotas instead of capacity | Per operation and per GB, priced on namespace size or request | Minimal; quotas, cold starts, and residency to verify | Spiky or low traffic, many small namespaces, large archival collections tolerant of latency, no team to run a cluster |
+
+The parameters that change behavior in production are store-specific, and most teams never change the defaults. pgvector: `hnsw.ef_search` (default 40) caps candidates per scan; `hnsw.iterative_scan` with `hnsw.max_scan_tuples` (default 20,000) and `hnsw.scan_mem_multiplier` (default 1, a multiple of `work_mem`) controls how far a filtered scan continues; `maintenance_work_mem` and `max_parallel_maintenance_workers` (default 2) set build speed. Qdrant: `write_consistency_factor` (default 1), read `consistency` (default 1), and write `ordering` (default `weak`) set the replica guarantees described above. Milvus: the per-request consistency level (default Bounded Staleness) decides read-after-write behavior. Elasticsearch: `refresh_interval` decides visibility and, together with merge policy, the CPU spent rebuilding graphs. Pinecone: namespace layout decides read cost, and the choice between on-demand and dedicated read nodes decides whether cost tracks traffic or time.
+
+### Measuring a Store Before and After Choosing It
+
+Published vector database benchmarks measure static, unfiltered, single-tenant search at fixed recall, usually on public datasets and often by a vendor. Those conditions are the ones least likely to separate the candidates. Timescale's pgvectorscale README, for instance, reports 28 times lower p95 latency and 16 times higher throughput than Pinecone's s1 pod index at 99% recall on 50 million 768-dimension embeddings, without a date on the page; whatever its accuracy, it compares one configuration of each and says little about filtered, multi-tenant, write-heavy traffic.
+
+A useful evaluation replays the system's own workload. Take a sample of production queries with their real filters and tenant identifiers, and measure, for each candidate store at equal recall against exact search: p50 and p99 latency under concurrent ingestion at the expected write rate; recall at the retrieval depth per filter-selectivity band; write-to-visible lag, measured by writing a marker record and polling until a query returns it; the time to rebuild the index and to restore from backup at full corpus size; and the cost per million queries at the expected traffic shape, including idle periods. After adoption, the same measurements become the regression suite: a rise in write-to-visible lag, in p99 during ingestion, or in the reconciliation job's orphan count is how a store problem shows up before users report thinner answers.
+
+:::note[Restore time is part of the contract]
+A vector store that can be rebuilt from the source corpus is often treated as disposable, so its backups are never tested. Rebuilding means re-chunking and re-embedding, which for tens of millions of chunks takes hours to days and consumes embedding quota. Measure both the restore time from the store's own backup and the full rebuild time, and decide which one the recovery time objective relies on.
+:::
+
+## Failure Modes and Operations
+
+Vector store failures are rarely outages. They are divergence between the store and the source, contention with other workloads, and cost or latency that grows with data rather than traffic, and they surface as weaker answers, leaked content, or a bill.
+
+```mermaid
+timeline
+    title Illustrative incident: re-embedding on a shared PostgreSQL primary
+    Day 1 2200 : Job starts updating 10M chunk embeddings in place
+               : WAL volume rises to several times normal
+    Day 1 2340 : Replica replay lag passes 20 minutes
+               : Retrieval on replicas mixes old and new generations
+    Day 2 0700 : Morning OLTP traffic meets vacuum of dead tuples
+               : Checkout p99 doubles, buffer cache hit ratio drops
+    Day 2 0815 : Job paused, retrieval pinned to primary
+    Day 2 1400 : New column backfilled in throttled batches, index built concurrently
+               : Generation switched in one transaction
+```
+*An illustrative timeline. The in-place update turned an embedding change into a load event for the business database and a consistency event for retrieval.*
+
+The timeline combines three effects of putting vectors inside a shared database. Updating the embedding column in place rewrote 10 million rows and their index entries, so the write-ahead log carried tens of gigabytes overnight and the replicas fell behind. Retrieval served from replicas then answered queries embedded with the new model against a partly re-embedded index, which degrades relevance without raising an error, since vectors from different models are not comparable. In the morning, vacuum reclaiming 10 million dead tuples and an index whose working set had grown competed with transactional traffic for memory and I/O. The recovery is the generation pattern: add a new column, backfill it in throttled batches, build its index concurrently, and switch queries to it in one step, keeping the old column until the switch is verified.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Store drift from source | Dual writes, relay outage, dropped CDC events | Missing chunks, or deleted and revoked content still retrieved | Reconciliation orphan and gap counts by reason | Outbox or CDC only; idempotent replace by document version; repair from reconciliation |
+| Read-after-write miss | Eventual or bounded visibility, refresh interval, replica lag | Pipeline verifies a write and sees old state; user cannot find a just-uploaded file | Write-to-visible lag from marker records | Version-aware verification; stronger consistency per request where offered; read from primary for verification |
+| Workload contention | Vector queries, builds, or re-embedding on a shared database | Transactional p99 and vector p99 rise together | Buffer cache hit ratio, I/O wait, per-workload latency | Separate instance or replica for retrieval; throttled backfills; builds off-peak |
+| Bloat after churn | High update or delete rate on MVCC or marked-delete indexes | Slow growth in index size and latency | Dead tuple share, deleted share per segment | Vacuum or compaction schedule; concurrent reindex; rebuild generation |
+| Build memory spill | HNSW build exceeds `maintenance_work_mem` or node memory | Builds take many times longer, or the server runs out of memory | Build-time notices, memory during build | Size build memory to the index; build on a dedicated node; quantize before building |
+| Cost growth with corpus | Per-query price tied to namespace size | Bill rises with no traffic increase | Read units per query, namespace size trend | Partition namespaces by tenant; dedicated read capacity for sustained traffic |
+| Shard tail latency | One slow or cold shard in scatter-gather | p99 rises while p50 is flat | Per-shard latency, cache misses, merges | Replicas with hedged reads; tenant-aware routing; warm-up after scaling |
+| Cold namespace | Object-storage-backed segments evicted from cache | First queries for a rarely used tenant are slow | Latency by time since last query | Accept for long-tail tenants, or keep critical namespaces warm |
+
+Two operational practices cover most of the table. The first is to treat a dedicated store as a derived view with a reconciliation job from the first day: compare, per document, the source's current version with the versions present in the store, and repair both directions. The second is to give retrieval its own resources even when it runs on PostgreSQL: a dedicated instance or replica for vector queries and index builds keeps the transactional coupling for writes, if the documents live in the same database cluster, while removing the contention that the timeline shows.
+
+:::caution[A separate Postgres instance loses the transaction]
+Moving pgvector to its own database instance to isolate load is often the right call, but the chunks are then no longer in the same transaction as documents stored elsewhere, and the store becomes a derived view like any dedicated database. Keep the outbox and reconciliation design in that case. The transactional advantage holds only when documents, ACLs, and chunks share one database.
+:::
+
+The security surface depends on the family. Embeddings are not anonymized data: they can be inverted to recover much of the source text, as discussed in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), so the store needs the same encryption, access control, residency, and retention as the corpus. A managed store places that data with another processor, which needs a residency and contract review and an erasure path: deletes in log-structured and marked-delete engines are physical only after compaction, merge, or vacuum, and backups and snapshots hold deleted vectors until they expire, as [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/) requires the erasure procedure to account for. Dedicated stores are often reachable with a single API key that bypasses all document-level authorization, so that key belongs in a secrets manager, scoped per service, and never in a client.
+
+## Choosing a Store: Conditions and Negative Cases
+
+The "just use Postgres" position holds that most retrieval corpora are small enough for one database node, that transactional coupling and row-level security remove whole classes of bugs, and that a second database doubles the operational surface for a capability the first one already has. The dedicated-database position holds that vector workloads have different resource profiles from transactional ones, that sharding, quantization, on-disk indexes, and tenant-aware partitioning are mature in dedicated engines and immature or absent in an extension, and that a database built around the workload avoids fighting MVCC and vacuum. Both are right about their own regime, and the decision is which regime the system is in for the next two to three years. My position is to start from the system of record: if documents and permissions already live in PostgreSQL and the corpus fits one node in compressed form, pgvector is the default, and the move to a dedicated store is made when a measured wall, not a benchmark, is reached.
+
+Use pgvector, or a Postgres-compatible extension on a managed PostgreSQL service, when the documents and ACLs are in PostgreSQL, the corpus at its two-to-three-year size fits in memory on one node with int8 or half-precision vectors, writes need to be transactionally consistent with the documents, and a team already operates PostgreSQL. Do not use it on the same primary that serves latency-critical transactional traffic without measuring contention, for corpora that will need sharding, or for workloads with very high update rates whose vacuum cost has not been measured.
+
+Use a search engine with vector fields when lexical and vector retrieval must run in one engine with shared filters and a single relevance pipeline, and especially when an Elasticsearch or OpenSearch estate already exists. Do not use it for write-heavy vector workloads where segment merges would rebuild graphs continuously.
+
+Use a dedicated vector database cluster when the corpus exceeds one node, when many tenants need per-tenant partitions or graphs, when quantization with rescoring or on-disk indexes are required to fit the budget, or when vector writes would disturb the transactional database. Do not adopt one for a few hundred thousand vectors, where an exact scan inside the existing database answers in milliseconds, and do not adopt one without the outbox, idempotent replace, and reconciliation design that a derived view requires.
+
+Use a serverless or object-storage service when traffic is low or bursty, when data partitions naturally into many small namespaces, when collections are large and queried rarely, or when no team can operate a cluster. Do not use on-demand pricing for sustained traffic against one large namespace without modeling the per-query cost, do not use object-storage services on interactive paths that need consistent tens-of-milliseconds latency without measuring cold starts, and do not use any managed store before residency, encryption, and erasure requirements have been verified for the regions offered.
+
+In every family, keep the exit open: store the source text, chunk boundaries, model identifier, and embedding generation in the system of record or the ingestion pipeline's artifact store, so that moving to another store is a re-index rather than a migration of proprietary formats. The wider portability decision is covered in [Vendor Lock-in and the Abstraction Layer](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/vendor-lock-in/).
+
+## Further Reading
+
+- James Jie Pan, Jianguo Wang, and Guoliang Li, *Survey of Vector Database Management Systems*, The VLDB Journal, 2024.
+- Jianguo Wang et al., *Milvus: A Purpose-Built Vector Data Management System*, Proceedings of ACM SIGMOD, 2021.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017 (chapters on derived data and stream processing).
+- pgvector, *README* (indexing, filtering, iterative index scans, scaling), pgvector documentation, version 0.8.x.
+- Pinecone, *Architecture* and *Understanding cost*, Pinecone documentation.
+- Qdrant, *Distributed Deployment* and *Consistency Guarantees*, Qdrant documentation.

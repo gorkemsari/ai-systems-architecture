@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Mon, 28 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Tue, 29 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Choosing a Vector Store: pgvector vs. Dedicated Databases</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/vector-stores/</link>
+      <guid isPermaLink="false">retrieval/search-ranking/vector-stores#2026-12-29</guid>
+      <pubDate>Tue, 29 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How pgvector, search engines, and dedicated and serverless vector databases differ in write path, consistency, scaling limits, and cost, and when each fits.</description>
+    </item>
     <item>
       <title>Vector Index Fundamentals: HNSW, IVF, and Quantization</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/</link>

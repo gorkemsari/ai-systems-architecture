@@ -1,3 +1,247 @@
 ---
 title: "Vector Store Seçimi: pgvector ve Dedicated Veritabanları"
+description: pgvector, arama motorları, dedicated ve serverless vector veritabanları yazma yolu, tutarlılık, ölçek sınırı ve maliyette nasıl ayrışır; hangisi ne zaman uygun.
+lastUpdated: 2026-12-29
 ---
+
+Bir vector store, vector index'i bir veritabanına dönüştüren her şeydir: bir embedding'i önce kalıcı, sonra aranabilir hale getiren yazma yolu, metadata depolama ve filtre motoru, sistemi ayakta tutan ve büyümesine izin veren replikasyon ve sharding, yedekleme ve geri yükleme, erişim kontrolü ve bir faturalama ya da kapasite modeli. Index yapılarının kendisi, yani HNSW graph'ları, IVF bölümleri ve quantize edilmiş kodlar, [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında anlatılıyor. Ürünlerin çoğu artık birbirine oldukça benzeyen index'lerle geliyor; aynı parametrelerle int8 kodlu HNSW çalıştıran iki store, benzer recall'da benzer sonuçlar döndürür. Farklı olan geri kalan her şeydir ve bir retrieval sisteminin ilk yılından sonra doğru, hızlı ve karşılanabilir kalıp kalmayacağına da bu geri kalan karar verir.
+
+Karar genellikle mevcut bir PostgreSQL veritabanına pgvector eklemek ile Qdrant, Milvus, Weaviate ya da Pinecone gibi dedicated bir vector veritabanına geçmek arasında bir seçim olarak ortaya çıkar; arama motorları (Elasticsearch, OpenSearch) ve object storage servisleri (Amazon S3 Vectors) iki ayrı aile daha oluşturur. Bilinçli bir seçim yapılmadığında ekipler benchmark grafiklerine bakarak karar verir. Bu grafikler en az farklılaşan özelliği ölçer; en çok farklılaşan özellikler ise production'da keşfedilir: işletmenin üzerinde koştuğu veritabanını doyuran bir yeniden embedding işi, iki sistem birbirinden saptığı için silinmiş dokümanların chunk'larının retrieve edilmeye devam etmesi ya da trafikle değil corpus büyüklüğüyle büyüyen kullanım bazlı bir fatura.
+
+Temel trade-off, embedding'lerin system of record'a (asıl kayıt sistemi) göre nerede durduğudur. Dokümanları ve yetkilerini tutan veritabanının içine konduklarında onun transaction'larını, yedeklerini, erişim kontrolünü ve operasyon pratiğini miras alırlar; buna karşılık onun tek node sınırlarını da paylaşırlar ve kaynaklarını o veritabanındaki her iş yüküyle bölüşürler. Dedicated bir motora konduklarında yatay ölçek, ayrıştırılmış storage ve compute ve vector'e özgü özellikler kazanırlar; ama artık ortak bir transaction'ı olmayan bir sistem sınırı boyunca senkron tutulması gereken türetilmiş bir kopya haline gelirler. Managed serverless teklifler operasyon yükünü sağlayıcıya taşır ve kapasite planlamasının yerine, kendine özgü ölçeklenme davranışı olan işlem başı bir fiyat koyar.
+
+## Bir Vector Store'un Index'e Kattıkları
+
+Bir vector store'un sözleşmesi, index sözleşmesini veritabanı garantileriyle genişletir. Onaylanmış bir yazmanın kalıcı olduğunu, belirli bir sınır içinde (hemen, bir refresh aralığından sonra ya da eninde sonunda) aranabilir hale geldiğini, metadata filtrelerinin aramanın sırasında ya da sonrasında belgelenmiş bir biçimde uygulandığını, silmelerin sonuçların dönmesini durdurduğunu ve eninde sonunda yerin geri kazanıldığını, verinin bir node'un kaybından sağ çıktığını vaat eder. Bu vaatlerin her biri store'dan store'a değişir ve uygulama yanlış olanı varsaydığında her birinin bir hata modu vardır.
+
+Bir vector store'un vaat etmedikleri de aynı ölçüde belirgindir. Hiçbir store retrieval'ı alakalı hale getirmez; buna embedding modeli, chunking ve sıralama aşamaları karar verir. Çok az store çok kayıtlı bir güncellemeyi atomik yapar; düzenlenmiş bir dokümanın yirmi chunk'ını değiştirmek, dedicated veritabanlarının çoğunda yirmi bağımsız yazma demektir. Hiçbir dedicated store system of record ile transaction paylaşmaz; dolayısıyla bir doküman ile vektörleri arasındaki tutarlılık bir uygulama özelliğidir. Ve hiçbir store index yeniden kurulumları arasında sonuçları özdeş tutmaz; [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasının açıkladığı gibi bu durum denetim (audit) açısından önemlidir.
+
+```mermaid
+flowchart LR
+    SOR["System of record: documents, ACLs"] --> PG["Family 1: extension in the same database"]
+    SOR -->|"sync pipeline"| SE["Family 2: search engine with vector fields"]
+    SOR -->|"sync pipeline"| VD["Family 3: dedicated vector database cluster"]
+    SOR -->|"sync pipeline"| SL["Family 4: serverless or object-storage service"]
+    PG --> T1["Shares transactions, backups, resources"]
+    SE --> T2["Lexical and vector in one engine, segment merges"]
+    VD --> T3["Horizontal shards, vector-native features"]
+    SL --> T4["No capacity to run, price per operation"]
+```
+*System of record'a göre konumlarına göre dört vector store ailesi. Yalnızca birincisi bir sistem sınırını aşan senkronizasyon pipeline'ından kaçınır.*
+
+Birinci aile, genel amaçlı bir veritabanının içindeki bir index erişim yöntemidir: PostgreSQL'de pgvector ve onun türevleri; örneğin Google'ın pgvector'ün `vector` tipi üzerinde ağaç tabanlı bir quantization index'i olarak belgelediği AlloyDB `alloydb_scann` extension'ı ve diske yönelik bir StreamingDiskANN index'i ekleyen Timescale'in pgvectorscale'i (ikisi de Aralık 2026 itibarıyla). İkinci aile, vektörleri inverted index'lerin yanında bir alan tipi olarak saklayan arama motorlarıdır: ikisi de Lucene segment'leri üzerine kurulu Elasticsearch ve OpenSearch. Üçüncü aile, kendi yönetilen ya da managed servis olarak bir cluster halinde çalıştırılan, bu iş için tasarlanmış vector veritabanlarıdır: Qdrant, Milvus, Weaviate. Dördüncü aile, compute'un istek başına ayrıldığı object storage üzerinde çalışır: Pinecone'un serverless index'leri, Amazon S3 Vectors ve üçüncü ailenin giderek daha fazla sunduğu ayrıştırılmış (disaggregated) kurulum modları.
+
+"sync pipeline" etiketli oklar mimari yükün çoğunu taşır. İkinciden dördüncüye kadar olan ailelerde store, Kleppmann'ın kullandığı anlamda türetilmiş bir görünümdür (derived view): yetkili sürümü başka bir yerde duran verinin, gecikebilen, başarısız olabilen ve sırayı bozabilen bir süreçle sürdürülen bir kopyası. [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasının değişiklik tespiti, doküman başına değiştirme ve silmeler hakkında söylediği her şey bu süreç için geçerlidir. Birinci ailede bu sürecin bir kısmı ortadan kalkar, çünkü chunk'lar ait oldukları dokümanla aynı transaction içinde yazılabilir; ama bu yalnızca dokümanların kendisi de o veritabanındaysa mümkündür.
+
+## Yazma Yolları: Tutarlılık Nereden Gelir
+
+Yazma yolu, bir uygulamanın farkına varmadan güvendiği üç şeyi belirler: bir doküman ile chunk'larının birlikte değişip değişemeyeceğini, bir yazmadan ne kadar sonra bir aramanın onu göreceğini ve bir silmenin gerçekte neyi kaldırdığını. Aileler bu sorulara farklı yanıtlar verir, çünkü storage motorları farklıdır.
+
+### pgvector: Transaction'ın İçindeki Embedding'ler
+
+pgvector, PostgreSQL'e bir `vector` tipi (`halfvec`, `bit` ve `sparsevec` varyantlarıyla) ile HNSW ve IVFFlat index erişim yöntemlerini ekler. Embedding içeren bir chunk satırı sıradan bir satırdır. Write-ahead log üzerinden yazılır, multi-version concurrency control (MVCC) ile sürümlenir, standby'lara replike edilir ve point-in-time recovery'ye dahildir; pgvector dokümantasyonu write-ahead log'u kullandığını ve bunun replikasyona ve point-in-time recovery'ye olanak tanıdığını belirtir (pgvector 0.8.x, Aralık 2026 itibarıyla). Row-level security politikaları vector query'lerine de diğer her query gibi uygulanır; [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfası tenant ve ACL koşullarını retrieval kodunda değil veritabanında bu yolla uygular.
+
+Diğer hiçbir ailede olmayan özellik transaction bağlantısıdır. Doküman tablosu ile chunk tablosu aynı veritabanındayken, bir doküman düzenlemesi, eski chunk'larının silinmesi ve yeni chunk'larının eklenmesi birlikte commit edilir ya da hiçbiri edilmez. Varsayılan read-committed izolasyonunu kullanan okuyucular ya eski sürümü ya yenisini görür, asla bir karışımı değil; ortada yaşanan bir çökme de onarılacak hiçbir şey bırakmaz. Dedicated store'ların sürüm kaydı ve çöp toplamayla birlikte ihtiyaç duyduğu doküman başına değiştirme protokolü, tek bir transaction'a indirgenir.
+
+```sql
+-- Replace a document's chunks atomically; readers see old or new, never both.
+BEGIN;
+UPDATE documents SET version = version + 1, updated_at = now()
+ WHERE id = $1 AND version = $2;          -- optimistic check against concurrent edits
+DELETE FROM chunks WHERE doc_id = $1;
+INSERT INTO chunks (doc_id, ord, text, acl_allow, embedding)
+SELECT $1, ord, text, $3, embedding FROM staged_chunks WHERE doc_id = $1;
+COMMIT;
+```
+
+Snippet, embedding'lerin transaction'dan önce hesaplanıp ara tabloya alındığını varsayar ve önemli tasarım tercihi de budur: açık bir transaction içinde bir sağlayıcıya yapılan embedding çağrısı, saniyeler sürebilen ve başarısız olabilen bir ağ gidiş-dönüşü boyunca satır kilitlerini tutar. MVCC'den iki maliyet daha doğar. Bir güncelleme ya da silme, vacuum onu geri kazanana kadar tabloda ölü bir tuple ve HNSW index'inde ölü bir kayıt bırakır; pgvector dokümantasyonu HNSW index'lerinde vacuum'un uzun sürebileceğini not eder ve önce concurrent olarak reindex yapmayı önerir. Ayrıca model değişikliğinden sonra her chunk'ı yeniden embed etmek gibi toplu bir güncelleme her satırı ve index kaydını yeniden yazar, verinin kendisiyle aynı mertebede write-ahead log hacmi üretir ve her standby bu hacmi yeniden oynatmak zorundadır.
+
+Kaynak modeli ikinci belirleyici özelliktir. HNSW index'i her vektörün kendi kopyasını graph bağlantılarının yanında saklar ve her HNSW index'i gibi yalnızca sayfaları bellekteyken iyi çalışır; burada bellek PostgreSQL'in shared buffer'ları ya da işletim sisteminin page cache'idir. Transaction iş yüküne hizmet eden buffer'lar da bunlardır. Index kurulumları da belleğe bağlıdır: dokümantasyon, graph `maintenance_work_mem` içine sığdığında index'lerin belirgin biçimde daha hızlı kurulduğunu belirtir, artık sığmadığında bir uyarı (notice) üretir, bu parametreyi sunucu belleğini tüketecek kadar yüksek ayarlamamayı öğütler ve varsayılan olarak 2 paralel bakım worker'ı kullanır. Ölçekleme PostgreSQL'in yolunu izler: dokümantasyonun önerisi dikey ölçeklemek, read replica eklemek ya da Citus veya benzeri bir yaklaşımla shard'lamaktır. Her replica index'in tamamını tutar; dolayısıyla replica'lar okuma throughput'unu çoğaltır ama bir node'un bellekte tutabileceği corpus büyüklüğünü artırmaz.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Indexer
+    participant P as PostgreSQL primary
+    participant V as Dedicated vector store
+    W->>P: BEGIN, bump document version
+    W->>P: delete old chunks, insert new chunks
+    W->>P: COMMIT
+    Note over W,P: pgvector: document and chunks change in one commit
+    alt Dual write to an external store
+        W->>V: delete old chunk ids
+        W->>V: upsert new chunks
+        V--xW: timeout on upsert, outcome unknown
+        Note over P,V: Document is version 2, store holds a partial mix
+    else Outbox in the same commit
+        W->>P: outbox row written inside the transaction
+        P-->>W: relay reads outbox after commit
+        W->>V: idempotent replace keyed by document version
+    end
+```
+*Aynı doküman düzenlemesi: vektörler veritabanının içindeyken (adım 1-3), dedicated bir store'a dual write ile (ilk dal) ve bir outbox relay'i ile (ikinci dal).*
+
+Adım 1-3 sistem sınırı olmayan durumu gösterir. Dual-write dalı, ekiplerin çoğunun ilk yazdığı ve kaçınılması gereken varsayılan tasarımdır: veritabanı commit'i ile vector store yazmaları birbirinden bağımsızdır; silmeden sonra ve upsert'ten önce yaşanan bir timeout, dokümanı veritabanında mevcut, store'da ise yok ya da kısmen mevcut bırakır ve hiçbir şey bir onarım gerektiğini kaydetmez. Outbox dalı standart çözümdür: vector store'u güncelleme niyeti, doküman değişikliğiyle aynı transaction içinde bir satır olarak yazılır ve bir relay bunu sonradan yeniden denemelerle iletir; bu, [Outbox Deseni: Atomik DB Yazımı + Mesaj Yayımlama](https://gorkemsari.github.io/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/) sayfasında anlatılır. Veritabanından log tabanlı change data capture da outbox tablosu olmadan aynı sonucu verir; bkz. [Değişiklik Verisi Yakalama (CDC): Gerçek Zamanlı Senkronizasyon](https://gorkemsari.github.io/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/). İkisi de store'u veritabanıyla eninde sonunda tutarlı (eventually consistent) hale getirir; hiçbiri atomik yapmaz.
+
+### Dedicated Store'lar: Log'lar, Segment'ler ve Eninde Sonunda Görünürlük
+
+Dedicated vector veritabanları log yapılı (log-structured) bir tasarımda buluşur. Bir yazma bir log'a eklenir ve onaylanır, bellek içi ya da diskte küçük, değiştirilebilir bir yapıda tamponlanır ve daha sonra kendi index'ini taşıyan değiştirilemez segment'lere katlanır; arka planda çalışan birleştirmeler (merge) küçük segment'leri büyüklerle birleştirir. Tasarımlar, log'un ve segment'lerin nerede durduğunda ve katlamadan önce bir okumanın ne gördüğünde ayrışır.
+
+Pinecone bunu serverless index'leri için belgeler (Aralık 2026 itibarıyla). Data plane her yazmaya bir log sequence number (LSN) atar ve onu bir request log'a kaydeder; yazma bu noktada kalıcıdır ve onaylanır. Bir index builder yazmayı memtable adlı bellek içi bir yapıya koyar ve memtable'ları periyodik olarak object storage'daki slab adlı değiştirilemez dosyalara aktarır; küçük ve hafif index'lenmiş slab'ları ölçeğe uygun index'lemeye sahip daha büyük slab'larla birleştirir. Bir query router her query'yi ilgili slab'ları arayan executor'lara gönderir; slab'lar bellekte ya da yerel SSD'de cache'lenir, cache'te yoksa object storage'dan getirilir. Router memtable'ı da kontrol eder; böylece yeni yazmalar object storage'a ulaşmadan önce aranabilir olur. Okumalar ve yazmalar birbirinden bağımsız ölçeklenen ayrı yollardır ve her istek tek bir namespace'i hedefler.
+
+Milvus 2.6 aynı işlevleri servislere böler. Mimari dokümantasyonu durumsuz proxy'leri, tek bir aktif coordinator'ı, shard düzeyinde write-ahead logging'in sahibi olan ve yeni ("growing") veri üzerindeki query'lere hizmet eden streaming node'ları, mühürlenmiş (sealed) segment'leri object storage'dan yükleyip arayan query node'ları ve compaction ile index kurulumunu yürüten data node'ları tanımlar; write-ahead log Kafka, Pulsar ya da doğrudan object storage'a yazan bir tasarım olan Woodpecker olabilir, metadata'yı ise etcd tutar (Aralık 2026 itibarıyla). Aramaları bir tutarlılık düzeyi (consistency level) alır ve varsayılan Bounded Staleness'tir; dolayısıyla bir query Strong tutarlılık istemedikçe en yeni yazmaları kaçırabilir.
+
+Qdrant, her biri bir koleksiyonun shard'larını tutan node'lardan oluşan bir cluster olarak çalışır; her shard'da segment'ler, bir write-ahead log ve payload index'leri bulunur. Tutarlılık dokümantasyonu (Aralık 2026 itibarıyla) `write_consistency_factor` değerini varsayılan olarak 1 yapar; yani bir yazma tek bir replica onu uyguladığında onaylanır. Okuma `consistency` değeri varsayılan olarak 1 replica'dır; `majority`, `quorum` ve `all` seçenekleri vardır. Yazma `ordering` değeri varsayılan olarak `weak`'tir ve sıranın bozulmasına izin verir; `medium` ve `strong` yazmaları bir leader üzerinden serileştirir, bunun bedeli de leader çöktüğünde erişilebilirliğin kaybıdır. Dokümantasyon, tek bir noktaya yapılan eşzamanlı güncellemelerin tutarsız bir duruma yol açabileceğini açıkça söyler. Elasticsearch ve OpenSearch Lucene segment'lerine yazar, yazmaları bir refresh ile görünür kılar (Elasticsearch'te varsayılan olarak her saniye, son 30 saniyede aranmış index'lerde) ve her segment için bir HNSW graph'ı kurar, segment'ler birleştiğinde graph'ları yeniden kurar; OpenSearch'ün k-NN plugin'i varsayılan motor olarak Faiss'i kullanır ve nmslib motorunu 2.19 itibarıyla deprecated ilan etmiştir.
+
+```mermaid
+flowchart LR
+    DB["Source database commit"] --> OB["Outbox row or CDC event"]
+    OB --> RL["Relay with retries"]
+    RL --> EM["Embed and chunk, keyed by doc version"]
+    EM --> VS["Vector store: log, buffer, segments"]
+    VS --> VIS["Searchable after refresh or fold"]
+    REC["Nightly reconciliation"] -->|"compare doc versions and ids"| DB
+    REC -->|"compare doc versions and ids"| VS
+    REC -->|"repair orphans and gaps"| RL
+```
+*Türetilmiş bir görünüm olarak dedicated bir store. Görünürlük, kaynak commit'in gerisinde relay, embedding çağrısı ve store'un kendi katlama ya da refresh gecikmesi kadar kalır; reconciliation, akışın kaçırdığını yakalar.*
+
+Diyagram, dedicated bir store'un güncellik sınırının neden hiçbir ekibin tek başına sahip olmadığı aşamaların toplamı olduğunu gösterir: relay gecikmesi, embedding gecikmesi (sağlayıcı rate limit'leri dahil), store'un onayı ve store'un görünürlük gecikmesi. Türetilmiş bir görünümün her zaman ihtiyaç duyduğu reconciliation (uzlaştırma) kenarını da gösterir. Doküman sürümüyle anahtarlanmış idempotent yazmalarla en az bir kez (at-least-once) teslim eden bir akış yakınsar, ama yalnızca teslim ettiği olaylar için; relay çalışmazken silinen bir doküman ya da yanlış yapılandırılmış bir filtrenin düşürdüğü bir olay, ancak iki sistem arasında kimliklerin ve sürümlerin karşılaştırılmasıyla bulunabilecek bir yetim kayıt (orphan) ya da boşluk bırakır. Bu pipeline'ın gecikme bütçesi hesabı [Güncellik ve Artımlı Indexleme](/ai-systems-architecture/tr/retrieval/ingestion-indexing/incremental-indexing/) sayfasında adım adım çıkarılıyor.
+
+:::danger[Yetim vektörler silinmiş ve yetkisi kaldırılmış içeriği sunar]
+Vector store system of record'dan saptığında tehlikeli yön eksik bir chunk değil, hayatta kalan bir chunk'tır. Dokümanı silinmiş ya da ACL'i kaynakta daraltılmış ama store'da daraltılmamış bir chunk hâlâ retrieve edilebilir ve model tarafından hâlâ alıntılanır. Store'a yalnızca bir outbox ya da CDC akışı üzerinden yazın, request handler'lardan asla dual write yapmayın ve canlı bir kaynak sürümü olmayan store kayıtlarını sayan bir reconciliation işi çalıştırın. Silme hakkı ya da yetki nedeniyle silinmiş dokümanlar için sıfırdan farklı her sayıda alarm üretin.
+:::
+
+## Ölçek Sınırları ve Maliyet Modelleri
+
+Her ailenin bir duvarı, yani yük ya da veri eklemenin artık kademeli olmaktan çıktığı bir noktası ve şekli hangi iş yüklerine uygun olduğunu belirleyen bir maliyet modeli vardır. Duvarlar mimaridir; fiyatlar her ay değişir ve burada yalnızca tarihleriyle verilir.
+
+### Her Aile Duvarına Nerede Çarpar
+
+pgvector'ün duvarı tek node'dur. Tüm yazmalar tek bir primary'ye gider ve HNSW index'i, veritabanının hizmet ettiği diğer her şeyin çalışma kümesiyle birlikte o node'un belleğine sığmak zorundadır. Read replica'lar query throughput'u ekler, her biri index'in tam bir kopyasını tutar ve primary'nin gerisinde kalır; dolayısıyla bir replica'dan yapılan retrieval vektör durumunu o replica'nın replay konumu itibarıyla okur ve [Replikasyon Gecikme Sorunları: Kendi Yazılarını Okuma](https://gorkemsari.github.io/distributed-systems/tr/data-management/replication/replication-lag/) sayfasında anlatılan olağan sonuçlar ortaya çıkar. int8 ya da half-precision vektörlerle, birkaç yüz gigabayt belleği olan bir node on milyonlarca 1.024 boyutlu chunk'ı tutar; boyutlandırma hesabı [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasındadır. Bunun ötesinde PostgreSQL'i shard'lamak mümkündür ama bu, tanıdık bir veritabanını kendi operasyonel öğrenme eğrisi olan dağıtık bir sisteme dönüştürür ve onu seçmenin gerekçesinin büyük kısmını ortadan kaldırır.
+
+Dedicated cluster'lar duvarı sharding ile uzaklaştırır. Bir koleksiyon, kayıt kimliğinin hash'ine ya da bir tenant anahtarına göre node'lara bölünür; bir query her shard'a gönderilir, her shard kendi yerel ilk k sonucunu döndürür ve bir coordinator bunları birleştirir: [Hash Bölümleme: Düzgün Dağılım](https://gorkemsari.github.io/distributed-systems/tr/data-management/data-partitioning/hash-partitioning/) sayfasındaki scatter-gather deseni. Throughput ve kapasite node sayısıyla ölçeklenir, kuyruk gecikmesini (tail latency) ise en yavaş shard belirler; cache'i soğuk ya da uzun bir merge yürüten tek bir node her query'nin p99'unu yükseltir. Kimlik yerine tenant'a göre shard'lamak her query'yi tek bir shard'a gönderir ve dağıtmayı (fan-out) ortadan kaldırır; bedeli, tenant büyüklükleri mertebelerce farklı olduğunda ortaya çıkan dengesizliktir (skew).
+
+Arama motorları farklı bir duvara çarpar: yazma büyütmesi (write amplification). Bir Lucene merge'ü birleşen segment'in HNSW graph'ını yeniden kurduğu için, sürekli yüksek hacimli yazmalar, tam bir yeniden embedding ya da yüksek bir güncelleme oranı yalnızca yazılan değil birleştirilen vektörlerle de orantılı CPU harcar ve merge'ler aynı node'larda query'lerle yarışır. Lexical arama ile vector aramanın, [Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/) sayfasındaki lexical ayağın ihtiyaç duyduğu gibi tek bir motorda çalışması gerektiğinde en güçlü seçenektirler; vector iş yükü yazma ağırlıklı olduğunda ise en zayıf seçenek.
+
+Serverless ve object storage servislerinin müşterinin gördüğü bir kapasite duvarı yoktur; sınırları kotalara ve gecikmeye taşınır. Aralık 2025'ten beri genel kullanımda olan Amazon S3 Vectors, index başına 2 milyara kadar vektör, 1 ile 4.096 arası boyut, query başına 10.000'e kadar sonuç ve index başına saniyede en fazla 1.000 birleşik put ve delete isteği ile saniyede en fazla 2.500 vektör ekleme ya da silme limitleri belgeler; AWS seyrek query'lerin bir saniyenin altında, sık olanların ise yaklaşık 100 milisaniye ya da daha kısa sürede döndüğünü belirtir (Aralık 2026 itibarıyla). Yeniden indexleme için duvar bu yazma limitidir: saniyede 2.500 vektörle 100 milyon vektörlük bir index'i yeniden yazmak index başına en az 40.000 saniye, yaklaşık 11 saat sürer. Cache'te olmayan segment'leri object storage'dan getiren serverless tasarımların bir de soğuk başlangıç (cold start) duvarı vardır: yakın zamanda query almamış bir namespace ilk query'lerinde object storage gecikmesini ödeyebilir; bu da uzun kuyruktaki (long-tail) tenant'lar için önem taşır.
+
+### Her Maliyet Modelinin Şekli
+
+Provisioned store'lar, yani bir veritabanı instance'ı üzerindeki pgvector ya da ayrılmış node'lar üzerindeki dedicated bir cluster, trafikten bağımsız olarak saat başına sabit bir tutar artı storage maliyeti çıkarır. Kapasite bitene kadar query başına marjinal maliyetleri sıfıra yakındır, sonra bir basamak gelir: bir replica daha, bir shard daha, daha büyük bir instance. Maliyetlerine onları işleten insanlar da dahildir; bu kalem kolayca unutulur ve küçük bir ekip için genellikle en büyüğüdür. Tam karşılaştırma [Self-Hosted ve API: Toplam Sahip Olma Maliyeti](/ai-systems-architecture/tr/economics/understanding-cost/tco/) sayfasına, barındırma kararı ise akıl yürütmesi veri altyapısına da taşınan [Hosted API, Self-Hosted ve Hibrit Deployment](/ai-systems-architecture/tr/model-strategy/selection-and-deployment/hosted-vs-self-hosted/) sayfasına aittir.
+
+Kullanım bazlı fiyatlanan store'lar işlem başına ücret alır ve dikkatle okunması gereken kısım bir işlemin birimidir. Pinecone'un on-demand serverless fiyatlandırması (Aralık 2026 itibarıyla) bir query için namespace büyüklüğünün her 1 GB'ı başına 1 read unit, en az 0,25 read unit faturalar ve `top_k`, `include_metadata` ve `include_values` değerlerinin query maliyetini etkilemediğini belirtir; bir upsert isteğin her 1 KB'ı için 1 write unit, en az 5 write unit tutar; storage, kimlik artı metadata artı yoğun (dense) boyut başına 4 bayt olarak hesaplanan kayıt büyüklüğü üzerinden GB-ay başına faturalanır. Fiyat sayfası Standard planda read unit'leri bulut ve bölgeye göre milyon başına 16 ile 18 USD, write unit'leri milyon başına 4 ile 4,50 USD, storage'ı ise GB-ay başına 0,33 USD olarak listeler. Sürekli yüksek query oranları için Pinecone, node, shard ve replica başına sabit saatlik ücretle faturalanan dedicated read node'lar sunar; yazmalar ve storage yine kullanım bazlıdır. Dokümantasyonu bunları öngörülebilir query oranlarına sahip büyük tekil namespace'ler için, on-demand'i ise değişken trafik ve çok sayıda namespace için önerir.
+
+Sonuç şudur: büyük bir namespace'e yapılan query, küçük bir namespace'e yapılandan, kaç sonuç döndürdüğünden bağımsız olarak büyüklükleri oranında daha pahalıdır. Bu da namespace tasarımını yalnızca bir izolasyon kararı değil, bir maliyet kararı yapar.
+
+### Hesaplı Örnek: On Milyon Chunk, Üç Kurulum
+
+Örnek olarak, 1.024 boyutta embed edilmiş, chunk başına yaklaşık 1.000 bayt metadata ve 36 baytlık bir kimlik taşıyan 10 milyon chunk ve günün her saatinde ortalama saniyede 20 query, yani günde yaklaşık 1,73 milyon query varsayalım. Fiyatlar yukarıda Aralık 2026 itibarıyla listelenenlerdir; instance fiyatları varsayımdır ve öyle etiketlenmiştir.
+
+Pinecone on-demand'de kayıt büyüklüğü 36 artı 1.000 artı 1.024 çarpı 4 bayt, yani 5.132 bayttır; tek bir namespace yaklaşık 51,3 GB tutar. Her query 51,3 read unit'e mal olur. 30 günlük bir ayda bu, 1,73 milyon çarpı 30 çarpı 51,3, yaklaşık 2,66 milyar read unit, milyon başına 16 USD'den yaklaşık 42.600 USD artı yaklaşık 17 USD storage eder. Faturanın büyümesi için trafiğin büyümesi gerekmez: doküman eklemek query başına fiyatı yükseltir. Şimdi aynı corpus'un eşit büyüklükte 200 tenant'a ait olduğunu ve tenant izolasyonu zaten çoğu zaman gerektirdiği için her tenant'ın kendi namespace'i olduğunu varsayalım. Her namespace yaklaşık 0,26 GB'tır, her query yaklaşık 0,26 read unit'e mal olur ve ay yaklaşık 13,3 milyon read unit, yaklaşık 210 USD tutar. Aynı veri ve aynı trafik iki yüz kat daha ucuza gelir, çünkü her query tüm corpus için değil, aradığı namespace için faturalanır.
+
+pgvector'de embedding'leri boyut başına 2 bayt olan `halfvec` olarak, vektör başına yaklaşık 2 KB saklayın. HNSW index'i her vektörün kendi kopyasını ve M değeri 16 iken yaklaşık 128 baytlık layer-0 bağlantısını tutar, toplamda yaklaşık 22 GB eder; tablo da vektörleri, metni ve metadata'yı bir kez daha tutar. 128 GB RAM'li, her biri saat başına 1,20 USD olan memory-optimized instance'larda bir primary ve bir replica varsayalım (örnek amaçlı; güncel instance fiyatlarını kontrol edin). Ay 2 çarpı 730 çarpı 1,20, yaklaşık 1.750 USD tutar ve sistemin saniyede 1 ya da 50 query'ye hizmet etmesinden bağımsızdır, çünkü orta düzey bir `ef_search` ile tek bir HNSW query'si tek çekirdekte birkaç milisaniye sürer. Gizli maliyetler başka yerdedir: veritabanı yöneticileri, transaction iş yükünden alınan bellek ve yeniden embedding işi.
+
+```mermaid
+xychart-beta
+    title "Illustrative monthly cost, 51 GB single namespace vs fixed instances, k USD"
+    x-axis "Average queries per second" [1, 5, 10, 20, 50]
+    y-axis "Thousand USD per month" 0 --> 110
+    bar [2.1, 10.6, 21.3, 42.6, 106.4]
+    line [1.75, 1.75, 1.75, 1.75, 1.75]
+```
+*Sütunlar: tek bir 51,3 GB namespace için milyon read unit başına 16 USD'den (Aralık 2026 liste fiyatı) on-demand okuma maliyeti. Çizgi: saat başına 1,20 USD'den varsayılmış bir primary ve replica. Personel maliyeti hariç.*
+
+Grafik, saniyede bir query'nin altında bir kesişme noktası gösterir: bu tek büyük namespace'e karşı saniyede yaklaşık 0,8 sürekli query'de on-demand okuma maliyeti varsayılan sabit çifte eşit olur, bunun üzerinde fark doğrusal olarak açılır. Sağlayıcının dedicated read node'ları tam da bu rejim için vardır ve grafik "serverless pahalıdır" diye okunmamalıdır. 200 tenant namespace'iyle sütunlar 200 kat düşer ve gösterilen her oranda çizginin altında kalır; ortalaması saniyede 1 query olan ve uzun boşta kalma dönemleri içeren dalgalı bir iş yükü boşta geçen saatler için hiçbir şey ödemezken sabit çift gece de aynı maliyeti çıkarır. Faydalı sonuç yapısaldır: kullanım bazlı store'lar her query küçük bir namespace'i aradığında ya da trafik düşük ve dalgalı olduğunda ucuzdur, sürekli trafik tek bir büyük namespace'i aradığında pahalıdır.
+
+Yeniden indexlemenin her ailede bir maliyeti vardır. Pinecone'da her biri 5.132 bayt olan 10 milyon kaydı yeniden yazmak, upsert'ler istek başına 5 birimlik minimum baskın çıkmayacak şekilde gruplandığında yaklaşık 50 milyon write unit, milyon başına 4 USD'den yaklaşık 200 USD tutar. pgvector'de aynı yeniden yazma, tabloda yaklaşık 20 GB vektör verisinin, index'te 22 GB'ın daha yeniden yazılması ve her replica'nın yeniden oynatması gereken aynı mertebede bir write-ahead log hacmi demektir; parasal maliyet küçüktür, operasyonel maliyet ise bir bakım penceresi ya da dikkatle yavaşlatılmış (throttled) bir iştir. Böyle bir yeniden yazma sırasında embedding nesillerini karıştırmayı önleyen nesil geçişi prosedürü [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasındadır.
+
+:::tip[Namespace'leri ve partition'ları yalnızca izolasyon için değil, query için tasarlayın]
+Partition başına faturalayan ya da tarayan bir store'da, bir query'nin aradığı partition onun maliyet birimidir. Her query'nin zaten filtrelediği anahtara, tipik olarak tenant'a göre bölümleyin; böylece her query yalnızca görebileceği veriyi arar. Aynı tasarım provisioned store'lara da yarar: Qdrant ya da Weaviate'te tenant başına bir partition ya da HNSW graph'ı veya PostgreSQL'de partition başına index'li bölümlenmiş bir tablo, filtreli query'leri [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında anlatılan düşük seçicilik rejiminin dışında tutar.
+:::
+
+## Aileleri Karşılaştırmak ve Yapılandırmak
+
+Tablo, aileleri aralarında farklılaşan özellikler üzerinden karşılaştırır. Index kalitesi bilerek dışarıda bırakılmıştır, çünkü aileler arasında aynı store'un farklı yapılandırmaları arasında olduğundan daha az farklılaşır.
+
+| Aile | Kaynak veriyle tutarlılık | Ölçekleme modeli | Maliyet modeli | Operasyon yüzeyi | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| pgvector ve Postgres uyumlu extension'lar | Dokümanlar ve ACL'lerle aynı transaction; replica'lar geride kalır | Dikey, artı read replica'lar; sharding ayrı bir projedir | Sabit instance'lar | Mevcut veritabanı ekibi, yönetilecek vacuum ve index kurulumları | Dokümanlar zaten Postgres'te, corpus sıkıştırılmış halde tek node'a sığıyor, transaction bağlantısı ya da row-level security isteniyor |
+| Vector alanlı arama motoru | Türetilmiş görünüm; refresh'te görünür | Yatay shard'lar; merge'ler graph'ları yeniden kurar | Sabit node'lar ya da managed servis | Cluster, mapping'ler, merge ve refresh ayarı | Lexical ve vector arama tek motorda, mevcut Elasticsearch ya da OpenSearch altyapısı, orta düzey yazma oranları |
+| Dedicated vector veritabanı cluster'ı | Türetilmiş görünüm; istek başına ya da sınırlı tutarlılık | Yatay shard'lar ve replica'lar, tenant farkında bölümleme | Sabit node'lar ya da node başına managed | İşletilecek yeni bir sistem ya da entegre edilecek managed bir servis | Tek node'u aşan corpus, çok sayıda tenant, quantization ve disk üzeri index özellikleri, vector ağırlıklı yazma yükü |
+| Serverless ya da object storage servisi | Türetilmiş görünüm; eninde sonunda ya da log sırasıyla görünür | Sağlayıcı yönetimli; kapasite yerine kotalar | İşlem ve GB başına, namespace büyüklüğüne ya da isteğe göre fiyatlanır | Asgari; doğrulanacak kotalar, soğuk başlangıçlar ve veri yerleşimi | Dalgalı ya da düşük trafik, çok sayıda küçük namespace, gecikmeye toleranslı büyük arşiv koleksiyonları, cluster işletecek ekip yok |
+
+Production'da davranışı değiştiren parametreler store'a özgüdür ve ekiplerin çoğu varsayılanları hiç değiştirmez. pgvector: `hnsw.ef_search` (varsayılan 40) tarama başına adayları sınırlar; `hnsw.iterative_scan` ile birlikte `hnsw.max_scan_tuples` (varsayılan 20.000) ve `hnsw.scan_mem_multiplier` (varsayılan 1, `work_mem`'in katı olarak) filtreli bir taramanın ne kadar devam edeceğini belirler; `maintenance_work_mem` ve `max_parallel_maintenance_workers` (varsayılan 2) kurulum hızını belirler. Qdrant: `write_consistency_factor` (varsayılan 1), okuma `consistency` (varsayılan 1) ve yazma `ordering` (varsayılan `weak`) yukarıda anlatılan replica garantilerini belirler. Milvus: istek başına tutarlılık düzeyi (varsayılan Bounded Staleness) yazdıktan sonra okuma davranışına karar verir. Elasticsearch: `refresh_interval` görünürlüğe ve merge politikasıyla birlikte graph'ları yeniden kurmaya harcanan CPU'ya karar verir. Pinecone: namespace düzeni okuma maliyetine, on-demand ile dedicated read node'lar arasındaki seçim de maliyetin trafiği mi zamanı mı izleyeceğine karar verir.
+
+### Bir Store'u Seçmeden Önce ve Sonra Ölçmek
+
+Yayınlanmış vector veritabanı benchmark'ları statik, filtresiz, tek tenant'lı aramayı sabit recall'da, genellikle açık veri setleri üzerinde ve çoğu zaman bir vendor tarafından ölçer. Bu koşullar adayları birbirinden ayırma ihtimali en düşük koşullardır. Örneğin Timescale'in pgvectorscale README'si, 768 boyutlu 50 milyon embedding üzerinde %99 recall'da Pinecone'un s1 pod index'ine göre 28 kat daha düşük p95 gecikme ve 16 kat daha yüksek throughput bildirir ve sayfada bir tarih vermez; doğruluğu ne olursa olsun, her birinin tek bir yapılandırmasını karşılaştırır ve filtreli, çok tenant'lı, yazma ağırlıklı trafik hakkında pek az şey söyler.
+
+Faydalı bir değerlendirme sistemin kendi iş yükünü yeniden oynatır. Gerçek filtreleri ve tenant kimlikleriyle birlikte production query'lerinden bir örneklem alın ve her aday store için, kesin aramaya göre eşit recall'da şunları ölçün: beklenen yazma oranında eşzamanlı ingestion altında p50 ve p99 gecikme; filtre seçicilik bandı başına retrieval derinliğindeki recall; bir işaret (marker) kaydı yazıp bir query onu döndürene kadar yoklayarak ölçülen yazmadan görünürlüğe gecikme; tam corpus büyüklüğünde index'i yeniden kurma ve yedekten geri yükleme süresi; boşta kalma dönemleri dahil beklenen trafik şeklinde milyon query başına maliyet. Benimsendikten sonra aynı ölçümler regresyon süiti haline gelir: yazmadan görünürlüğe gecikmede, ingestion sırasındaki p99'da ya da reconciliation işinin yetim kayıt sayısında bir artış, bir store sorununun kullanıcılar daha zayıf yanıtlardan şikâyet etmeden önce görünür hale gelme biçimidir.
+
+:::note[Geri yükleme süresi sözleşmenin parçasıdır]
+Kaynak corpus'tan yeniden kurulabilen bir vector store çoğu zaman gözden çıkarılabilir kabul edilir ve yedekleri hiç test edilmez. Yeniden kurmak, yeniden chunk'lamak ve yeniden embed etmek demektir; on milyonlarca chunk için bu saatlerden günlere uzanır ve embedding kotası tüketir. Hem store'un kendi yedeğinden geri yükleme süresini hem tam yeniden kurulum süresini ölçün ve recovery time objective'in hangisine dayandığına karar verin.
+:::
+
+## Hata Modları ve Operasyon
+
+Vector store hataları nadiren kesinti şeklindedir. Store ile kaynak arasındaki sapma, diğer iş yükleriyle çekişme ve trafikle değil veriyle büyüyen maliyet ya da gecikmedir; daha zayıf yanıtlar, sızan içerik ya da bir fatura olarak yüzeye çıkarlar.
+
+```mermaid
+timeline
+    title Illustrative incident: re-embedding on a shared PostgreSQL primary
+    Day 1 2200 : Job starts updating 10M chunk embeddings in place
+               : WAL volume rises to several times normal
+    Day 1 2340 : Replica replay lag passes 20 minutes
+               : Retrieval on replicas mixes old and new generations
+    Day 2 0700 : Morning OLTP traffic meets vacuum of dead tuples
+               : Checkout p99 doubles, buffer cache hit ratio drops
+    Day 2 0815 : Job paused, retrieval pinned to primary
+    Day 2 1400 : New column backfilled in throttled batches, index built concurrently
+               : Generation switched in one transaction
+```
+*Örnek amaçlı bir zaman çizelgesi. Yerinde güncelleme, bir embedding değişikliğini işletme veritabanı için bir yük olayına, retrieval için de bir tutarlılık olayına dönüştürdü.*
+
+Zaman çizelgesi, vektörleri paylaşılan bir veritabanının içine koymanın üç etkisini bir araya getirir. Embedding sütununu yerinde güncellemek 10 milyon satırı ve index kayıtlarını yeniden yazdı; write-ahead log bir gecede onlarca gigabayt taşıdı ve replica'lar geride kaldı. Ardından replica'lardan sunulan retrieval, yeni modelle embed edilmiş query'leri kısmen yeniden embed edilmiş bir index'e karşı yanıtladı; farklı modellerin vektörleri karşılaştırılabilir olmadığı için bu, hata üretmeden alakayı düşürür. Sabahleyin 10 milyon ölü tuple'ı geri kazanan vacuum ve çalışma kümesi büyümüş bir index, bellek ve I/O için transaction trafiğiyle yarıştı. Kurtarma nesil desenidir: yeni bir sütun ekleyin, onu yavaşlatılmış gruplar halinde doldurun (backfill), index'ini concurrent olarak kurun ve query'leri tek adımda ona geçirin; eski sütunu geçiş doğrulanana kadar tutun.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Store'un kaynaktan sapması | Dual write'lar, relay kesintisi, düşen CDC olayları | Eksik chunk'lar ya da hâlâ retrieve edilen silinmiş ve yetkisi kaldırılmış içerik | Nedene göre reconciliation yetim ve boşluk sayıları | Yalnızca outbox ya da CDC; doküman sürümüyle idempotent değiştirme; reconciliation'dan onarım |
+| Yazdıktan sonra okumada kaçırma | Eninde sonunda ya da sınırlı görünürlük, refresh aralığı, replica gecikmesi | Pipeline bir yazmayı doğrularken eski durumu görür; kullanıcı yeni yüklediği dosyayı bulamaz | Marker kayıtlarla yazmadan görünürlüğe gecikme | Sürüm farkında doğrulama; sunulan yerde istek başına daha güçlü tutarlılık; doğrulama için primary'den okuma |
+| İş yükü çekişmesi | Paylaşılan bir veritabanında vector query'leri, kurulumlar ya da yeniden embedding | Transaction p99'u ile vector p99'u birlikte yükselir | Buffer cache isabet oranı, I/O bekleme, iş yükü başına gecikme | Retrieval için ayrı instance ya da replica; yavaşlatılmış backfill'ler; yoğun saat dışında kurulumlar |
+| Değişim sonrası şişme (bloat) | MVCC ya da işaretli silme index'lerinde yüksek güncelleme veya silme oranı | Index büyüklüğünde ve gecikmede yavaş artış | Ölü tuple oranı, segment başına silinmiş oranı | Vacuum ya da compaction takvimi; concurrent reindex; nesil yeniden kurulumu |
+| Kurulumda bellek taşması | HNSW kurulumu `maintenance_work_mem`'i ya da node belleğini aşar | Kurulumlar kat kat uzun sürer ya da sunucunun belleği tükenir | Kurulum sırasındaki uyarılar, kurulum sırasında bellek | Kurulum belleğini index'e göre boyutlandırma; ayrı bir node'da kurulum; kurmadan önce quantize etme |
+| Corpus ile büyüyen maliyet | Namespace büyüklüğüne bağlı query başı fiyat | Trafik artmadan fatura yükselir | Query başına read unit, namespace büyüklüğü eğilimi | Namespace'leri tenant'a göre bölmek; sürekli trafik için dedicated okuma kapasitesi |
+| Shard kuyruk gecikmesi | Scatter-gather'da yavaş ya da soğuk tek bir shard | p50 sabitken p99 yükselir | Shard başına gecikme, cache kaçırmaları, merge'ler | Hedged okumalı replica'lar; tenant farkında yönlendirme; ölçeklemeden sonra ısınma |
+| Soğuk namespace | Object storage destekli segment'lerin cache'ten atılması | Nadiren kullanılan bir tenant'ın ilk query'leri yavaştır | Son query'den bu yana geçen süreye göre gecikme | Uzun kuyruktaki tenant'lar için kabullenmek ya da kritik namespace'leri sıcak tutmak |
+
+İki operasyon pratiği tablonun büyük kısmını karşılar. Birincisi, dedicated bir store'u ilk günden bir reconciliation işiyle türetilmiş bir görünüm olarak ele almaktır: her doküman için kaynağın güncel sürümünü store'da bulunan sürümlerle karşılaştırın ve iki yönü de onarın. İkincisi, PostgreSQL üzerinde çalışsa bile retrieval'a kendi kaynaklarını vermektir: vector query'leri ve index kurulumları için ayrı bir instance ya da replica, dokümanlar aynı veritabanı cluster'ındaysa yazmalardaki transaction bağlantısını korurken zaman çizelgesindeki çekişmeyi ortadan kaldırır.
+
+:::caution[Ayrı bir Postgres instance'ı transaction'ı kaybettirir]
+Yükü izole etmek için pgvector'ü kendi veritabanı instance'ına taşımak çoğu zaman doğru karardır; ama bu durumda chunk'lar artık başka yerde saklanan dokümanlarla aynı transaction içinde değildir ve store, herhangi bir dedicated veritabanı gibi türetilmiş bir görünüm haline gelir. Bu durumda outbox ve reconciliation tasarımını koruyun. Transaction avantajı yalnızca dokümanlar, ACL'ler ve chunk'lar tek bir veritabanını paylaştığında geçerlidir.
+:::
+
+Güvenlik yüzeyi aileye bağlıdır. Embedding'ler anonimleştirilmiş veri değildir: [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasında tartışıldığı gibi kaynak metnin büyük kısmını geri elde etmek için tersine çevrilebilirler; dolayısıyla store'un corpus ile aynı şifreleme, erişim kontrolü, veri yerleşimi ve saklama kurallarına ihtiyacı vardır. Managed bir store bu veriyi başka bir işleyiciye (processor) emanet eder; bu da bir veri yerleşimi ve sözleşme incelemesi ile bir silme yolu gerektirir. Log yapılı ve işaretli silme kullanan motorlarda silmeler ancak compaction, merge ya da vacuum'dan sonra fizikseldir; yedekler ve snapshot'lar silinmiş vektörleri süreleri dolana kadar tutar ve [AI Veri Depolarında Saklama ve Silme Hakkı](/ai-systems-architecture/tr/data-governance/data-lifecycle/retention-erasure/) sayfası silme prosedürünün bunu hesaba katmasını şart koşar. Dedicated store'lara çoğu zaman tüm doküman düzeyi yetkilendirmeyi atlayan tek bir API anahtarıyla erişilebilir; bu anahtar bir secrets manager'da, servis başına kapsamlandırılmış olarak durmalı ve asla bir istemciye konmamalıdır.
+
+## Store Seçimi: Koşullar ve Olumsuz Durumlar
+
+"Postgres kullanın yeter" görüşü, retrieval corpus'larının çoğunun tek bir veritabanı node'una sığacak kadar küçük olduğunu, transaction bağlantısının ve row-level security'nin bütün hata sınıflarını ortadan kaldırdığını ve ikinci bir veritabanının, ilkinin zaten sahip olduğu bir yetenek için operasyon yüzeyini ikiye katladığını savunur. Dedicated veritabanı görüşü ise vector iş yüklerinin transaction iş yüklerinden farklı kaynak profilleri olduğunu, sharding, quantization, disk üzeri index'ler ve tenant farkında bölümlemenin dedicated motorlarda olgun, bir extension'da ise olgunlaşmamış ya da hiç olmadığını ve iş yükü etrafında kurulmuş bir veritabanının MVCC ve vacuum ile mücadele etmekten kurtardığını savunur. İkisi de kendi rejimi konusunda haklıdır ve karar, sistemin önümüzdeki iki üç yıl boyunca hangi rejimde olacağıdır. Benim görüşüm system of record'dan başlamaktır: dokümanlar ve yetkiler zaten PostgreSQL'deyse ve corpus sıkıştırılmış halde tek bir node'a sığıyorsa varsayılan pgvector'dür; dedicated bir store'a geçiş bir benchmark'a göre değil, ölçülmüş bir duvara ulaşıldığında yapılır.
+
+pgvector'ü ya da managed bir PostgreSQL servisinde Postgres uyumlu bir extension'ı şu durumda kullanın: dokümanlar ve ACL'ler PostgreSQL'de, corpus iki üç yıllık büyüklüğünde int8 ya da half-precision vektörlerle tek bir node'un belleğine sığıyor, yazmaların dokümanlarla transaction düzeyinde tutarlı olması gerekiyor ve PostgreSQL'i zaten işleten bir ekip var. Çekişmeyi ölçmeden gecikmeye duyarlı transaction trafiğine hizmet eden aynı primary üzerinde, sharding gerektirecek corpus'lar için ya da vacuum maliyeti ölçülmemiş çok yüksek güncelleme oranlı iş yükleri için kullanmayın.
+
+Lexical ve vector retrieval'ın ortak filtreler ve tek bir alaka pipeline'ı ile tek bir motorda çalışması gerektiğinde, özellikle de mevcut bir Elasticsearch ya da OpenSearch altyapısı varsa vector alanlı bir arama motoru kullanın. Segment merge'lerinin graph'ları sürekli yeniden kuracağı yazma ağırlıklı vector iş yükleri için kullanmayın.
+
+Corpus tek bir node'u aştığında, çok sayıda tenant'ın tenant başına partition'a ya da graph'a ihtiyacı olduğunda, bütçeye sığmak için rescoring'li quantization ya da disk üzeri index'ler gerektiğinde veya vector yazmaları transaction veritabanını rahatsız edecekse dedicated bir vector veritabanı cluster'ı kullanın. Mevcut veritabanının içinde kesin bir taramanın milisaniyeler içinde yanıt verdiği birkaç yüz bin vektör için benimsemeyin ve türetilmiş bir görünümün gerektirdiği outbox, idempotent değiştirme ve reconciliation tasarımı olmadan benimsemeyin.
+
+Trafik düşük ya da dalgalı olduğunda, veri doğal olarak çok sayıda küçük namespace'e bölündüğünde, koleksiyonlar büyük ve nadiren sorgulandığında ya da bir cluster işletebilecek ekip olmadığında serverless ya da object storage servisi kullanın. Query başı maliyeti modellemeden tek bir büyük namespace'e karşı sürekli trafik için on-demand fiyatlandırma kullanmayın; soğuk başlangıçları ölçmeden tutarlı biçimde onlarca milisaniyelik gecikme isteyen etkileşimli yollarda object storage servisleri kullanmayın; sunulan bölgeler için veri yerleşimi, şifreleme ve silme gereksinimleri doğrulanmadan hiçbir managed store'u kullanmayın.
+
+Her ailede çıkış kapısını açık tutun: kaynak metni, chunk sınırlarını, model kimliğini ve embedding neslini system of record'da ya da ingestion pipeline'ının artifact deposunda saklayın; böylece başka bir store'a geçmek, sahipli formatların taşınması değil bir yeniden indexleme olur. Daha geniş taşınabilirlik kararı [Vendor Lock-in ve Abstraction Katmanı](/ai-systems-architecture/tr/model-strategy/lifecycle-and-adaptation/vendor-lock-in/) sayfasında ele alınıyor.
+
+## İleri Okuma
+
+- James Jie Pan, Jianguo Wang, and Guoliang Li, *Survey of Vector Database Management Systems*, The VLDB Journal, 2024.
+- Jianguo Wang et al., *Milvus: A Purpose-Built Vector Data Management System*, Proceedings of ACM SIGMOD, 2021.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017 (türetilmiş veri ve stream processing bölümleri).
+- pgvector, *README* (indexing, filtering, iterative index scans, scaling), pgvector documentation, version 0.8.x.
+- Pinecone, *Architecture* and *Understanding cost*, Pinecone documentation.
+- Qdrant, *Distributed Deployment* and *Consistency Guarantees*, Qdrant documentation.
