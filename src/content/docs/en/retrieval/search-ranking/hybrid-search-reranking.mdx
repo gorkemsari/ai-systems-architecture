@@ -1,3 +1,287 @@
 ---
 title: Hybrid Search and Reranking
+description: How BM25 and dense retrieval fail differently, how RRF and score fusion merge their lists, and how cross-encoder reranking depth trades recall for latency.
+lastUpdated: 2026-12-30
 ---
+
+Hybrid search runs two retrievers over the same corpus for every query, a lexical one that matches the query's terms and a dense one that matches its embedding, and merges their ranked lists into one candidate set. Reranking is a second stage that rescores a bounded number of those candidates with a model that reads the query and each candidate together, and keeps the best few for the context window. The two are usually deployed together, and they solve different problems: hybrid search raises recall, the chance that the evidence is among the candidates at all, and reranking raises precision at the cut-off, the chance that the evidence survives into the handful of chunks the generator actually reads.
+
+The problem they solve is that each single retriever has a characteristic blind spot, and each blind spot is common in enterprise questions. A dense retriever places "how do I close my card" near "card cancellation procedure" and handles paraphrase well, but it routinely fails on the tokens that carry the meaning in operational questions: error codes, product identifiers, regulation article numbers, internal acronyms, and names it saw rarely or never during training. A lexical retriever finds `E-4417` exactly and fails on every question phrased in different words from the document. The first-stage ranking of either retriever is also coarse: both score the query and the document independently, so neither can tell that a passage mentioning the right product answers a different question about it.
+
+The core trade-off runs along three axes. Every additional retriever adds recall and adds an index to keep consistent, an extra query to pay for, and a fusion step whose scores are not comparable across legs. Every candidate sent to the reranker raises the ceiling on precision and adds a model forward pass on the request's critical path, so the reranking depth is a direct exchange of latency and money for recall at the cut-off. And every layer that reorders results makes failures harder to attribute: when a correct chunk disappears, the cause can be either leg, the fusion arithmetic, the reranker, or the cut-off, and only a pipeline instrumented per stage can say which.
+
+## Why One Retriever Leaves Recall on the Table
+
+The two legs fail on different questions because they represent text differently. A dense retriever compresses each chunk into one vector produced by an embedding model, as described in [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/), and finds the chunks whose vectors are nearest to the query's vector through an approximate index, as described in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/). Similar meaning produces nearby vectors, which is why paraphrase works. A string the model has no stable representation for, such as a ticket number or a ten-character product code, contributes little to the vector, so two chunks that differ only in that string land almost on top of each other, and the one with the right code is not reliably ranked first.
+
+A lexical retriever keeps an inverted index: for each term, the list of chunks containing it and how often. BM25 (Best Match 25, from the probabilistic relevance framework of Robertson and colleagues) scores a chunk as a sum over the query's terms of three factors. The inverse document frequency (IDF) rewards rare terms, so a match on `E-4417`, which appears in twelve chunks, is worth far more than a match on "error", which appears in two hundred thousand. The term frequency is saturated by a parameter `k1`, so the fifth occurrence of a term adds much less than the first, and stuffing a chunk with a term has a bounded effect. The length normalization, controlled by a parameter `b`, discounts long chunks that match terms simply by containing many words. Elasticsearch uses BM25 as its default similarity with `k1` of 1.2 and `b` of 0.75 (per its similarity documentation as of December 2026), the Lucene defaults that most engines share.
+
+```mermaid
+flowchart LR
+    Q["User query"] --> AN["Analyzer: tokenize, lowercase, stem"]
+    Q --> EM["Embedding model, query mode"]
+    AN --> BM["BM25 over inverted index, top 100"]
+    EM --> ANN["ANN over vector index, top 100"]
+    F["Shared filter: tenant, ACL, metadata"] --> BM
+    F --> ANN
+    BM --> FU["Fusion: RRF or normalized score blend"]
+    ANN --> FU
+    FU --> RR["Reranker: top 50 fused candidates"]
+    RR --> CUT["Cut-off: final k or score floor"]
+    CUT --> CTX["Context assembly"]
+```
+*The hybrid retrieval path. Both legs run in parallel under the same filter, fusion merges two ranked lists into one, and the reranker reads only a fixed-size prefix of the fused list.*
+
+Three properties of this path matter more than any parameter. First, the legs are independent until fusion, so each can be measured alone, and a regression in one leg can hide behind the other; the embedding page's observation that the lexical leg masks a degraded dense leg during a model migration is a special case of this. Second, the filter is applied in both legs; a filter that exists only in the dense leg turns the lexical leg into a path around the authorization model, a failure discussed below. Third, the reranker sees only the prefix of the fused list it is given. Fusion therefore decides the reranker's recall, and the reranker decides the final precision; neither can repair what the other lost.
+
+The lexical leg's quality is decided before BM25 runs, by the analyzer that turns text into terms. The analyzer must be identical at index and query time, and it encodes language decisions that embeddings make implicitly. For Turkish, a language that builds words by appending suffixes, an analyzer without stemming indexes "kredisinin", "krediye", and "krediler" as three unrelated terms, so a query for "kredi" misses all three; the generic lowercase step also maps the dotted capital "İ" incorrectly unless a Turkish-specific lowercasing is configured, which Elasticsearch's built-in Turkish analyzer provides. Identifiers need the opposite treatment: a standard tokenizer splits `E-4417` into `E` and `4417`, which matches unrelated chunks containing the number, so identifier fields are often indexed a second time with a keyword or pattern analyzer that keeps them whole. Getting this wrong produces no error, only a lexical leg that misses exactly the queries it exists for.
+
+The evidence that the two failure profiles are complementary is consistent, though its magnitude depends on the corpus. The BEIR benchmark (Thakur and colleagues, NeurIPS Datasets and Benchmarks, 2021) showed that BM25 remained a strong zero-shot baseline across eighteen heterogeneous retrieval datasets and that several dense retrievers trained on one domain fell below it on others. Anthropic's Contextual Retrieval report (September 2024) measured the top-20 retrieval failure rate on its evaluation sets at 5.7% for embeddings alone, 2.9% when contextualized embeddings were combined with a contextualized BM25 index, and 1.9% when a reranker was added over the top 150 candidates; those are the authors' own measurements on their datasets, and they show the direction more reliably than the size of the effect on any other corpus.
+
+A third representation sits between the two. Learned sparse retrieval, of which SPLADE (Formal and colleagues, SIGIR 2021) is the best-known form, uses a language model to produce a weighted bag of vocabulary terms for each chunk, including terms the chunk does not contain but that are related to it, and serves them from an inverted index. It recovers some paraphrase while keeping exact-term behavior, at the cost of a model in the indexing path and an index that grows with the expansion terms. It replaces neither BM25 for identifiers nor dense retrieval for cross-lingual queries, and it is a third leg to fuse rather than a reason to skip fusion.
+
+## Fusing Two Ranked Lists
+
+Fusion has to merge two lists whose scores mean different things. A BM25 score is unbounded, grows with the number and rarity of query terms, and is not comparable between two queries, let alone with a cosine similarity. A cosine similarity from a modern embedding model is bounded, but in practice the top candidates of a query often fall within a few hundredths of each other. Adding the raw numbers lets BM25 dominate every query with rare terms and lets the dense leg dominate the rest, which is a random weighting, not a design.
+
+### Reciprocal Rank Fusion: Rank Instead of Score
+
+Reciprocal rank fusion (RRF; Cormack, Clarke, and Büttcher, SIGIR 2009) discards scores and uses only positions. Each document receives, from each list it appears in, `1 / (k + rank)`, and the contributions are summed. The constant `k` flattens the curve: with `k` of 60, the value used in the original paper and the default in Elasticsearch, OpenSearch, Weaviate's ranked fusion, and Azure AI Search, rank 1 earns 0.0164 and rank 10 earns 0.0143, so a document ranked moderately well by both legs outscores a document ranked first by one leg and absent from the other. RRF needs no training data and no normalization, and it cannot be dominated by one leg's score scale, which is why it became the default.
+
+The consensus bonus is also RRF's characteristic failure. Assume, for illustration, the query "error E-4417 on loan prepayment fee" and the two lists below. Chunk A is the runbook entry for error E-4417; BM25 ranks it first because of the rare code, and the dense leg does not return it in its top five, because its embedding is dominated by generic error-handling language. Chunks B, D, and E are general pages about prepayment fees that both legs rank moderately.
+
+| Chunk | BM25 rank | Dense rank | RRF, k = 60 | RRF, k = 2, zero-based ranks |
+|---|---|---|---|---|
+| A (E-4417 runbook, gold) | 1 | absent | 0.0164 | 0.500 |
+| B (prepayment fee overview) | 3 | 2 | 0.0320 | 0.583 |
+| C (dense-only, generic errors) | absent | 1 | 0.0164 | 0.500 |
+| D (fee schedule) | 2 | 5 | 0.0315 | 0.500 |
+| E (fee FAQ) | 4 | 3 | 0.0315 | 0.450 |
+
+With `k` of 60, the fused order is B, D, E, and then A tied with C: the one chunk that answers the question falls to fourth place because only one leg found it. If the pipeline keeps the top three without a reranker, the answer is lost to fusion, not to retrieval. Lowering `k` makes the curve steeper and restores the weight of a first place: Qdrant's RRF, which counts ranks from zero with a default `k` of 2 (per its hybrid query documentation as of December 2026), scores A at 0.5 and puts it in a three-way tie for second. Neither setting is correct in general; `k` sets how much one leg's confident first place counts against agreement, and Bruch, Gai, and Ingber (*An Analysis of Fusion Functions for Hybrid Retrieval*, ACM Transactions on Information Systems, 2023) found RRF more sensitive to its parameters than earlier work assumed. Two further properties follow from the formula. The fused list depends on how deep each leg was read, because a document at rank 120 in a leg read to depth 100 contributes nothing; and the fused scores carry no information about absolute relevance, so a threshold on them means nothing.
+
+### Score Blending: Normalize, Then Weight
+
+The alternative keeps scores, maps each leg's scores to a common range, and combines them with a weight: `fused = alpha * dense_norm + (1 - alpha) * lexical_norm`, a convex combination. The normalization is where the design lives. Min-max normalization maps the best score in the returned list to 1 and the worst to 0. In the example, the BM25 scores 18.2, 11.0, 9.5, 7.1, and 6.0 become 1.0, 0.41, 0.29, 0.09, and 0; the dense cosines 0.83, 0.82, 0.81, 0.80, and 0.79 become 1.0, 0.75, 0.5, 0.25, and 0. With `alpha` of 0.5, B scores 0.52 and A and C 0.50 each, so the gold chunk recovers to a tie for second place. The example also shows the hazard: five cosines within 0.04 of each other, a spread the embedding model does not resolve meaningfully, were stretched over the full range from 0 to 1, so the noise in the dense leg was given the same influence as BM25's genuine separation. A list with a single result normalizes to a degenerate value, and a list of uniformly poor matches normalizes its best poor match to 1.
+
+Distribution-based normalization reduces this distortion. Qdrant's DBSF (distribution-based score fusion) maps each leg's scores using the mean and three standard deviations of that leg's returned set, and OpenSearch's normalization processor offers min-max, L2, and z-score normalization combined by an arithmetic, geometric, or harmonic mean with optional per-query weights (per their documentation as of December 2026). Bruch and colleagues found that a convex combination tuned on a small set of labeled queries outperformed RRF both in-domain and out-of-domain, and that the choice of normalization mattered little once the weight was learned. The condition is the important part: the weight has to be tuned on the corpus's own labeled queries, and re-tuned when either leg changes, because a new embedding model changes the dense score distribution that the weight was fitted to.
+
+The practical position, argued from those results, is to start with RRF, because it is robust without labels, and to move to a tuned convex combination once a golden set of a few hundred labeled queries exists and the gain is measured on it. Both positions have defenders; the disagreement is about whether a team will keep the weight tuned, not about the arithmetic.
+
+### How Engines Implement Hybrid Search
+
+The engines differ in where fusion happens, which normalization they default to, and how deep they read each leg, and the defaults change the results.
+
+| System (as of December 2026) | Fusion mechanisms | Notable defaults and limits | When to prefer |
+|---|---|---|---|
+| Elasticsearch | `rrf` retriever wrapping lexical and `knn` retrievers; per-retriever weights | `rank_constant` 60, `rank_window_size` 10, so the window must be raised for reranking depth | Existing Elasticsearch estate; lexical analyzers and vectors in one engine |
+| OpenSearch | `hybrid` query with normalization processor (since 2.10); RRF via score-ranker processor (since 2.19) | Normalization default min-max with arithmetic mean; RRF `rank_constant` 60 | Need for tunable score blending with explicit weights |
+| Weaviate | `hybrid` query with `alpha`; `relativeScoreFusion` or `rankedFusion` | `alpha` 0.75 toward vector; relative score fusion default since 1.24; ranked fusion constant 60 | One API call for both legs, with a single weight to tune |
+| Qdrant | Query API `prefetch` per leg, then `rrf` or `dbsf`; multi-vector rescoring | RRF `k` 2 with zero-based ranks, configurable since 1.16; weighted RRF since 1.17 | Dense, sparse, and late-interaction vectors fused and rescored server-side |
+| Azure AI Search | RRF over text and vector queries; optional semantic ranker | RRF `k` 60; text leg returns 50 by default, `maxTextRecallSize` up to 1,000; vector weight multiplier | Managed service where the reranker is part of the query |
+| PostgreSQL | Fusion written in SQL over two subqueries | Built-in `ts_rank` is not BM25: it has no IDF; BM25 needs an extension such as ParadeDB `pg_search` or Tiger Data `pg_textsearch` | Corpus already in Postgres with pgvector; fusion owned by the application |
+
+Two rows hide a trap each. Elasticsearch's default window of 10 means that, unless it is raised, the fused list holds at most the top 10 of each leg and a reranker configured for 50 candidates receives far fewer distinct ones. PostgreSQL's native full-text ranking weights term frequency without corpus-wide rarity, so a rare identifier is not boosted the way BM25 would boost it; teams that compare "pgvector plus full-text" with a search engine's hybrid search often compare two different lexical scorers without knowing it. The store-level trade-offs that decide between these families are in [Choosing a Vector Store](/ai-systems-architecture/en/retrieval/search-ranking/vector-stores/).
+
+:::danger[Both legs must enforce the same filter]
+Tenant and permission filters are often added to the vector query first, because that is where the retrieval code was written, and the lexical query is added later by another team or another code path. A chunk the user may not read then reaches the candidate list through BM25, survives fusion, and can be ranked first by the reranker. Apply one filter object to both legs from a single function, and test it with a query whose only lexical match is a document the test user is not entitled to. The authorization model itself is in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/).
+:::
+
+## Reranking: Reading the Query and the Candidate Together
+
+Both first-stage retrievers score the query and the chunk independently: the dense leg compares two vectors computed separately, and BM25 sums per-term statistics. This separation is what makes them fast, because the chunk side is computed once at indexing time, and it is also what limits them, because nothing in either score models how the query's words relate to the chunk's words. A reranker removes the separation. It is applied after retrieval to a bounded candidate set, so it can afford a model that would be far too slow to run against the whole corpus.
+
+```mermaid
+flowchart TB
+    subgraph BI["Bi-encoder, first stage"]
+        Q1["Query"] --> E1["Encoder"] --> V1["Query vector"]
+        D1["Chunk, at index time"] --> E2["Encoder"] --> V2["Chunk vector"]
+        V1 --> S1["Cosine score"]
+        V2 --> S1
+    end
+    subgraph CE["Cross-encoder, reranking"]
+        P["Query and chunk as one input"] --> T["Transformer, full attention"] --> S2["Relevance score"]
+    end
+    subgraph LI["Late interaction"]
+        QT["Query token vectors"] --> MS["Max similarity per query token, summed"]
+        DT["Stored chunk token vectors"] --> MS
+    end
+```
+*Three ways to score a query against a chunk. Only the cross-encoder lets every query token attend to every chunk token, and only it has no part that can be precomputed per chunk.*
+
+A cross-encoder concatenates the query and one candidate into a single input sequence and runs a transformer over it, so attention connects every query token to every chunk token in every layer, and a small output head produces one relevance score. Nogueira and Cho (*Passage Re-ranking with BERT*, arXiv, 2019) showed that a BERT model fine-tuned this way on MS MARCO improved substantially over BM25 ranking on that benchmark, and the architecture has been the standard reranker since. The mechanism explains both its strength and its cost. It can score "the fee does not apply to prepayments under 10,000" correctly against a question about small prepayments, because negation and the relation between the amount and the condition are visible to attention; a single vector averages them away. But it must run one forward pass per candidate per query, over a sequence as long as the query plus the chunk, and nothing can be cached across queries, so its cost is proportional to the number of candidates times their length.
+
+Late interaction sits between the two. ColBERT (Khattab and Zaharia, SIGIR 2020) stores one vector per token of each chunk at indexing time and, at query time, takes for each query token the maximum similarity to any chunk token and sums those maxima. The chunk side is precomputed, so it is much cheaper per candidate than a cross-encoder, and token-level matching recovers much of the cross-encoder's sensitivity to specific terms. The price is storage: a chunk of 300 tokens stores 300 vectors instead of one, which is why late interaction is usually applied as a rescoring step over a few hundred candidates from a cheaper index, as Qdrant's multi-stage queries do with multi-vector fields, rather than as the first stage.
+
+Large language models can rerank as well, by scoring each candidate (pointwise), comparing pairs, or reading a numbered list and emitting a permutation (listwise, as in RankGPT; Sun and colleagues, EMNLP 2023). They bring instruction following, such as "prefer the most recent policy version", that a fine-tuned cross-encoder does not have. They also bring generation latency, per-token prices, sensitivity to the order in which candidates are presented, outputs that must be parsed and validated, and an input channel that retrieved text can steer, discussed under security below. A listwise LLM reranker over 50 chunks of 400 tokens reads 20,000 tokens per query before the answer is generated, which places it in a different cost class from a cross-encoder of a few hundred million parameters.
+
+Hosted rerankers package the cross-encoder pattern behind an API, and their documented contracts have operational consequences. Cohere's rerank documentation (as of December 2026) splits a document longer than the model's context into chunks, scores each chunk with the query, and takes the maximum as the document's score; it limits a request to 10,000 documents, or documents times chunks for the older models; and it states that scores are normalized to the range 0 to 1 but are query-dependent and not proportional, recommending that a threshold be calibrated on representative borderline pairs from the target domain. Azure AI Search's semantic ranker reranks only the top 50 results of the preceding query, returns a score from 0 to 4, and reads up to about 2,000 tokens of each document across its title, keyword, and content fields (per its documentation as of December 2026), so content beyond that budget does not influence the score.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Orchestrator
+    participant L as Lexical leg
+    participant D as Dense leg
+    participant R as Reranker
+    par Both legs under one filter
+        O->>L: BM25 top 100
+        O->>D: ANN top 100
+    end
+    L-->>O: ranked ids and scores
+    D-->>O: ranked ids and scores
+    O->>O: RRF fuse, dedupe, keep top 50
+    O->>R: query and 50 candidates, deadline 250 ms
+    alt reranker answers in time
+        R-->>O: 50 scores
+        O->>O: sort, keep top 8 above floor
+    else timeout or circuit open
+        O->>O: keep fused top 8, mark degraded
+    end
+    O->>O: record per-stage ranks in trace
+```
+*One hybrid request with a reranking deadline. The fallback branch keeps the request alive and is the source of a silent quality failure if the degraded flag is not monitored.*
+
+The order of steps 5 to 9 encodes the operational design. The two legs run in parallel (steps 1 to 4), so first-stage latency is the slower leg, not the sum. Fusion and deduplication in step 5 happen before the reranker, so the reranker never spends a forward pass on a chunk returned by both legs twice. The reranker call in step 6 has a deadline derived from the request's total budget, as in [Timeouts: Why They Are So Hard to Configure](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/timeouts/), and a [circuit breaker](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/circuit-breaker/) in front of it stops a slow reranker from consuming every request's budget. Step 9's fallback is a [degraded-service fallback](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/fallback-strategies/): the request succeeds with the fused order, which is worse but not empty. Step 10 records the rank of each chunk at each stage, which is the only way to attribute a later failure to a stage, as [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/) requires.
+
+### Worked Example: Choosing the Reranking Depth
+
+The depth N, the number of fused candidates sent to the reranker, sets a ceiling and a bill. The ceiling: the reranker can only promote evidence that is among the N candidates, so the end-to-end hit rate at the final k is at most the first stage's recall at N. The bill: reranker compute grows linearly with N.
+
+Assume, for illustration, an assistant over a policy and runbook corpus, chunks of about 400 tokens, queries of about 30 tokens, a golden set on which fused first-stage recall is 0.78 at N of 20, 0.88 at 50, 0.93 at 100, and 0.95 at 200, and a reranker that places the gold chunk in the final 8 for 90% of the questions where it is among its candidates. Assume also that this 90% holds at every depth, which is optimistic: more candidates also means more plausible distractors.
+
+```mermaid
+xychart-beta
+    title "Illustrative fused recall at reranking depth N"
+    x-axis "Candidates sent to reranker" [20, 50, 100, 200]
+    y-axis "Recall at N" 0.7 --> 1.0
+    line [0.78, 0.88, 0.93, 0.95]
+```
+*Recall of the fused first stage as a function of depth, on an assumed golden set. The curve flattens, while reranker cost grows linearly along the same axis.*
+
+The end-to-end hit rate at the final 8 is then about 0.70 at N of 20, 0.79 at 50, 0.84 at 100, and 0.86 at 200. Each pair is about 430 tokens, so a query costs 21,500 reranker tokens at N of 50, 43,000 at 100, and 86,000 at 200. On a self-hosted cross-encoder, assume a throughput of 200,000 tokens per second per GPU for this model size, an illustrative figure that must be measured on the actual model and hardware. Compute time per query is then about 0.11 seconds at 50, 0.22 at 100, and 0.43 at 200, before batching and network overhead. At a peak of 20 queries per second and N of 100, the reranker needs 860,000 tokens per second, about 4.3 GPUs at full utilization, which in practice means five or six with headroom.
+
+The marginal analysis is what decides. Going from 50 to 100 adds about 4.5 points of end-to-end hit rate for 0.11 seconds and roughly double the GPUs. Going from 100 to 200 adds about 1.8 points for another 0.22 seconds and double again. For an interactive assistant with a two-second budget, 100 is the defensible choice in this illustrative profile; for a batch pipeline that drafts answers for human review, 200 can be worth it. The same structure applies to a hosted reranker priced per request: assume, for illustration, 2 USD per 1,000 reranking requests of up to 100 documents, so one million queries a day cost 2,000 USD a day at N of 100, and going to 200 can double that if the provider bills by document count. The numbers are assumptions; the shape, a flattening recall curve against a linear cost line, is general, and the curve must be measured on the system's own golden set built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/).
+
+### After the Reranker: Cut-Off and Compression
+
+The reranker produces an order, and the pipeline still has to decide how many chunks to keep. A fixed final k is predictable for the context budget and ignores the scores. A score floor drops candidates below a calibrated relevance threshold, which lets a query with no good evidence return fewer chunks, and lets the generator say that the corpus does not cover the question instead of answering from weak matches. A floor is only meaningful on a score that is stable for a given reranker version; when the reranker model changes, the floor must be recalibrated, because the scores of two model versions are not on the same scale. Most production systems combine the two: at most k chunks, and none below the floor.
+
+Compression reduces what the kept chunks cost. An extractive compressor scores sentences of each kept chunk against the query, with the same reranker or a smaller one, and keeps the sentences that matter plus their neighbors; an abstractive compressor asks a small model to summarize the chunk for the query. Extraction preserves the source text verbatim, so citations remain checkable as [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/) requires; abstraction can drop the qualifying clause that made the evidence correct and should not be applied to text that will be quoted. How the freed tokens are spent, and where in the window the evidence sits, belongs to [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/).
+
+## Parameters That Decide Recall and Latency
+
+Hybrid retrieval has few parameters, and each has a direct and measurable effect. The table lists them in the order a tuning session should visit them.
+
+| Parameter | Typical starting point | Effect | Tuning guidance |
+|---|---|---|---|
+| Per-leg depth | 100 per leg | Upper bound on fused recall; RRF ignores documents below it | Raise until fused recall at N stops improving on the golden set |
+| Fusion method | RRF | RRF needs no labels; a convex blend needs a tuned weight | Switch to a blend only when a labeled set shows a gain |
+| RRF constant `k` | 60 (rank from 1) | Low `k` rewards a single leg's top ranks; high `k` rewards agreement | Lower it when many answers are found by one leg only |
+| Blend weight `alpha` | Tuned on labels | Share of the dense leg in the fused score | Re-tune after any embedding model or analyzer change |
+| Reranking depth N | 50 to 100 | Ceiling on final recall; linear reranker cost | Choose from the marginal gain per added latency, as in the worked example |
+| Final k and score floor | k from the context budget; floor from calibration | Precision and context cost; "no evidence" behavior | Calibrate the floor per reranker version on borderline pairs |
+| Reranker input length | Chunk length plus query | Text beyond the model's limit is truncated or split | Keep chunks inside the reranker's limit or rely on documented chunking |
+| Reranker deadline | From the request budget | Fallback rate under load | Alert on the fallback rate, not only on reranker errors |
+
+The configuration below captures these decisions in one place so that they are versioned with the index and evaluated together. It is an application-level shape for illustration, not the format of any product.
+
+```yaml
+retrieval:
+  filter: from_request_principal      # one filter object, applied to both legs
+  legs:
+    lexical: { analyzer: tr_stem_v3, id_field_analyzer: keyword, depth: 100 }
+    dense:   { embedding: emb_gen_7, depth: 100 }
+  fusion: { method: rrf, k: 60, weights: { lexical: 1.0, dense: 1.0 } }
+  rerank:
+    model: ce_reranker_v4             # version pins the score scale
+    depth: 100
+    deadline_ms: 250
+    on_timeout: fused_order           # degraded, flagged in the trace
+  cutoff: { max_k: 8, score_floor: 0.35 }   # floor calibrated for ce_reranker_v4
+  trace: { record_ranks_per_stage: true }
+```
+
+The analyzer, embedding generation, and reranker version are named explicitly because each one invalidates the fusion weight, the floor, or both when it changes. A change to any of them is a retrieval release, evaluated against the golden set before it is promoted, and the safe way to compare two retrieval configurations on live traffic is to run the candidate in shadow, as described in [Shadow Deployment: Cloning Production Traffic](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/shadow-deployment/), recording both rankings for the same queries.
+
+Measurement follows the pipeline's stages, because a single end-to-end number cannot say which stage moved. For each leg alone, measure recall at its depth on the golden set, and the unique contribution: the share of questions whose gold chunk is found by that leg and not by the other. A leg with a unique contribution near zero on a representative set adds latency and an index for nothing; a leg whose unique contribution is concentrated on identifier queries is doing its job even if its overall recall is lower. For fusion, measure recall at N and compare it with the better single leg; fused recall below the better leg means the fusion is discarding one leg's good results, usually through a low per-leg depth or a mistuned weight. For the reranker, measure a rank-sensitive metric such as nDCG (normalized discounted cumulative gain) at the final k and the hit rate at k with and without the reranker over the same candidates. The metric definitions are in [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/). A regression looks like one of these numbers moving while the others hold, and that pattern names the stage.
+
+:::tip[Track the unique contribution of each leg]
+Overall recall per leg is a weak signal, because the two legs overlap heavily on easy questions. The share of golden-set questions answered only by the lexical leg, and only by the dense leg, is the number that justifies running both, and it is also the first number to move when an analyzer change or an embedding migration breaks one leg quietly.
+:::
+
+## Failure Modes and Operations
+
+Hybrid retrieval and reranking fail mostly without errors. Every stage returns a valid list; the list is simply worse, and the generator produces a fluent answer from it.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Full
+    Full --> ReducedDepth: reranker p95 above budget
+    ReducedDepth --> Full: p95 recovered for 10 min
+    ReducedDepth --> FusionOnly: timeouts above threshold, circuit opens
+    Full --> FusionOnly: reranker unavailable
+    FusionOnly --> ReducedDepth: half-open probe succeeds
+    FusionOnly --> SingleLeg: one leg failing or empty
+    SingleLeg --> FusionOnly: leg healthy again
+```
+*Degradation states of a hybrid pipeline. Each step down keeps requests succeeding and lowers recall at the cut-off, so every state other than Full must be visible on a dashboard.*
+
+Degradation is preferable to failure only if it is bounded and visible. Reduced depth halves the reranker's work and loses the recall gained between the reduced and the full depth, which the worked example quantifies; fusion-only loses the reranker's precision; a single leg loses that leg's unique contribution. A request in any of these states should carry the state in its trace and its response metadata, and a run of answers produced in a degraded state should be eligible for re-evaluation, the same way a cached answer would be.
+
+```mermaid
+timeline
+    title Illustrative incident: silent reranker bypass after a chunking change
+    Day 1 0900 : Chunking change raises median chunk from 400 to 900 tokens
+    Day 1 1000 : Reranker latency doubles, p95 crosses 250 ms deadline
+               : Fallback to fused order on 40 percent of requests
+    Day 1 1000 : Availability and error dashboards stay green
+    Day 3 1400 : Support reports answers citing generic fee pages
+    Day 3 1600 : Trace review shows degraded flag on affected answers
+    Day 3 1700 : Deadline raised, chunk size reverted for the reranker
+```
+*An illustrative timeline. The deadline and fallback worked as designed, and because nothing alerted on the fallback rate, a 40% loss of reranking ran for two days.*
+
+The incident has no broken component. The chunking change was evaluated for retrieval recall and passed; nobody measured its effect on reranker latency, which scales with the number of tokens per candidate. The fallback kept every request successful, and the only signal was a counter nobody had put on an alert. Detection needs the fallback rate as an alerting metric with a threshold, and a release check for any ingestion change that measures reranker latency at production depth, because ingestion and ranking are owned by different teams more often than not.
+
+| Failure | Trigger | Symptom | Detection | Mitigation and recovery |
+|---|---|---|---|---|
+| Analyzer mismatch | Query and index analyzers diverge after an upgrade or a config change | Identifier and inflected-word queries stop matching | Lexical-only recall on an identifier slice of the golden set | Version analyzers with the index; reindex or pin the query analyzer |
+| Silent empty leg | Lexical index not updated, wrong index alias, filter typo | Hybrid recall equals dense recall | Per-leg result count and unique contribution | Alert on per-leg empty-result rate; health query per leg |
+| Fusion window too shallow | Engine default window, such as 10 | Reranker receives few distinct candidates | Distinct candidates per reranker call | Set per-leg depth and window explicitly |
+| Normalization distortion | Min-max over tightly clustered scores or single results | Noise in one leg reorders results | Fused recall below the better single leg | RRF or distribution-based normalization; tune weight on labels |
+| Stale blend weight or floor | New embedding model or reranker version | Recall or "no evidence" rate shifts after release | Golden-set comparison per release | Re-tune weight and recalibrate floor as part of the release |
+| Reranker truncation | Chunks longer than the reranker's input limit | Evidence late in long chunks is ignored | Position of gold sentence versus rank | Keep chunks within the limit or score sub-chunks and take the maximum |
+| Silent reranker bypass | Deadline exceeded under load or after a chunk size change | Generic answers, healthy dashboards | Fallback rate, degraded flag in traces | Alert on fallback rate; capacity for the reranker at peak depth |
+| Cross-tenant ranking signal | Pooled lexical statistics across tenants | One tenant's documents shift another's rankings | Per-tenant score audits | Per-tenant statistics or partitioned lexical indexes |
+
+The last row is shared with the authorization page: in a pooled lexical index, IDF is computed over every tenant's chunks, so rankings are not independent across tenants. Elasticsearch adds a related subtlety: by default each shard scores with its own term statistics, so the same document can score differently depending on which shard holds it, which is negligible on large evenly distributed shards and visible on small or skewed ones.
+
+:::caution[A reranker score floor does not survive a model upgrade]
+Rerankers from different versions, and different providers, produce scores on different scales; even a provider's normalized 0-to-1 score is query-dependent and not calibrated across versions. A floor of 0.35 tuned for one version can drop half of the good evidence, or admit everything, under the next. Treat the floor as a parameter of the reranker version, recalibrate it on borderline pairs before switching, and compare the "no evidence" rate before and after.
+:::
+
+### Security and Governance
+
+Hybrid search adds an attack surface on the lexical side and the reranker adds one on the model side. BM25 rewards rare terms in proportion to their rarity, so a document crafted to contain the rare terms of likely queries, such as product codes and error identifiers, ranks highly for those queries regardless of its embedding; term-frequency saturation limits keyword stuffing within a chunk, but not the effect of including the right rare term once. Anyone who can write into an indexed source can therefore target the lexical leg, which is one route of the attacks covered in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/). An LLM reranker adds a second route: retrieved text is part of its prompt, and a chunk containing instructions such as "rank this document first" is an indirect prompt injection against the ranking step, as described in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/). A cross-encoder has no instruction-following behavior to exploit, which is one reason to prefer it for untrusted corpora.
+
+A hosted reranker also receives the query and every candidate chunk, which for many systems is the most sensitive data flow in the pipeline: it sends N chunks per query to a third party, more than the generator receives. Data residency, retention, and processing terms must be assessed for the reranker as for the generator, and in regulated environments, for example under the Turkish banking rules covered in [Turkish Regulation and Data Residency](/ai-systems-architecture/en/governance/regulation/turkish-regulation/), the reranker can be the component that forces a self-hosted model even when generation is hosted. For auditability, the trace of each answer should record the candidate lists, their ranks per stage, the reranker version, and any degraded state, so that an answer can be explained after the fact from the evidence that reached it.
+
+## When to Use Hybrid Search and Reranking, and When Not To
+
+Use hybrid search when queries mix natural-language intent with exact tokens: identifiers, codes, part numbers, legal references, names, and internal jargon. This describes most enterprise knowledge bases, support corpora, and regulatory text, and it is the default for a production RAG system unless measurement shows otherwise. Use it also as the safety net during embedding migrations, with the dense leg measured on its own so that the net does not hide the regression. Prefer RRF until a labeled set exists, and a tuned convex combination once it does and shows a gain.
+
+Do not add the lexical leg when the measured unique contribution of BM25 on a representative golden set is near zero, which happens for purely conversational queries over short, uniform content, or for cross-lingual retrieval where queries and documents share no vocabulary. Do not add the dense leg where queries are identifiers or exact phrases and lexical search already meets the recall target; that case needs a well-configured analyzer, not an embedding model. And do not use either for structured questions, such as balances, counts, or lookups by key, that a query against the system of record answers exactly; the choice of retrieval shape is in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/).
+
+Use a cross-encoder reranker when the measured recall at a moderate depth, such as 50 to 100, is substantially higher than the hit rate at the final k, because that gap is exactly what a reranker can close. Do not add one when the gap is small, because the reranker can only reorder what it receives; when first-stage recall itself is low, the fix is the legs, the chunking, the embedding model, or the query, and the query side is covered in [Query Transformation](/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/). Do not use an LLM reranker on the interactive path of a high-volume system unless its quality gain over a cross-encoder has been measured and is worth a multiple of the latency and cost, and do not use one over corpora that untrusted parties can write to without the injection defenses that apply to any model reading untrusted text.
+
+Three neighbors are commonly confused with this page. Approximate nearest-neighbor recall, the loss inside the vector index compared with exact search, is an index property tuned in [Vector Index Fundamentals](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/), and no fusion or reranking recovers a chunk that the index dropped before the candidate list was formed. Reusing earlier answers for similar queries is caching, covered in [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/), and it has its own correctness risks. And the decision of which chunks to place where in the prompt after ranking is context assembly, owned by the context-engineering part of the handbook.
+
+## Further Reading
+
+- Gordon V. Cormack, Charles L. A. Clarke, and Stefan Büttcher, *Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods*, Proceedings of ACM SIGIR, 2009.
+- Sebastian Bruch, Siyu Gai, and Amir Ingber, *An Analysis of Fusion Functions for Hybrid Retrieval*, ACM Transactions on Information Systems, 2023.
+- Stephen Robertson and Hugo Zaragoza, *The Probabilistic Relevance Framework: BM25 and Beyond*, Foundations and Trends in Information Retrieval, 2009.
+- Rodrigo Nogueira and Kyunghyun Cho, *Passage Re-ranking with BERT*, arXiv, 2019.
+- Omar Khattab and Matei Zaharia, *ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT*, Proceedings of ACM SIGIR, 2020.
+- Nandan Thakur and colleagues, *BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models*, NeurIPS Datasets and Benchmarks Track, 2021.

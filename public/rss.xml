@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Tue, 29 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Wed, 30 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Hybrid Search and Reranking</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/</link>
+      <guid isPermaLink="false">retrieval/search-ranking/hybrid-search-reranking#2026-12-30</guid>
+      <pubDate>Wed, 30 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How BM25 and dense retrieval fail differently, how RRF and score fusion merge their lists, and how cross-encoder reranking depth trades recall for latency.</description>
+    </item>
     <item>
       <title>Choosing a Vector Store: pgvector vs. Dedicated Databases</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/vector-stores/</link>

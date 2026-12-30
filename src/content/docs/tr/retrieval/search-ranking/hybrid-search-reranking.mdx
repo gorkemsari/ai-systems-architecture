@@ -1,3 +1,287 @@
 ---
 title: Hybrid Search ve Reranking
+description: BM25 ile dense retrieval neden farklı yerde yanılır, RRF ve skor füzyonu listeleri nasıl birleştirir, reranking derinliği recall ile gecikmeyi nasıl takas eder.
+lastUpdated: 2026-12-30
 ---
+
+Hybrid search, her sorgu için aynı corpus üzerinde iki retriever çalıştırır: sorgunun terimlerini eşleştiren lexical bir retriever ve sorgunun embedding'ini eşleştiren dense bir retriever. Ardından iki sıralı listeyi tek bir aday kümesinde birleştirir. Reranking ise bu adaylardan sınırlı sayıdakini, sorguyu ve her adayı birlikte okuyan bir modelle yeniden puanlayan ve context window için en iyi birkaçını tutan ikinci bir aşamadır. İkisi genellikle birlikte kullanılır ama farklı problemleri çözer: hybrid search recall'ı, yani kanıtın adaylar arasında olma ihtimalini artırır; reranking ise kesim noktasındaki precision'ı, yani kanıtın generator'ın gerçekten okuduğu birkaç chunk'a kadar ulaşma ihtimalini artırır.
+
+Çözdükleri problem şudur: her tekil retriever'ın kendine özgü bir kör noktası vardır ve iki kör nokta da kurumsal sorularda yaygındır. Dense bir retriever "kartımı nasıl kapatırım" sorusunu "kart iptal prosedürü"ne yakın konumlandırır ve farklı ifade edilmiş soruları iyi karşılar; ama operasyonel sorularda anlamı taşıyan token'larda düzenli olarak başarısız olur: hata kodları, ürün kimlikleri, mevzuat madde numaraları, kurum içi kısaltmalar ve eğitim sırasında nadiren görülmüş ya da hiç görülmemiş isimler. Lexical bir retriever `E-4417`'yi tam olarak bulur ama dokümandakinden farklı kelimelerle sorulan her soruda başarısız olur. İki retriever'ın ilk aşama sıralaması da kabadır: ikisi de sorguyu ve dokümanı birbirinden bağımsız puanlar; bu yüzden doğru ürünü anan bir pasajın aslında o ürünle ilgili başka bir soruyu cevapladığını ikisi de ayırt edemez.
+
+Temel trade-off üç eksen boyunca işler. Eklenen her retriever recall kazandırır; buna karşılık tutarlı tutulması gereken bir index, parası ödenecek ek bir sorgu ve kollar arasında skorların karşılaştırılamadığı bir füzyon adımı ekler. Reranker'a gönderilen her aday precision tavanını yükseltir ve isteğin kritik yoluna bir model forward pass'i ekler; dolayısıyla reranking derinliği, kesim noktasındaki recall karşılığında gecikme ve paranın doğrudan takasıdır. Sonuçları yeniden sıralayan her katman da hataların kime ait olduğunu bulmayı zorlaştırır: doğru bir chunk kaybolduğunda sebep iki koldan biri, füzyon aritmetiği, reranker ya da kesim noktası olabilir ve bunu ancak her aşaması ayrı enstrümante edilmiş bir pipeline söyleyebilir.
+
+## Tek Retriever Neden Recall'ı Masada Bırakır
+
+İki kol farklı sorularda başarısız olur, çünkü metni farklı temsil ederler. Dense bir retriever her chunk'ı, [Embedding Model Seçimi ve Yeniden Indexleme Maliyeti](/ai-systems-architecture/tr/retrieval/ingestion-indexing/embedding-models/) sayfasında anlatıldığı gibi bir embedding modelinin ürettiği tek bir vector'e sıkıştırır ve [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında anlatılan yaklaşık bir index üzerinden vector'leri sorgunun vector'üne en yakın chunk'ları bulur. Benzer anlam yakın vector'ler üretir; farklı ifadelerin işe yaramasının sebebi budur. Bir bilet numarası ya da on karakterlik bir ürün kodu gibi, modelin kararlı bir temsilinin olmadığı bir dizgi ise vector'e çok az katkı yapar; yalnızca bu dizgide farklılaşan iki chunk neredeyse üst üste düşer ve doğru kodu içeren chunk'ın birinci sıraya gelmesi güvence altında değildir.
+
+Lexical bir retriever bir inverted index tutar: her terim için onu içeren chunk'ların listesi ve kaç kez geçtiği. BM25 (Best Match 25; Robertson ve arkadaşlarının olasılıksal alaka çerçevesinden gelir) bir chunk'ı, sorgunun terimleri üzerinden üç faktörün toplamı olarak puanlar. Ters doküman frekansı (IDF, inverse document frequency) nadir terimleri ödüllendirir; on iki chunk'ta geçen `E-4417` üzerinde bir eşleşme, iki yüz bin chunk'ta geçen "hata" üzerindeki eşleşmeden çok daha değerlidir. Terim frekansı `k1` parametresiyle doyurulur; bir terimin beşinci geçişi ilkinden çok daha az ekler ve bir chunk'ı bir terimle doldurmanın etkisi sınırlı kalır. `b` parametresiyle kontrol edilen uzunluk normalizasyonu, terimlerle sadece çok kelime içerdikleri için eşleşen uzun chunk'ları iskontolar. Elasticsearch varsayılan benzerlik fonksiyonu olarak `k1` değeri 1,2 ve `b` değeri 0,75 olan BM25'i kullanır (Aralık 2026 itibarıyla similarity dokümantasyonuna göre); bunlar motorların çoğunun paylaştığı Lucene varsayılanlarıdır.
+
+```mermaid
+flowchart LR
+    Q["User query"] --> AN["Analyzer: tokenize, lowercase, stem"]
+    Q --> EM["Embedding model, query mode"]
+    AN --> BM["BM25 over inverted index, top 100"]
+    EM --> ANN["ANN over vector index, top 100"]
+    F["Shared filter: tenant, ACL, metadata"] --> BM
+    F --> ANN
+    BM --> FU["Fusion: RRF or normalized score blend"]
+    ANN --> FU
+    FU --> RR["Reranker: top 50 fused candidates"]
+    RR --> CUT["Cut-off: final k or score floor"]
+    CUT --> CTX["Context assembly"]
+```
+*Hybrid retrieval yolu. İki kol aynı filtre altında paralel çalışır, füzyon iki sıralı listeyi tek listede birleştirir ve reranker birleşik listenin yalnızca sabit boyutlu bir önekini okur.*
+
+Bu yolun üç özelliği herhangi bir parametreden daha önemlidir. Birincisi, kollar füzyona kadar birbirinden bağımsızdır; dolayısıyla her biri ayrı ölçülebilir ve bir koldaki gerileme diğerinin arkasına saklanabilir. Embedding sayfasındaki, model migration'ı sırasında lexical kolun bozulmuş bir dense kolu maskelediği gözlemi bunun özel bir hâlidir. İkincisi, filtre iki kolda da uygulanır; yalnızca dense kolda var olan bir filtre, lexical kolu yetkilendirme modelinin etrafından dolaşan bir yola çevirir. Bu hata aşağıda ele alınıyor. Üçüncüsü, reranker yalnızca kendisine verilen birleşik liste önekini görür. Bu yüzden reranker'ın recall'ına füzyon, nihai precision'a ise reranker karar verir; biri diğerinin kaybettiğini onaramaz.
+
+Lexical kolun kalitesine BM25 çalışmadan önce, metni terimlere çeviren analyzer karar verir. Analyzer index ve sorgu zamanında aynı olmalıdır ve embedding'lerin örtük olarak verdiği dil kararlarını açıkça kodlar. Kelimeleri ek alarak kuran bir dil olan Türkçe için, stemming olmayan bir analyzer "kredisinin", "krediye" ve "krediler" kelimelerini birbiriyle ilgisiz üç terim olarak index'ler ve "kredi" sorgusu üçünü de kaçırır. Genel lowercase adımı da Türkçeye özgü küçük harfe çevirme yapılandırılmadıkça noktalı büyük "İ" harfini yanlış dönüştürür; Elasticsearch'ün yerleşik Türkçe analyzer'ı bunu sağlar. Kimlikler ise tersi bir işlem ister: standart bir tokenizer `E-4417`'yi `E` ve `4417` olarak böler ve bu, sayıyı içeren ilgisiz chunk'larla eşleşir. Bu yüzden kimlik alanları genellikle onları bütün tutan bir keyword ya da pattern analyzer'ıyla ikinci kez index'lenir. Bunu yanlış yapmak hiçbir hata üretmez; yalnızca tam da var olma sebebi olan sorguları kaçıran bir lexical kol üretir.
+
+İki hata profilinin birbirini tamamladığına dair kanıt tutarlıdır, ama büyüklüğü corpus'a bağlıdır. BEIR benchmark'ı (Thakur ve arkadaşları, NeurIPS Datasets and Benchmarks, 2021), BM25'in on sekiz heterojen retrieval veri kümesinde güçlü bir zero-shot taban çizgisi olarak kaldığını ve tek bir alanda eğitilmiş birkaç dense retriever'ın diğer alanlarda onun altına düştüğünü gösterdi. Anthropic'in Contextual Retrieval raporu (Eylül 2024), kendi değerlendirme kümelerinde top-20 retrieval başarısızlık oranını yalnızca embedding'lerle %5,7, contextual embedding'ler contextual bir BM25 index'iyle birleştirildiğinde %2,9 ve ilk 150 adayın üzerine bir reranker eklendiğinde %1,9 olarak ölçtü. Bunlar yazarların kendi veri kümelerindeki ölçümleridir ve başka herhangi bir corpus'taki etkinin büyüklüğünden çok yönünü güvenilir biçimde gösterir.
+
+İkisinin arasında üçüncü bir temsil durur. En bilinen biçimi SPLADE (Formal ve arkadaşları, SIGIR 2021) olan learned sparse retrieval, her chunk için bir dil modeliyle ağırlıklandırılmış bir sözlük terimleri torbası üretir; buna chunk'ın içermediği ama onunla ilişkili terimler de dahildir ve bunları bir inverted index'ten sunar. Tam terim davranışını korurken farklı ifadeleri kısmen geri kazanır; bedeli indexleme yolunda bir model ve genişletme terimleriyle büyüyen bir index'tir. Ne kimlikler için BM25'in ne de diller arası sorgular için dense retrieval'ın yerini tutar; füzyonu atlamak için bir sebep değil, füzyona katılacak üçüncü bir koldur.
+
+## İki Sıralı Listeyi Birleştirmek
+
+Füzyon, skorları farklı anlamlar taşıyan iki listeyi birleştirmek zorundadır. Bir BM25 skoru sınırsızdır, sorgu terimlerinin sayısı ve nadirliğiyle büyür ve iki sorgu arasında bile karşılaştırılamaz, kosinüs benzerliğiyle hiç karşılaştırılamaz. Modern bir embedding modelinden gelen kosinüs benzerliği sınırlıdır, ama pratikte bir sorgunun en iyi adayları çoğu zaman birbirinden yüzde birkaç uzaklıkta toplanır. Ham sayıları toplamak, nadir terim içeren her sorguda BM25'in, kalanlarda dense kolun baskın olmasına yol açar; bu bir tasarım değil, rastgele bir ağırlıklandırmadır.
+
+### Reciprocal Rank Fusion: Skor Yerine Sıra
+
+Reciprocal rank fusion (RRF; Cormack, Clarke ve Büttcher, SIGIR 2009) skorları atar ve yalnızca sıraları kullanır. Her doküman, içinde yer aldığı her listeden `1 / (k + rank)` alır ve katkılar toplanır. `k` sabiti eğriyi düzleştirir: orijinal makalede kullanılan ve Elasticsearch'te, OpenSearch'te, Weaviate'in ranked fusion'ında ve Azure AI Search'te varsayılan olan 60 değeriyle 1. sıra 0,0164, 10. sıra 0,0143 alır; böylece iki kolun da orta derecede iyi sıraladığı bir doküman, bir kolun birinci sıraya koyduğu ve diğerinde hiç olmayan bir dokümanı geçer. RRF eğitim verisi ve normalizasyon gerektirmez, bir kolun skor ölçeği tarafından domine edilemez; varsayılan hâline gelmesinin sebebi budur.
+
+Uzlaşma bonusu aynı zamanda RRF'in karakteristik hatasıdır. Örnek olarak "kredi erken ödeme ücretinde E-4417 hatası" sorgusunu ve aşağıdaki iki listeyi varsayın. A chunk'ı E-4417 hatasının runbook kaydıdır; BM25 nadir kod sayesinde onu birinci sıraya koyar, dense kol ise ilk beşinde döndürmez, çünkü A'nın embedding'ine genel hata işleme dili hâkimdir. B, D ve E, iki kolun da orta sıralara koyduğu erken ödeme ücretleri hakkındaki genel sayfalardır.
+
+| Chunk | BM25 sırası | Dense sırası | RRF, k = 60 | RRF, k = 2, sıfırdan başlayan sıra |
+|---|---|---|---|---|
+| A (E-4417 runbook, gold) | 1 | yok | 0,0164 | 0,500 |
+| B (erken ödeme ücreti özeti) | 3 | 2 | 0,0320 | 0,583 |
+| C (yalnızca dense, genel hatalar) | yok | 1 | 0,0164 | 0,500 |
+| D (ücret tarifesi) | 2 | 5 | 0,0315 | 0,500 |
+| E (ücret SSS) | 4 | 3 | 0,0315 | 0,450 |
+
+`k` değeri 60 iken birleşik sıra B, D, E ve ardından C ile berabere A'dır: soruyu cevaplayan tek chunk, onu yalnızca bir kol bulduğu için dördüncü sıraya düşer. Pipeline reranker olmadan ilk üçü tutuyorsa cevap retrieval'da değil, füzyonda kaybolur. `k` değerini düşürmek eğriyi dikleştirir ve birinci sıranın ağırlığını geri getirir: sıraları sıfırdan sayan ve varsayılan `k` değeri 2 olan Qdrant RRF'i (Aralık 2026 itibarıyla hybrid query dokümantasyonuna göre) A'ya 0,5 verir ve onu ikinci sırada üçlü bir beraberliğe yerleştirir. Hiçbir ayar genel olarak doğru değildir; `k`, bir kolun kendinden emin birinciliğinin uzlaşmaya karşı ne kadar sayılacağını belirler. Bruch, Gai ve Ingber (*An Analysis of Fusion Functions for Hybrid Retrieval*, ACM Transactions on Information Systems, 2023) RRF'in parametrelerine önceki çalışmaların varsaydığından daha duyarlı olduğunu buldu. Formülden iki özellik daha çıkar. Birleşik liste her kolun ne kadar derin okunduğuna bağlıdır, çünkü 100 derinliğe kadar okunan bir kolda 120. sıradaki doküman hiçbir katkı yapmaz. Birleşik skorlar da mutlak alaka hakkında bilgi taşımaz; dolayısıyla bunlar üzerinde bir eşik hiçbir anlam ifade etmez.
+
+### Skor Harmanlama: Önce Normalize Et, Sonra Ağırlıklandır
+
+Alternatif yaklaşım skorları korur, her kolun skorlarını ortak bir aralığa eşler ve bir ağırlıkla birleştirir: `fused = alpha * dense_norm + (1 - alpha) * lexical_norm`, yani bir dışbükey kombinasyon (convex combination). Tasarımın kendisi normalizasyondadır. Min-max normalizasyonu, dönen listedeki en iyi skoru 1'e, en kötüsünü 0'a eşler. Örnekte BM25 skorları 18,2, 11,0, 9,5, 7,1 ve 6,0; 1,0, 0,41, 0,29, 0,09 ve 0 olur. Dense kosinüsler 0,83, 0,82, 0,81, 0,80 ve 0,79 ise 1,0, 0,75, 0,5, 0,25 ve 0 olur. `alpha` 0,5 iken B 0,52, A ve C ise 0,50'şer puan alır; gold chunk ikinci sırada bir beraberliğe geri döner. Örnek tehlikeyi de gösterir: birbirinden en fazla 0,04 uzaklıktaki, yani embedding modelinin anlamlı biçimde ayırt etmediği beş kosinüs 0'dan 1'e tüm aralığa yayılmıştır; böylece dense koldaki gürültüye BM25'in gerçek ayrışmasıyla aynı etki verilmiştir. Tek sonuçlu bir liste dejenere bir değere normalize olur; tümüyle zayıf eşleşmelerden oluşan bir liste de en iyi zayıf eşleşmesini 1'e normalize eder.
+
+Dağılım tabanlı normalizasyon bu bozulmayı azaltır. Qdrant'ın DBSF'i (distribution-based score fusion) her kolun skorlarını o kolun dönen kümesinin ortalaması ve üç standart sapması üzerinden eşler; OpenSearch'ün normalization processor'ı ise min-max, L2 ve z-score normalizasyonunu aritmetik, geometrik ya da harmonik ortalamayla ve isteğe bağlı sorgu başı ağırlıklarla birleştirir (Aralık 2026 itibarıyla dokümantasyonlarına göre). Bruch ve arkadaşları, küçük bir etiketli sorgu kümesinde ayarlanmış bir dışbükey kombinasyonun hem alan içinde hem alan dışında RRF'ten iyi sonuç verdiğini ve ağırlık öğrenildiğinde normalizasyon seçiminin pek önemli olmadığını buldu. Önemli olan koşuldur: ağırlık corpus'un kendi etiketli sorgularında ayarlanmalı ve kollardan biri değiştiğinde yeniden ayarlanmalıdır, çünkü yeni bir embedding modeli ağırlığın oturtulduğu dense skor dağılımını değiştirir.
+
+Bu sonuçlardan çıkan pratik tutum şudur: etiket olmadan sağlam olduğu için RRF ile başlayın; birkaç yüz etiketli sorgudan oluşan bir golden set oluştuğunda ve kazanç bu set üzerinde ölçüldüğünde ayarlanmış bir dışbükey kombinasyona geçin. İki tutumun da savunucuları var; anlaşmazlık aritmetikle değil, bir ekibin ağırlığı ayarlı tutup tutmayacağıyla ilgilidir.
+
+### Motorlar Hybrid Search'ü Nasıl Uygular
+
+Motorlar füzyonun nerede yapıldığında, varsayılan normalizasyonda ve her kolu ne kadar derin okuduklarında farklılaşır; varsayılanlar da sonuçları değiştirir.
+
+| Sistem (Aralık 2026 itibarıyla) | Füzyon mekanizmaları | Dikkat çeken varsayılanlar ve sınırlar | Ne zaman tercih edilmeli |
+|---|---|---|---|
+| Elasticsearch | Lexical ve `knn` retriever'larını saran `rrf` retriever; retriever başı ağırlıklar | `rank_constant` 60, `rank_window_size` 10; reranking derinliği için pencere büyütülmelidir | Mevcut Elasticsearch altyapısı; lexical analyzer'lar ve vector'ler tek motorda |
+| OpenSearch | Normalization processor'lı `hybrid` sorgusu (2.10'dan beri); score-ranker processor ile RRF (2.19'dan beri) | Varsayılan normalizasyon min-max ve aritmetik ortalama; RRF `rank_constant` 60 | Açık ağırlıklarla ayarlanabilir skor harmanlama ihtiyacı |
+| Weaviate | `alpha` ile `hybrid` sorgusu; `relativeScoreFusion` ya da `rankedFusion` | `alpha` 0,75, vector tarafına ağırlıklı; 1.24'ten beri relative score fusion varsayılan; ranked fusion sabiti 60 | İki kol için tek API çağrısı ve ayarlanacak tek bir ağırlık |
+| Qdrant | Kol başına Query API `prefetch`, ardından `rrf` ya da `dbsf`; multi-vector yeniden puanlama | Sıfırdan başlayan sıralarla RRF `k` 2, 1.16'dan beri ayarlanabilir; 1.17'den beri ağırlıklı RRF | Dense, sparse ve late-interaction vector'lerin sunucu tarafında birleştirilip yeniden puanlanması |
+| Azure AI Search | Metin ve vector sorguları üzerinde RRF; isteğe bağlı semantic ranker | RRF `k` 60; metin kolu varsayılan 50 döndürür, `maxTextRecallSize` ile 1.000'e kadar; vector ağırlık çarpanı | Reranker'ın sorgunun parçası olduğu managed servis |
+| PostgreSQL | İki alt sorgu üzerinde SQL ile yazılan füzyon | Yerleşik `ts_rank` BM25 değildir, IDF içermez; BM25 için ParadeDB `pg_search` ya da Tiger Data `pg_textsearch` gibi bir extension gerekir | Corpus zaten pgvector ile Postgres'te; füzyonun sahibi uygulama |
+
+İki satırın her biri bir tuzak saklar. Elasticsearch'ün varsayılan 10'luk penceresi, büyütülmediği sürece birleşik listenin her koldan en fazla ilk 10'u tutacağı ve 50 aday için yapılandırılmış bir reranker'ın çok daha az farklı aday alacağı anlamına gelir. PostgreSQL'in yerleşik full-text sıralaması terim frekansını corpus genelindeki nadirlik olmadan ağırlıklandırır; bu yüzden nadir bir kimlik BM25'in yükselteceği gibi yükseltilmez. "pgvector artı full-text" ile bir arama motorunun hybrid search'ünü karşılaştıran ekipler çoğu zaman farkında olmadan iki farklı lexical puanlayıcıyı karşılaştırır. Bu aileler arasında karar veren store düzeyindeki trade-off'lar [Vector Store Seçimi](/ai-systems-architecture/tr/retrieval/search-ranking/vector-stores/) sayfasındadır.
+
+:::danger[İki kol da aynı filtreyi uygulamalı]
+Tenant ve yetki filtreleri çoğu zaman önce vector sorgusuna eklenir, çünkü retrieval kodu orada yazılmıştır; lexical sorgu ise daha sonra başka bir ekip ya da başka bir kod yolu tarafından eklenir. Bu durumda kullanıcının okuyamayacağı bir chunk BM25 üzerinden aday listesine girer, füzyondan sağ çıkar ve reranker tarafından birinci sıraya konabilir. Tek bir filtre nesnesini tek bir fonksiyondan iki kola birden uygulayın ve bunu, tek lexical eşleşmesi test kullanıcısının erişim hakkı olmayan bir doküman olan bir sorguyla test edin. Yetkilendirme modelinin kendisi [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındadır.
+:::
+
+## Reranking: Sorguyu ve Adayı Birlikte Okumak
+
+İki ilk aşama retriever'ı da sorguyu ve chunk'ı bağımsız puanlar: dense kol ayrı ayrı hesaplanmış iki vector'ü karşılaştırır, BM25 terim başı istatistikleri toplar. Onları hızlı yapan bu ayrımdır, çünkü chunk tarafı indexleme zamanında bir kez hesaplanır; onları sınırlayan da bu ayrımdır, çünkü iki skordaki hiçbir şey sorgunun kelimelerinin chunk'ın kelimeleriyle nasıl ilişkili olduğunu modellemez. Reranker bu ayrımı kaldırır. Retrieval'dan sonra sınırlı bir aday kümesine uygulandığı için, tüm corpus'a karşı çalıştırılamayacak kadar yavaş bir modeli karşılayabilir.
+
+```mermaid
+flowchart TB
+    subgraph BI["Bi-encoder, first stage"]
+        Q1["Query"] --> E1["Encoder"] --> V1["Query vector"]
+        D1["Chunk, at index time"] --> E2["Encoder"] --> V2["Chunk vector"]
+        V1 --> S1["Cosine score"]
+        V2 --> S1
+    end
+    subgraph CE["Cross-encoder, reranking"]
+        P["Query and chunk as one input"] --> T["Transformer, full attention"] --> S2["Relevance score"]
+    end
+    subgraph LI["Late interaction"]
+        QT["Query token vectors"] --> MS["Max similarity per query token, summed"]
+        DT["Stored chunk token vectors"] --> MS
+    end
+```
+*Bir sorguyu bir chunk'a karşı puanlamanın üç yolu. Yalnızca cross-encoder her sorgu token'ının her chunk token'ına attention vermesine izin verir ve yalnızca onun chunk başına önceden hesaplanabilecek hiçbir parçası yoktur.*
+
+Bir cross-encoder sorguyu ve tek bir adayı tek bir girdi dizisinde birleştirir ve üzerinde bir transformer çalıştırır; böylece attention her katmanda her sorgu token'ını her chunk token'ına bağlar ve küçük bir çıktı başlığı tek bir alaka skoru üretir. Nogueira ve Cho (*Passage Re-ranking with BERT*, arXiv, 2019), MS MARCO üzerinde bu şekilde fine-tune edilmiş bir BERT modelinin o benchmark'ta BM25 sıralamasına göre belirgin bir iyileşme sağladığını gösterdi ve bu mimari o zamandan beri standart reranker oldu. Mekanizma hem gücünü hem maliyetini açıklar. "Ücret 10.000'in altındaki erken ödemelere uygulanmaz" cümlesini küçük erken ödemelerle ilgili bir soruya karşı doğru puanlayabilir, çünkü olumsuzluk ve tutar ile koşul arasındaki ilişki attention'a görünürdür; tek bir vector bunların ortalamasını alıp yok eder. Ama her sorgu için her aday başına, sorgu artı chunk uzunluğunda bir dizi üzerinde bir forward pass çalıştırmalıdır ve sorgular arasında hiçbir şey cache'lenemez; dolayısıyla maliyeti aday sayısı çarpı uzunluklarıyla orantılıdır.
+
+Late interaction ikisinin arasında durur. ColBERT (Khattab ve Zaharia, SIGIR 2020) indexleme zamanında her chunk'ın her token'ı için bir vector saklar; sorgu zamanında her sorgu token'ı için herhangi bir chunk token'ına olan en yüksek benzerliği alır ve bu maksimumları toplar. Chunk tarafı önceden hesaplandığı için aday başına bir cross-encoder'dan çok daha ucuzdur ve token düzeyindeki eşleştirme, cross-encoder'ın belirli terimlere duyarlılığının büyük kısmını geri kazanır. Bedeli depolamadır: 300 token'lık bir chunk bir yerine 300 vector saklar. Late interaction'ın genellikle ilk aşama olarak değil, Qdrant'ın multi-vector alanlarla yaptığı multi-stage sorgularda olduğu gibi, daha ucuz bir index'ten gelen birkaç yüz aday üzerinde bir yeniden puanlama adımı olarak uygulanmasının sebebi budur.
+
+Büyük dil modelleri de her adayı puanlayarak (pointwise), çiftleri karşılaştırarak ya da numaralandırılmış bir listeyi okuyup bir permütasyon üreterek (listwise; RankGPT, Sun ve arkadaşları, EMNLP 2023) reranking yapabilir. Fine-tune edilmiş bir cross-encoder'da olmayan, "en güncel politika sürümünü tercih et" gibi talimatları izleme yeteneği getirirler. Bunun yanında generation gecikmesi, token başı fiyatlar, adayların sunulduğu sıraya duyarlılık, parse edilip doğrulanması gereken çıktılar ve retrieve edilen metnin yönlendirebileceği bir girdi kanalı da getirirler; bu sonuncusu aşağıda güvenlik başlığında ele alınıyor. 400 token'lık 50 chunk üzerinde listwise çalışan bir LLM reranker, cevap üretilmeden önce sorgu başına 20.000 token okur; bu da onu birkaç yüz milyon parametreli bir cross-encoder'dan farklı bir maliyet sınıfına koyar.
+
+Hosted reranker'lar cross-encoder desenini bir API'nin arkasında paketler ve dokümante edilmiş sözleşmelerinin operasyonel sonuçları vardır. Cohere'in rerank dokümantasyonu (Aralık 2026 itibarıyla), modelin context'inden uzun bir dokümanı chunk'lara böler, her chunk'ı sorguyla puanlar ve dokümanın skoru olarak maksimumu alır; bir isteği 10.000 dokümanla, eski modellerde doküman çarpı chunk sayısıyla sınırlar; skorların 0 ile 1 aralığına normalize edildiğini ama sorguya bağlı olduğunu ve orantılı olmadığını belirtir ve bir eşiğin hedef alandan temsili sınırda çiftler üzerinde kalibre edilmesini önerir. Azure AI Search'ün semantic ranker'ı önceki sorgunun yalnızca ilk 50 sonucunu yeniden sıralar, 0 ile 4 arasında bir skor döndürür ve her dokümanın başlık, anahtar kelime ve içerik alanlarından toplam yaklaşık 2.000 token okur (Aralık 2026 itibarıyla dokümantasyonuna göre); bu bütçenin ötesindeki içerik skoru etkilemez.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Orchestrator
+    participant L as Lexical leg
+    participant D as Dense leg
+    participant R as Reranker
+    par Both legs under one filter
+        O->>L: BM25 top 100
+        O->>D: ANN top 100
+    end
+    L-->>O: ranked ids and scores
+    D-->>O: ranked ids and scores
+    O->>O: RRF fuse, dedupe, keep top 50
+    O->>R: query and 50 candidates, deadline 250 ms
+    alt reranker answers in time
+        R-->>O: 50 scores
+        O->>O: sort, keep top 8 above floor
+    else timeout or circuit open
+        O->>O: keep fused top 8, mark degraded
+    end
+    O->>O: record per-stage ranks in trace
+```
+*Reranking deadline'ı olan tek bir hybrid istek. Fallback dalı isteği ayakta tutar; degraded işareti izlenmezse sessiz bir kalite hatasının kaynağıdır.*
+
+5 ile 9. adımların sırası operasyonel tasarımı kodlar. İki kol paralel çalışır (1 ile 4. adımlar); dolayısıyla ilk aşama gecikmesi toplam değil, yavaş olan kolun gecikmesidir. 5. adımdaki füzyon ve tekilleştirme reranker'dan önce yapılır; böylece reranker iki kolun da döndürdüğü bir chunk için iki kez forward pass harcamaz. 6. adımdaki reranker çağrısının, [Zaman Aşımları: Yapılandırması Neden Bu Kadar Zor](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/timeouts/) sayfasında olduğu gibi isteğin toplam bütçesinden türetilmiş bir deadline'ı vardır; önündeki bir [circuit breaker](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/circuit-breaker/) da yavaş bir reranker'ın her isteğin bütçesini tüketmesini engeller. 9. adımdaki fallback bir [düşürülmüş servis fallback'idir](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/fallback-strategies/): istek, daha kötü ama boş olmayan birleşik sırayla başarılı olur. 10. adım her chunk'ın her aşamadaki sırasını kaydeder; [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasının gerektirdiği gibi, sonraki bir hatayı bir aşamaya atfetmenin tek yolu budur.
+
+### Çalışılmış Örnek: Reranking Derinliğini Seçmek
+
+Reranker'a gönderilen birleşik aday sayısı olan N derinliği bir tavan ve bir fatura belirler. Tavan: reranker yalnızca N aday arasındaki kanıtı yukarı taşıyabilir; dolayısıyla nihai k'daki uçtan uca isabet oranı en fazla ilk aşamanın N'deki recall'ı kadardır. Fatura: reranker hesaplaması N ile doğrusal büyür.
+
+Örnek olarak; politika ve runbook corpus'u üzerinde çalışan bir asistan, yaklaşık 400 token'lık chunk'lar, yaklaşık 30 token'lık sorgular, birleşik ilk aşama recall'ının N değeri 20'de 0,78, 50'de 0,88, 100'de 0,93 ve 200'de 0,95 olduğu bir golden set ve gold chunk'ın adayları arasında olduğu soruların %90'ında onu nihai 8'e yerleştiren bir reranker varsayın. Bu %90'ın her derinlikte geçerli olduğunu da varsayın; bu iyimser bir varsayımdır, çünkü daha fazla aday daha fazla makul çeldirici demektir.
+
+```mermaid
+xychart-beta
+    title "Illustrative fused recall at reranking depth N"
+    x-axis "Candidates sent to reranker" [20, 50, 100, 200]
+    y-axis "Recall at N" 0.7 --> 1.0
+    line [0.78, 0.88, 0.93, 0.95]
+```
+*Varsayılmış bir golden set üzerinde, birleşik ilk aşama recall'ının derinliğe göre değişimi. Eğri düzleşirken reranker maliyeti aynı eksen boyunca doğrusal büyür.*
+
+Bu durumda nihai 8'deki uçtan uca isabet oranı N değeri 20'de yaklaşık 0,70, 50'de 0,79, 100'de 0,84 ve 200'de 0,86 olur. Her çift yaklaşık 430 token'dır; bir sorgu N değeri 50'de 21.500, 100'de 43.000, 200'de 86.000 reranker token'ına mal olur. Self-hosted bir cross-encoder için bu model boyutunda GPU başına saniyede 200.000 token throughput varsayın; bu, gerçek model ve donanım üzerinde ölçülmesi gereken temsili bir rakamdır. Bu durumda sorgu başına hesaplama süresi, batching ve ağ ek yükünden önce, 50'de yaklaşık 0,11 saniye, 100'de 0,22 ve 200'de 0,43 saniyedir. Saniyede 20 sorguluk bir tepe yükte ve N değeri 100 iken reranker saniyede 860.000 token'a ihtiyaç duyar; bu tam kullanımda yaklaşık 4,3 GPU, pratikte pay bırakılarak beş ya da altı GPU demektir.
+
+Kararı marjinal analiz verir. 50'den 100'e çıkmak, 0,11 saniye ve kabaca iki katı GPU karşılığında uçtan uca isabet oranına yaklaşık 4,5 puan ekler. 100'den 200'e çıkmak, 0,22 saniye daha ve yine iki katı karşılığında yaklaşık 1,8 puan ekler. İki saniyelik bütçesi olan etkileşimli bir asistan için bu temsili profilde savunulabilir seçim 100'dür; insan incelemesi için cevap taslağı hazırlayan bir batch pipeline'ı içinse 200 buna değebilir. Aynı yapı istek başı fiyatlanan hosted bir reranker için de geçerlidir: örnek olarak, en fazla 100 dokümanlık 1.000 reranking isteği başına 2 USD varsayın; günde bir milyon sorgu N değeri 100'de günde 2.000 USD tutar ve sağlayıcı doküman sayısına göre faturalıyorsa 200'e çıkmak bunu iki katına çıkarabilir. Rakamlar varsayımdır; şekil, yani doğrusal bir maliyet çizgisine karşı düzleşen bir recall eğrisi geneldir ve eğri, sistemin [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasındaki gibi kurulmuş kendi golden set'i üzerinde ölçülmelidir.
+
+### Reranker'dan Sonra: Kesim ve Sıkıştırma
+
+Reranker bir sıra üretir; pipeline'ın hâlâ kaç chunk tutacağına karar vermesi gerekir. Sabit bir nihai k context bütçesi için öngörülebilirdir ve skorları yok sayar. Bir skor tabanı (score floor), kalibre edilmiş bir alaka eşiğinin altındaki adayları düşürür; böylece iyi kanıtı olmayan bir sorgu daha az chunk döndürür ve generator zayıf eşleşmelerden cevap üretmek yerine corpus'un soruyu kapsamadığını söyleyebilir. Taban yalnızca belirli bir reranker sürümü için kararlı olan bir skor üzerinde anlamlıdır; reranker modeli değiştiğinde taban yeniden kalibre edilmelidir, çünkü iki model sürümünün skorları aynı ölçekte değildir. Production sistemlerinin çoğu ikisini birleştirir: en fazla k chunk ve hiçbiri tabanın altında değil.
+
+Sıkıştırma, tutulan chunk'ların maliyetini düşürür. Extractive bir sıkıştırıcı, tutulan her chunk'ın cümlelerini aynı reranker ya da daha küçük bir modelle sorguya karşı puanlar ve önemli cümleleri komşularıyla birlikte tutar; abstractive bir sıkıştırıcı ise küçük bir modelden chunk'ı sorgu için özetlemesini ister. Extraction kaynak metni kelimesi kelimesine korur; böylece [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) sayfasının gerektirdiği gibi alıntılar kontrol edilebilir kalır. Abstraction ise kanıtı doğru kılan kısıtlayıcı yan cümleyi düşürebilir ve alıntılanacak metne uygulanmamalıdır. Boşalan token'ların nasıl harcanacağı ve kanıtın pencerede nerede duracağı [Context Window Ekonomisi](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasına aittir.
+
+## Recall'a ve Gecikmeye Karar Veren Parametreler
+
+Hybrid retrieval'ın az sayıda parametresi vardır ve her birinin doğrudan ve ölçülebilir bir etkisi vardır. Tablo onları bir ayar oturumunun ele alması gereken sırayla listeler.
+
+| Parametre | Tipik başlangıç noktası | Etki | Ayar rehberi |
+|---|---|---|---|
+| Kol başı derinlik | Kol başına 100 | Birleşik recall'ın üst sınırı; RRF bunun altındaki dokümanları yok sayar | Golden set üzerinde birleşik N recall'ı artmayı bırakana kadar yükseltin |
+| Füzyon yöntemi | RRF | RRF etiket gerektirmez; dışbükey harmanlama ayarlı bir ağırlık ister | Ancak etiketli bir küme kazanç gösterdiğinde harmanlamaya geçin |
+| RRF sabiti `k` | 60 (sıra 1'den başlar) | Düşük `k` tek kolun üst sıralarını, yüksek `k` uzlaşmayı ödüllendirir | Cevapların çoğu yalnızca bir kol tarafından bulunuyorsa düşürün |
+| Harmanlama ağırlığı `alpha` | Etiketler üzerinde ayarlanır | Dense kolun birleşik skordaki payı | Her embedding modeli ya da analyzer değişikliğinden sonra yeniden ayarlayın |
+| Reranking derinliği N | 50 ile 100 arası | Nihai recall'ın tavanı; doğrusal reranker maliyeti | Çalışılmış örnekteki gibi, eklenen gecikme başına marjinal kazançtan seçin |
+| Nihai k ve skor tabanı | k context bütçesinden; taban kalibrasyondan | Precision ve context maliyeti; "kanıt yok" davranışı | Tabanı her reranker sürümü için sınırda çiftler üzerinde kalibre edin |
+| Reranker girdi uzunluğu | Chunk uzunluğu artı sorgu | Modelin sınırını aşan metin kesilir ya da bölünür | Chunk'ları reranker sınırı içinde tutun ya da dokümante edilmiş bölmeye güvenin |
+| Reranker deadline'ı | İstek bütçesinden | Yük altındaki fallback oranı | Yalnızca reranker hatalarına değil, fallback oranına alarm kurun |
+
+Aşağıdaki yapılandırma bu kararları tek bir yerde toplar; böylece index ile birlikte versiyonlanır ve birlikte değerlendirilir. Bu, açıklama amaçlı uygulama düzeyinde bir şekildir, herhangi bir ürünün formatı değildir.
+
+```yaml
+retrieval:
+  filter: from_request_principal      # one filter object, applied to both legs
+  legs:
+    lexical: { analyzer: tr_stem_v3, id_field_analyzer: keyword, depth: 100 }
+    dense:   { embedding: emb_gen_7, depth: 100 }
+  fusion: { method: rrf, k: 60, weights: { lexical: 1.0, dense: 1.0 } }
+  rerank:
+    model: ce_reranker_v4             # version pins the score scale
+    depth: 100
+    deadline_ms: 250
+    on_timeout: fused_order           # degraded, flagged in the trace
+  cutoff: { max_k: 8, score_floor: 0.35 }   # floor calibrated for ce_reranker_v4
+  trace: { record_ranks_per_stage: true }
+```
+
+Analyzer, embedding nesli ve reranker sürümü açıkça adlandırılmıştır, çünkü her biri değiştiğinde füzyon ağırlığını, tabanı ya da ikisini birden geçersiz kılar. Bunlardan herhangi birindeki değişiklik bir retrieval sürümüdür ve terfi ettirilmeden önce golden set'e karşı değerlendirilir. İki retrieval yapılandırmasını canlı trafik üzerinde karşılaştırmanın güvenli yolu, adayı [Gölge Dağıtım: Prodüksiyon Trafiğini Klonlamak](https://gorkemsari.github.io/distributed-systems/tr/deployment/deployment-patterns/shadow-deployment/) sayfasında anlatıldığı gibi shadow olarak çalıştırmak ve aynı sorgular için iki sıralamayı da kaydetmektir.
+
+Ölçüm pipeline'ın aşamalarını izler, çünkü tek bir uçtan uca sayı hangi aşamanın hareket ettiğini söyleyemez. Her kol için tek başına, golden set üzerinde kendi derinliğindeki recall'ı ve tekil katkıyı ölçün: gold chunk'ı o kolun bulduğu ve diğerinin bulmadığı soruların payı. Temsili bir kümede tekil katkısı sıfıra yakın olan bir kol, hiçbir şey karşılığında gecikme ve bir index ekler; tekil katkısı kimlik sorgularında yoğunlaşan bir kol ise genel recall'ı daha düşük olsa bile işini yapıyordur. Füzyon için N'deki recall'ı ölçün ve daha iyi tek kolla karşılaştırın; birleşik recall'ın daha iyi kolun altında kalması, füzyonun bir kolun iyi sonuçlarını attığı anlamına gelir ve sebebi genellikle düşük bir kol başı derinlik ya da yanlış ayarlanmış bir ağırlıktır. Reranker için, aynı adaylar üzerinde reranker'lı ve reranker'sız olarak nihai k'da nDCG (normalized discounted cumulative gain) gibi sıraya duyarlı bir metriği ve k'daki isabet oranını ölçün. Metrik tanımları [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasındadır. Bir gerileme, bu sayılardan birinin diğerleri sabitken hareket etmesi olarak görünür ve bu örüntü aşamanın adını verir.
+
+:::tip[Her kolun tekil katkısını izleyin]
+Kol başına genel recall zayıf bir sinyaldir, çünkü iki kol kolay sorularda büyük ölçüde örtüşür. Golden set sorularının yalnızca lexical kol tarafından ve yalnızca dense kol tarafından cevaplanan payı, ikisini birden çalıştırmayı haklı çıkaran sayıdır; bir analyzer değişikliği ya da embedding migration'ı bir kolu sessizce bozduğunda da ilk hareket eden sayı odur.
+:::
+
+## Hata Modları ve Operasyon
+
+Hybrid retrieval ve reranking çoğunlukla hata vermeden bozulur. Her aşama geçerli bir liste döndürür; liste yalnızca daha kötüdür ve generator ondan akıcı bir cevap üretir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Full
+    Full --> ReducedDepth: reranker p95 above budget
+    ReducedDepth --> Full: p95 recovered for 10 min
+    ReducedDepth --> FusionOnly: timeouts above threshold, circuit opens
+    Full --> FusionOnly: reranker unavailable
+    FusionOnly --> ReducedDepth: half-open probe succeeds
+    FusionOnly --> SingleLeg: one leg failing or empty
+    SingleLeg --> FusionOnly: leg healthy again
+```
+*Hybrid bir pipeline'ın degradasyon durumları. Her aşağı adım isteklerin başarılı olmasını sürdürür ve kesim noktasındaki recall'ı düşürür; bu yüzden Full dışındaki her durum bir dashboard'da görünür olmalıdır.*
+
+Degradasyon, ancak sınırlı ve görünür olduğunda hatadan iyidir. Azaltılmış derinlik reranker'ın işini yarıya indirir ve azaltılmış derinlik ile tam derinlik arasında kazanılan recall'ı kaybeder; çalışılmış örnek bunu sayısallaştırır. Yalnızca füzyon, reranker'ın precision'ını kaybeder; tek kol, o kolun tekil katkısını kaybeder. Bu durumlardan herhangi birindeki bir istek durumu trace'inde ve yanıt metadata'sında taşımalı; degraded durumda üretilmiş bir dizi cevap da tıpkı cache'lenmiş bir cevap gibi yeniden değerlendirilebilir olmalıdır.
+
+```mermaid
+timeline
+    title Illustrative incident: silent reranker bypass after a chunking change
+    Day 1 0900 : Chunking change raises median chunk from 400 to 900 tokens
+    Day 1 1000 : Reranker latency doubles, p95 crosses 250 ms deadline
+               : Fallback to fused order on 40 percent of requests
+    Day 1 1000 : Availability and error dashboards stay green
+    Day 3 1400 : Support reports answers citing generic fee pages
+    Day 3 1600 : Trace review shows degraded flag on affected answers
+    Day 3 1700 : Deadline raised, chunk size reverted for the reranker
+```
+*Temsili bir zaman çizelgesi. Deadline ve fallback tasarlandığı gibi çalıştı; fallback oranına hiçbir alarm bağlı olmadığı için reranking'in %40'lık kaybı iki gün sürdü.*
+
+Bu olayda bozuk bir bileşen yoktur. Chunking değişikliği retrieval recall'ı açısından değerlendirilmiş ve geçmişti; kimse onun, aday başına token sayısıyla ölçeklenen reranker gecikmesi üzerindeki etkisini ölçmemişti. Fallback her isteği başarılı tuttu ve tek sinyal, kimsenin alarma bağlamadığı bir sayaçtı. Tespit için fallback oranının eşikli bir alarm metriği olması ve her ingestion değişikliği için reranker gecikmesini production derinliğinde ölçen bir sürüm kontrolü gerekir, çünkü ingestion ve ranking çoğu zaman farklı ekiplerin sorumluluğundadır.
+
+| Hata | Tetikleyici | Belirti | Tespit | Azaltma ve kurtarma |
+|---|---|---|---|---|
+| Analyzer uyuşmazlığı | Bir yükseltme ya da yapılandırma değişikliğinden sonra sorgu ve index analyzer'ları ayrışır | Kimlik ve çekimli kelime sorguları eşleşmeyi bırakır | Golden set'in kimlik diliminde yalnızca lexical recall | Analyzer'ları index ile birlikte versiyonlayın; yeniden index'leyin ya da sorgu analyzer'ını sabitleyin |
+| Sessizce boş kol | Lexical index güncellenmemiş, yanlış index alias'ı, filtre yazım hatası | Hybrid recall dense recall'a eşit | Kol başı sonuç sayısı ve tekil katkı | Kol başı boş sonuç oranına alarm; kol başı sağlık sorgusu |
+| Fazla sığ füzyon penceresi | 10 gibi motor varsayılan penceresi | Reranker az sayıda farklı aday alır | Reranker çağrısı başına farklı aday sayısı | Kol başı derinliği ve pencereyi açıkça ayarlayın |
+| Normalizasyon bozulması | Sıkı kümelenmiş skorlar ya da tek sonuç üzerinde min-max | Bir koldaki gürültü sonuçları yeniden sıralar | Birleşik recall daha iyi tek kolun altında | RRF ya da dağılım tabanlı normalizasyon; ağırlığı etiketler üzerinde ayarlayın |
+| Bayatlamış ağırlık ya da taban | Yeni embedding modeli ya da reranker sürümü | Sürümden sonra recall ya da "kanıt yok" oranı kayar | Sürüm başına golden set karşılaştırması | Ağırlığı yeniden ayarlamak ve tabanı yeniden kalibre etmek sürümün parçası olsun |
+| Reranker kesmesi | Reranker girdi sınırından uzun chunk'lar | Uzun chunk'ların sonlarındaki kanıt yok sayılır | Gold cümlenin konumu ile sıra karşılaştırması | Chunk'ları sınır içinde tutun ya da alt chunk'ları puanlayıp maksimumu alın |
+| Sessiz reranker atlanması | Yük altında ya da chunk boyutu değişikliğinden sonra deadline aşılır | Genel cevaplar, sağlıklı dashboard'lar | Fallback oranı, trace'lerde degraded işareti | Fallback oranına alarm; tepe derinlikte reranker kapasitesi |
+| Tenant'lar arası sıralama sinyali | Tenant'lar arasında ortak lexical istatistikler | Bir tenant'ın dokümanları diğerinin sıralamasını kaydırır | Tenant başı skor denetimleri | Tenant başı istatistikler ya da bölümlenmiş lexical index'ler |
+
+Son satır yetkilendirme sayfasıyla ortaktır: ortak bir lexical index'te IDF her tenant'ın chunk'ları üzerinden hesaplanır; dolayısıyla sıralamalar tenant'lar arasında bağımsız değildir. Elasticsearch buna bağlı bir incelik ekler: varsayılan olarak her shard kendi terim istatistikleriyle puanlar; aynı doküman, onu hangi shard'ın tuttuğuna göre farklı skor alabilir. Bu, büyük ve dengeli dağılmış shard'larda ihmal edilebilir, küçük ya da çarpık dağılmış shard'larda ise görünürdür.
+
+:::caution[Reranker skor tabanı model yükseltmesinden sağ çıkmaz]
+Farklı sürümlerden ve farklı sağlayıcılardan gelen reranker'lar farklı ölçeklerde skor üretir; bir sağlayıcının 0 ile 1 arasına normalize ettiği skor bile sorguya bağlıdır ve sürümler arasında kalibre değildir. Bir sürüm için ayarlanmış 0,35'lik bir taban, bir sonraki sürümde iyi kanıtın yarısını düşürebilir ya da her şeyi içeri alabilir. Tabanı reranker sürümünün bir parametresi olarak ele alın, geçişten önce sınırda çiftler üzerinde yeniden kalibre edin ve öncesi ile sonrasındaki "kanıt yok" oranını karşılaştırın.
+:::
+
+### Güvenlik ve Yönetişim
+
+Hybrid search lexical tarafta, reranker ise model tarafında bir saldırı yüzeyi ekler. BM25 nadir terimleri nadirlikleriyle orantılı ödüllendirir; dolayısıyla olası sorguların ürün kodları ve hata kimlikleri gibi nadir terimlerini içerecek şekilde hazırlanmış bir doküman, embedding'inden bağımsız olarak o sorgularda üst sıralara çıkar. Terim frekansı doyumu bir chunk içindeki anahtar kelime doldurmayı sınırlar, ama doğru nadir terimi bir kez içermenin etkisini sınırlamaz. Bu yüzden index'lenen bir kaynağa yazabilen herkes lexical kolu hedef alabilir; bu, [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) sayfasında ele alınan saldırıların bir yoludur. Bir LLM reranker ikinci bir yol ekler: retrieve edilen metin onun prompt'unun parçasıdır ve "bu dokümanı birinci sıraya koy" gibi talimatlar içeren bir chunk, [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfasında anlatıldığı gibi sıralama adımına karşı dolaylı bir prompt injection'dır. Bir cross-encoder'ın istismar edilecek bir talimat izleme davranışı yoktur; güvenilmeyen corpus'lar için onu tercih etmenin bir sebebi de budur.
+
+Hosted bir reranker ayrıca sorguyu ve her aday chunk'ı alır; bu, birçok sistem için pipeline'daki en hassas veri akışıdır: sorgu başına üçüncü bir tarafa N chunk gönderir, yani generator'ın aldığından fazlasını. Veri yerleşimi, saklama ve işleme koşulları reranker için de generator için olduğu gibi değerlendirilmelidir. Regüle ortamlarda, örneğin [Türkiye Regülasyonu ve Data Residency](/ai-systems-architecture/tr/governance/regulation/turkish-regulation/) sayfasında ele alınan Türk bankacılık kuralları altında, generation hosted olsa bile self-hosted bir modeli zorunlu kılan bileşen reranker olabilir. Denetlenebilirlik için her cevabın trace'i aday listelerini, aşama başına sıralarını, reranker sürümünü ve varsa degraded durumu kaydetmelidir; böylece bir cevap, ona ulaşan kanıttan yola çıkılarak sonradan açıklanabilir.
+
+## Hybrid Search ve Reranking Ne Zaman Kullanılmalı, Ne Zaman Kullanılmamalı
+
+Sorgular doğal dildeki niyeti tam token'larla karıştırıyorsa hybrid search kullanın: kimlikler, kodlar, parça numaraları, hukuki atıflar, isimler ve kurum içi jargon. Bu, kurumsal bilgi tabanlarının, destek corpus'larının ve mevzuat metinlerinin çoğunu tarif eder ve ölçüm aksini göstermedikçe production bir RAG sisteminin varsayılanıdır. Embedding migration'ları sırasında güvenlik ağı olarak da kullanın; ağın gerilemeyi gizlememesi için dense kolu ayrıca ölçün. Etiketli bir küme oluşana kadar RRF'i, oluştuğunda ve kazanç gösterdiğinde ayarlanmış bir dışbükey kombinasyonu tercih edin.
+
+Temsili bir golden set üzerinde BM25'in ölçülen tekil katkısı sıfıra yakınsa lexical kolu eklemeyin; bu, kısa ve tekdüze içerik üzerindeki tamamen sohbet tarzı sorgularda ya da sorgular ile dokümanların hiç ortak kelime paylaşmadığı diller arası retrieval'da olur. Sorguların kimlikler ya da tam ifadeler olduğu ve lexical aramanın recall hedefini zaten karşıladığı yerde dense kolu eklemeyin; o durum bir embedding modeli değil, iyi yapılandırılmış bir analyzer ister. Bakiyeler, sayımlar ya da anahtarla arama gibi, system of record'a yapılan bir sorgunun tam olarak cevapladığı yapılandırılmış sorular için ikisini de kullanmayın; retrieval şeklinin seçimi [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasındadır.
+
+50 ile 100 gibi orta bir derinlikte ölçülen recall, nihai k'daki isabet oranından belirgin biçimde yüksekse bir cross-encoder reranker kullanın, çünkü bir reranker'ın kapatabileceği şey tam olarak bu farktır. Fark küçükse eklemeyin, çünkü reranker yalnızca aldığını yeniden sıralayabilir; ilk aşama recall'ının kendisi düşükse çözüm kollarda, chunking'de, embedding modelinde ya da sorgudadır ve sorgu tarafı [Query Dönüşümü](/ai-systems-architecture/tr/retrieval/search-ranking/query-transformation/) sayfasında ele alınır. Yüksek hacimli bir sistemin etkileşimli yolunda, bir cross-encoder'a göre kalite kazancı ölçülmeden ve gecikme ile maliyetin bir katına değdiği görülmeden LLM reranker kullanmayın; güvenilmeyen tarafların yazabildiği corpus'larda da, güvenilmeyen metin okuyan her modele uygulanan injection savunmaları olmadan kullanmayın.
+
+Üç komşu kavram bu sayfayla sık karıştırılır. Yaklaşık en yakın komşu recall'ı, yani vector index içinde kesin aramaya göre oluşan kayıp, [Vector Index Temelleri](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/) sayfasında ayarlanan bir index özelliğidir ve hiçbir füzyon ya da reranking, index'in aday listesi oluşmadan önce düşürdüğü bir chunk'ı geri getiremez. Benzer sorgular için önceki cevapları yeniden kullanmak caching'dir; [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasında ele alınır ve kendi doğruluk riskleri vardır. Sıralamadan sonra hangi chunk'ın prompt'ta nereye konacağı kararı ise context assembly'dir ve el kitabının context engineering kısmına aittir.
+
+## İleri Okuma
+
+- Gordon V. Cormack, Charles L. A. Clarke, and Stefan Büttcher, *Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods*, Proceedings of ACM SIGIR, 2009.
+- Sebastian Bruch, Siyu Gai, and Amir Ingber, *An Analysis of Fusion Functions for Hybrid Retrieval*, ACM Transactions on Information Systems, 2023.
+- Stephen Robertson and Hugo Zaragoza, *The Probabilistic Relevance Framework: BM25 and Beyond*, Foundations and Trends in Information Retrieval, 2009.
+- Rodrigo Nogueira and Kyunghyun Cho, *Passage Re-ranking with BERT*, arXiv, 2019.
+- Omar Khattab and Matei Zaharia, *ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT*, Proceedings of ACM SIGIR, 2020.
+- Nandan Thakur and colleagues, *BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models*, NeurIPS Datasets and Benchmarks Track, 2021.
