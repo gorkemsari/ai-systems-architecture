@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 48 / 188 done.
+Progress: 49 / 188 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -57,7 +57,7 @@ Progress: 48 / 188 done.
 | 045 | done | topic | deep | `retrieval/search-ranking/vector-indexes` | Vector Index Fundamentals: HNSW, IVF, and Quantization | 2026-12-28, 5703 words |
 | 046 | done | topic | deep | `retrieval/search-ranking/vector-stores` | Choosing a Vector Store: pgvector vs. Dedicated Databases | 2026-12-29, 5483 words |
 | 047 | done | topic | deep | `retrieval/search-ranking/hybrid-search-reranking` | Hybrid Search and Reranking | 2026-12-30, 5649 words |
-| 048 | todo | topic | - | `retrieval/search-ranking/query-transformation` | Query Transformation: Rewriting, Decomposition, and HyDE |  |
+| 048 | done | topic | deep | `retrieval/search-ranking/query-transformation` | Query Transformation: Rewriting, Decomposition, and HyDE | 2026-12-31, 5998 words |
 | 049 | todo | chapter-overview | - | `retrieval/search-ranking` | Search and Ranking |  |
 | 050 | todo | part-overview | - | `retrieval` | Retrieval & Knowledge Architecture |  |
 | 051 | todo | topic | - | `agents/tools-and-protocols/autonomy-spectrum` | Workflow vs. Agent: The Autonomy Spectrum |  |

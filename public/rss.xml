@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss.xml" rel="self" type="application/rss+xml"/>
     <description>New and rewritten pages of the AI Systems Architecture Handbook.</description>
     <language>en</language>
-    <lastBuildDate>Wed, 30 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Thu, 31 Dec 2026 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Query Transformation: Rewriting, Decomposition, and HyDE</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/</link>
+      <guid isPermaLink="false">retrieval/search-ranking/query-transformation#2026-12-31</guid>
+      <pubDate>Thu, 31 Dec 2026 06:00:00 +0000</pubDate>
+      <description>How conversational condensing, multi-query rewriting, decomposition, and HyDE change what retrieval searches for, what each costs, and how each fails silently.</description>
+    </item>
     <item>
       <title>Hybrid Search and Reranking</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/</link>
