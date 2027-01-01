@@ -1,3 +1,91 @@
 ---
 title: Arama ve Sıralama
+description: ANN index'lerinin, vector store'ların, lexical ve dense hybrid retrieval'ın, reranking'in ve query rewriting'in context'e hangi chunk'ları taşıdığı.
+lastUpdated: 2027-01-01
 ---
+
+Index oluşturulduktan sonra bir retrieval sistemi her istekte yine tek bir soruyu yanıtlamak zorundadır: milyonlarca chunk arasından hangi birkaçı generator'a ulaşacak. Bu bölüm, kullanıcının yazdığı metinden sıralanmış ve kesilmiş bir aday listesine uzanan, bu soruyu yanıtlayan istek anı yolunu ele alır: sorgunun aramadan önce nasıl yeniden yazıldığını, approximate bir index'in her şeyi taramadan yakın komşuları nasıl bulduğunu, bu index'in hangi veritabanında yaşadığını, lexical ve dense retrieval'ın nasıl birleştirildiğini ve bir reranker'ın context window'a neyin geçeceğine nasıl karar verdiğini. Bütün yolun hizmet ettiği büyüklük kesme noktasındaki recall'dur: bir yanıtın kanıtının, modelin gerçekten okuduğu birkaç chunk arasında bulunma olasılığı.
+
+Bölüm boyunca süren gerilim şudur: her aşama yalnızca kendinden önceki aşamanın sağladığı kanıtı kaybedebilir ve bu kaybın bir kısmını geri kazanan her aşama gecikme, para ya da yeni bir hata yüzeyi olarak bedel ödetir. Daha geniş bir index araması recall'u ve kuyruk gecikmesini birlikte artırır; ikinci bir retrieval kolu embedding'lerin bulanıklaştırdığı tanımlayıcıları yakalar ve tutarlı tutulması gereken bir index daha ekler; daha derin bir reranking geçişi kritik yola aday başına bir model forward pass'i ekler; bir query rewrite bir takip sorusunu düzeltir ve retrieval'ın önüne üretilmiş bir artefakt koyar. Bu aşamaların hiçbiri relevance'ı kendi sözleşmesinin ötesine taşımaz ve çoğu geçerli ama daha kötü bir liste döndürerek bozulur. Bu yüzden dört sayfa da aynı disipline varır: her aşamayı kendi referansıyla ölçmek, orijinal sinyali bir fallback olarak erişilebilir tutmak ve her bozulmuş durumu görünür kılmak.
+
+Ürünler, varsayılanlar ve makaleler konu sayfalarında Aralık 2026'da doğrulanmış tarihli örnekler olarak geçer; tasarımlar Aralık 2026 itibarıyla geçerlidir ve oradaki her sayı ya kaynaklıdır ya da açıklayıcı (illustrative) olarak etiketlenmiştir.
+
+## Dört Konu Birbirine Nasıl Bağlıdır
+
+Sayfalar isteği izler: dönüşüm neyin aranacağına karar verir, index ve store dense kolun neyi bulabileceğine ve bunun ne kadar güncel olduğuna karar verir, hybrid search lexical kolu ekleyip iki kolu birleştirir, reranking ise neyin saklanacağına karar verir.
+
+```mermaid
+flowchart LR
+    U["User message and history"] --> QT["Query transformation"]
+    QT -->|"search queries plus original"| LEX["Lexical leg: BM25"]
+    QT -->|"search queries plus original"| DEN["Dense leg: ANN search"]
+    VI["Vector index fundamentals"] -->|"recall against exact search"| DEN
+    VS["Vector store choice"] -->|"hosts the index, filters, write visibility"| DEN
+    VS -.->|"may host both legs"| LEX
+    LEX --> FU["Fusion"]
+    DEN --> FU
+    FU -->|"bounded candidate prefix"| RR["Reranking"]
+    RR --> CUT["Cut-off and compression"]
+    CUT --> CTX["Context assembly"]
+    CTX --> DIAG["RAG failure diagnosis"]
+    DIAG -.->|"index loss, leg loss, rerank loss, query loss"| QT
+```
+*Bölümün dört konusu arasındaki bağımlılıklar, istek yolu boyunca. İki koldan kesme noktasına kadar her şeyin sahibi hybrid search ve reranking sayfasıdır; teşhisten başa dönen noktalı kenar, bir yanıtta bulunan ıskanın tek bir aşamaya nasıl atfedildiğini gösterir.*
+
+Bağımlılığın büyük kısmını bu yerleşimin iki özelliği taşır. Dense kol aynı anda iki sayfaya bağlıdır: index sayfası bir sorgunun tam komşu kümesinin ne kadarını geri kazandığına, store sayfası ise bir filtrenin aramayla birlikte mi yoksa aramadan sonra mı uygulandığına ve bir chunk'ın yazıldıktan ne kadar sonra görünür olduğuna karar verir; dolayısıyla bu koldaki bir ıska ikisinden birine ait olabilir. Ayrıca fusion'dan sonraki her ok daraltır: reranker, fusion listesinin yalnızca kendisine verilen önekini okur, kesme noktası da rerank edilmiş adayların yalnızca birkaçını saklar. Her devir teslimin derinliğinin bir motor varsayılanı değil, bir tasarım parametresi olmasının nedeni budur.
+
+## Konular
+
+[Vector Index Temelleri: HNSW, IVF ve Quantization](/ai-systems-architecture/tr/retrieval/search-ranking/vector-indexes/), bir approximate nearest neighbor (ANN) index'inin corpus'un büyük kısmını nasıl atladığını ve bunu yaparken neyi kaybettiğini yanıtlar. Graph ve partition index'lerini, rescoring ile quantization'ı, recall'u, gecikmeyi ve belleği hareket ettiren parametreleri ve index recall'unun exact search'e karşı ölçülmesini ele alır. Önemlidir, çünkü index retrieval recall çarpımının ilk çarpanıdır ve en sık varsayılanlarında bırakılan odur; ayrıca bir index kaybı, exact search karşılaştırması onları ayırana kadar tıpatıp bir relevance sorunu gibi görünür.
+
+[Vector Store Seçimi: pgvector ve Dedicated Veritabanları](/ai-systems-architecture/tr/retrieval/search-ranking/vector-stores/), embedding'lerin kayıt sistemine göre nerede yaşaması gerektiğini yanıtlar. Bir PostgreSQL eklentisini, vector alanlı arama motorlarını, dedicated vector veritabanı cluster'larını ve serverless ya da object storage servislerini yazma yolu, görünürlük, ölçekleme duvarı ve maliyet modeli açısından karşılaştırır. Önemlidir, çünkü aynı index'i aynı parametrelerle çalıştıran iki store benzer sonuçlar döndürür; gerçekten farklılaşan özellikler, yani transactional bağ, senkronizasyon pipeline'ları, silmelerin ele alınışı ve trafikle değil veriyle büyüyen bir fatura, ancak sistem bir süre production'da çalıştıktan sonra ortaya çıkar.
+
+[Hybrid Search ve Reranking](/ai-systems-architecture/tr/retrieval/search-ranking/hybrid-search-reranking/), lexical ve dense retrieval'ın tek bir aday listesinde nasıl birleştirileceğini ve bir reranker'ın bu adaylardan kaçını okuması gerektiğini yanıtlar. BM25'i ve analyzer'ını, sıra tabanlı ve skor tabanlı fusion'ı ve motorların bunları nasıl uyguladığını, reranker mimarilerini, reranking derinliğini ve kesme noktasını ele alır. Önemlidir, çünkü her tekil retriever'ın kurumsal sorularda sık görülen bir kör noktası vardır ve derinlikteki recall ile son k'daki isabet oranı arasındaki fark, çoğu pipeline'daki en büyük geri kazanılabilir kayıptır.
+
+[Query Dönüşümü: Rewriting, Decomposition ve HyDE](/ai-systems-architecture/tr/retrieval/search-ranking/query-transformation/), kullanıcının yazdığı metnin aramadan önce ne zaman yeniden yazılması gerektiğini ve bu yeniden yazımın nasıl sadık tutulacağını yanıtlar. Konuşmayı tek başına anlamlı bir sorguya indirgemeyi (conversational condensing), multi-query rewriting'i, hypothetical document embeddings'i (HyDE), decomposition'ı ve bunları çevreleyen kapıyı ve koruma kontrolünü ele alır. Önemlidir, çünkü bazı ıskalara sorgunun kendisi yol açar ve bunları hiçbir index ya da ranker düzeltemez; ayrıca bir rewriter, hataları akıcı sorgular, kendinden emin retrieval ve yanlış yanıtlar üreten ikinci bir olasılıksal bileşendir.
+
+| Konu | Yanıtladığı soru | Ne zaman açılmalı |
+|---|---|---|
+| Vector Index Temelleri | Bir ANN index'i yakın komşuları nasıl bulur ve hız ile bellek için ne kadar recall'dan vazgeçer? | Yeni bir corpus için bellek boyutlandırılırken; model değişmeden recall düştüğünde; filtreli sorgular çok az sonuç döndürdüğünde; silmeler ya da eklemeler kaliteyi zamanla bozduğunda |
+| Vector Store Seçimi | Embedding'ler mevcut veritabanında mı yoksa dedicated bir motorda mı yaşamalı ve her birini işletmek neye mal olur? | Yeni bir retrieval sistemine başlanırken; veritabanı bir ölçekleme ya da çekişme duvarına dayandığında; silinmiş dokümanlar görünmeye devam ettiğinde; kullanıma dayalı fatura trafikten hızlı büyüdüğünde |
+| Hybrid Search ve Reranking | Lexical ve dense sonuçlar nasıl birleştirilir ve reranker ne kadar derin okumalı? | Sorgular kod, tanımlayıcı ya da mevzuat atıfları içerdiğinde; doğru chunk getirilip saklanmadığında; bir sürümden sonra reranker gecikmesi ya da skor eşiği değiştiğinde |
+| Query Dönüşümü | Hangi sorgular aramadan önce yeniden yazılmalı, parçalanmalı ya da genişletilmeli ve niyet nasıl korunur? | Takip soruları başarısız olduğunda; karşılaştırmalar bir tarafı eksik döndüğünde; kullanıcılar ve dokümanlar farklı kelime dağarcığı kullandığında; bir rewriter modeli değiştiğinde |
+
+## Tek Bir Recall Bütçesi, Kaybedilecek Dört Yer
+
+Birlikte okunduğunda sayfalar, [RAG Mimari Desenleri](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-patterns/) sayfasındaki recall sınırının ifade ettiği gibi, kayıpları çarpılarak biriken aşamalara harcanan tek bir recall bütçesini anlatır. Bölümü bir arada tutan şey, her aşamanın karşısında ölçülebileceği kendi referansının olmasıdır: aşamanın kendi başarı sinyaline bağlı olmayan bir referans.
+
+```mermaid
+flowchart TD
+    Q["Query stage"] -->|"ablation: transform on vs off, preservation rate"| QM["Did the rewrite keep intent and add recall?"]
+    I["Index stage"] -->|"exact scan over same vectors and filters"| IM["Recall at depth per filter band"]
+    S["Store stage"] -->|"marker write polled until visible"| SM["Write-to-visible lag, orphan count"]
+    L["Leg stage"] -->|"per-leg results and unique contribution"| LM["Is each leg still adding evidence?"]
+    R["Rerank stage"] -->|"recall at depth vs hit rate at final k"| RM["Gap the reranker closes or leaves"]
+    QM --> G["Golden-set recall and hit rate, by slice"]
+    IM --> G
+    SM --> G
+    LM --> G
+    RM --> G
+```
+*Bölümün her aşaması ve karşısında ölçüldüğü referans. Aşama referansları bir regresyonun yerini belirler; sorgu türüne ve filtre seçiciliğine göre ayrıştırılmış golden set ise regresyonun kullanıcılara ulaşıp ulaşmadığını söyler.*
+
+İlk ortak sonuç, bir regresyonun ancak her aşama ayrı ölçüldüğünde bir aşamaya atfedilebilmesidir. Bir kol boşaldığında, bir filtre bandı komşularının çoğunu kaybettiğinde ya da bir dil lexical eşleşmelerini yitirdiğinde genel recall rakamı pek kıpırdamaz, çünkü diğer kollar ve dilimler ortalamayı emer. Bu yüzden sayfalar iki alışkanlıkta buluşur: her aşama için ucuz ve etiket gerektirmeyen bir referans tutmak (index için exact search, store için işaretleyici kayıtlar, hybrid retrieval için kol başına özgün katkı, reranker için derinlikteki recall farkı, rewrite'lar için koruma oranı) ve golden set sonuçlarını hiçbir zaman yalnızca ortalama olarak değil, dilim bazında raporlamak. Atıf prosedürü [RAG Hatalarını Teşhis Etmek](/ai-systems-architecture/tr/retrieval/rag-architecture/rag-failure-diagnosis/) sayfasındadır; metrikler [Metrik Tasarımı: Görev Metrikleri ve RAG Metrikleri](/ai-systems-architecture/tr/evaluation/measuring-quality/metric-design/) sayfasında tanımlanır; etiketli set'ler ise [Golden Dataset Tasarımı ve Bakımı](/ai-systems-architecture/tr/evaluation/measuring-quality/golden-datasets/) sayfasındaki gibi kurulur.
+
+İkincisi, aşamaların başarılı görünerek bozulması ve kimse izlemediğinde zarif bozulmalarının (graceful degradation) bir tehlikeye dönüşmesidir. Tek bir partition'ı tarayan bir IVF index'i eksiksiz bir sonuç listesi döndürür. Küçük bir motor varsayılanında bırakılmış bir fusion penceresi, reranker'a az sayıda farklı aday verir. Süresini aşan bir reranker fusion sırasına, timeout'a düşen bir rewriter ise orijinal sorguya geri döner; ikisi de [Zaman Aşımları](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/timeouts/) ve [Fallback Stratejileri](https://gorkemsari.github.io/distributed-systems/tr/resilience/protection-patterns/fallback-strategies/) sayfalarındaki koruma desenleri üzerine kurulmuş doğru tasarımlardır ve ikisi de her erişilebilirlik dashboard'u yeşil kalırken kesme noktasındaki recall'u düşürür. Sayfalar, [Fallback Zincirleri ve Graceful Degradation](/ai-systems-architecture/tr/reliability/provider-failures/fallback-degradation/) ile uyumlu olarak, bozulmuş durumun her isteğin trace'inde yer almasını, oranının bir alarma bağlanmasını ve bu durumda üretilen yanıtların yeniden değerlendirmeye uygun olmasını şart koşar.
+
+Üçüncüsü, ayarlanmış her değerin başka bir şeyin bir sürümüne ait olmasıdır. Index parametreleri bir veri dağılımına ve bir embedding nesline göre ayarlanır; bir blend ağırlığı ve bir reranker skor eşiği belirli bir model çiftine göre ayarlanır ve ikisinden biri değiştiğinde anlamını yitirir; bir analyzer index ve sorgu anında aynı olmalıdır; bir rewriter'ın davranışı tek bir model snapshot'ına ve tek bir prompt sürümüne aittir ve bir sağlayıcı alias'ı onu bir sürüm çıkmadan değiştirebilir. Bu yüzden bir model, analyzer ya da chunking değişikliği, başka bir ekip tarafından yapılmış olsa bile, bu bölüm için de bir yeniden ayarlama olayıdır.
+
+Dördüncüsü, istek yolunun kendi saldırı ve veri yüzeylerinin olmasıdır. Bir yetkilendirme filtresi her kolda ve her alt sorguda uygulanmalıdır, çünkü yalnızca dense kolda bulunan bir filtre lexical kolu onun etrafından dolanan bir yola dönüştürür; seçici bir yetki koşulunu aramadan sonra filtrelemek de bir recall hatasını bir güvenlik hatasına çevirir. Model [Retrieval'da Yetkilendirme ve Tenant İzolasyonu](/ai-systems-architecture/tr/retrieval/rag-architecture/retrieval-authorization/) sayfasındadır. BM25 yerleştirilmiş nadir bir terimi ödüllendirir; bir LLM reranker'ı ya da rewriter ise talimatları neyin sıralanacağını ya da aranacağını yönlendirebilen güvenilmeyen metni okur. Bu yollar [Memory ve Retrieval Zehirlenmesi](/ai-systems-architecture/tr/security/threats/poisoning/) ve [Prompt Injection: Doğrudan ve Dolaylı](/ai-systems-architecture/tr/security/threats/prompt-injection/) sayfalarında ele alınır. Hosted bir reranker sorgu başına generator'dan daha fazla corpus içeriği alır, hosted bir rewriter ise konuşmayı alır; dolayısıyla ikisi de generation ile aynı veri yerleşimi (residency) ve loglama koşullarına tabidir.
+
+## Önerilen Okuma Sırası
+
+Önce index sayfasını okuyun, çünkü sonraki her sayfanın yeniden kullandığı ölçüm olan exact search'e karşı recall'u tanımlar ve filtre ile silme davranışı, store sayfasının ürünler arasında karşılaştırdığı şeydir. Store sayfasını ikinci okuyun: index'i veri olarak alır ve etrafındaki yazma yoluna, görünürlüğe ve maliyete karar verir; bu da dense kolun neyi vaat edebileceğini belirler. Hybrid search ve reranking'i üçüncü okuyun, çünkü çalışan bir dense kolu varsayar ve üstüne lexical kolu, fusion'ı ve reranker'ı ekler. Query dönüşümünü en son okuyun, çünkü yukarıdakilerin hepsinin girdisini değiştirir ve ancak kollar, fusion ve reranker ölçüldükten sonra kalan ıskalar için gerekçelendirilebilir.
+
+İki kısayol makuldür. Yanıtları tanımlayıcıları, kodları ya da tam adları ıskalayan bir ekip hybrid search ile; asistanı ilk soruları iyi, takip sorularını kötü yanıtlayan bir ekip ise query dönüşümü ile başlayabilir.
+
+## Ön Koşullar ve Bölümün Yönlendirdiği Yerler
+
+Bölüm, [RAG Mimarisi](/ai-systems-architecture/tr/retrieval/rag-architecture/) bölümünde verilen kararları, özellikle corpus için doğru biçimin retrieval olduğunu ve hangi kanıt yoluna hizmet ettiğini, ve [Ingestion ve Indexing](/ai-systems-architecture/tr/retrieval/ingestion-indexing/) bölümünde kurulan index'i varsayar: bu bölümün üzerinde arama yaptığı chunk sınırlarını, embedding uzay kimliğini ve güncellik sözleşmesini. Dağıtık sistemler tarafında store sayfası, türetilmiş bir vector store'u kayıt sistemiyle uyumlu tutmak için [Outbox Deseni: Atomik DB Yazımı + Mesaj Yayımlama](https://gorkemsari.github.io/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/) sayfasının üzerine kurulur.
+
+Sıralamadan sonra saklanan chunk'lar bir token bütçesi altında prompt'a yerleştirilir; bu [Context Window Ekonomisi: Bütçe, Önceliklendirme ve Lost-in-the-Middle](/ai-systems-architecture/tr/context-engineering/context-design/context-window-economics/) sayfasının konusudur. İddiaları da [Grounding ve Kaynak Gösterme](/ai-systems-architecture/tr/retrieval/rag-architecture/grounding-citation/) sayfasındaki gibi kaynaklara bağlanır. Benzer sorgular için önceki sonuçları yeniden kullanmak, kendine özgü doğruluk riskleri taşıyan [Semantic Caching](/ai-systems-architecture/tr/platform/ai-gateway/semantic-caching/) sayfasının konusudur. Bölümün seçimlerinin eksiksiz bir birleşimi ise [Referans Mimari: Kurumsal RAG Asistanı](/ai-systems-architecture/tr/reference/reference-architectures/enterprise-rag/) sayfasındadır.

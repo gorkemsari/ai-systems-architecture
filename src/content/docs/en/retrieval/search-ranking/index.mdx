@@ -1,3 +1,91 @@
 ---
 title: Search and Ranking
+description: How ANN indexes, vector stores, hybrid lexical and dense retrieval, reranking, and query rewriting decide which chunks reach the context window.
+lastUpdated: 2027-01-01
 ---
+
+Once the index exists, a retrieval system answers one question per request: which handful of chunks, out of millions, reaches the generator. This chapter covers the request-time path that answers it, from the text the user typed to a ranked, cut-off list of candidates: how the query is rewritten before search, how an approximate index finds near neighbors without scanning everything, which database that index lives in, how lexical and dense retrieval are combined, and how a reranker decides what survives into the context window. The quantity that the whole path serves is recall at the cut-off, the chance that the evidence for an answer is among the few chunks the model actually reads.
+
+The tension that runs through the chapter is that every stage can only lose evidence the stage before it provided, and every stage that recovers some of that loss costs latency, money, or a new failure surface. A wider index search raises recall and tail latency together; a second retrieval leg catches the identifiers that embeddings blur and adds an index to keep consistent; a deeper reranking pass adds a model forward pass per candidate on the critical path; a query rewrite fixes a follow-up and puts a generated artifact in front of retrieval. None of these stages improves relevance beyond its own contract, and most of them fail by returning a valid but worse list, so the four pages reach the same discipline: measure each stage against its own reference, keep the original signal available as a fallback, and make every degraded state visible.
+
+Products, defaults, and papers appear in the topic pages as dated examples verified in December 2026; the designs hold as of December 2026, and every number there is sourced or labeled as illustrative.
+
+## How the Four Topics Depend on Each Other
+
+The pages follow the request: transformation decides what is searched, the index and the store decide what the dense leg can find and how fresh it is, hybrid search adds the lexical leg and merges both, and reranking decides what is kept.
+
+```mermaid
+flowchart LR
+    U["User message and history"] --> QT["Query transformation"]
+    QT -->|"search queries plus original"| LEX["Lexical leg: BM25"]
+    QT -->|"search queries plus original"| DEN["Dense leg: ANN search"]
+    VI["Vector index fundamentals"] -->|"recall against exact search"| DEN
+    VS["Vector store choice"] -->|"hosts the index, filters, write visibility"| DEN
+    VS -.->|"may host both legs"| LEX
+    LEX --> FU["Fusion"]
+    DEN --> FU
+    FU -->|"bounded candidate prefix"| RR["Reranking"]
+    RR --> CUT["Cut-off and compression"]
+    CUT --> CTX["Context assembly"]
+    CTX --> DIAG["RAG failure diagnosis"]
+    DIAG -.->|"index loss, leg loss, rerank loss, query loss"| QT
+```
+*Dependencies between the chapter's four topics along the request path. The hybrid search and reranking page owns everything from the two legs to the cut-off; the dotted edge from diagnosis back to the start is how a miss found in an answer is attributed to one stage.*
+
+Two features of the layout carry most of the coupling. The dense leg depends on two pages at once: the index page decides how much of the exact neighbor set a query recovers, and the store page decides whether a filter is applied during or after the search and how long after a write a chunk becomes visible, so a miss in that leg can belong to either. And every arrow after fusion narrows: the reranker reads only the prefix of the fused list it is given, and the cut-off keeps only a few of the reranked candidates, which is why the depth of each handoff is a design parameter and not an engine default.
+
+## The Topics
+
+[Vector Index Fundamentals: HNSW, IVF, and Quantization](/ai-systems-architecture/en/retrieval/search-ranking/vector-indexes/) answers how an approximate nearest neighbor (ANN) index skips most of the corpus and what it loses by doing so. It covers graph and partition indexes, quantization with rescoring, the parameters that move recall, latency, and memory, and the measurement of index recall against exact search. It matters because the index is the first factor in the retrieval recall product and the one most often left at its defaults, and because an index loss looks exactly like a relevance problem until the exact-search comparison separates them.
+
+[Choosing a Vector Store: pgvector vs. Dedicated Databases](/ai-systems-architecture/en/retrieval/search-ranking/vector-stores/) answers where the embeddings should live relative to the system of record. It compares a PostgreSQL extension, search engines with vector fields, dedicated vector database clusters, and serverless or object-storage services by write path, visibility, scaling wall, and cost model. It matters because two stores running the same index at the same parameters return similar results, while the properties that actually differ, transactional coupling, sync pipelines, delete handling, and a bill that grows with data rather than traffic, surface only after the system has been in production for a while.
+
+[Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/) answers how to combine lexical and dense retrieval into one candidate list and how many of those candidates a reranker should read. It covers BM25 and its analyzer, rank-based and score-based fusion and how engines implement them, reranker architectures, the reranking depth, and the cut-off. It matters because each single retriever has a blind spot that is common in enterprise questions, and because the gap between recall at depth and the hit rate at the final k is the largest recoverable loss in most pipelines.
+
+[Query Transformation: Rewriting, Decomposition, and HyDE](/ai-systems-architecture/en/retrieval/search-ranking/query-transformation/) answers when the text the user typed should be rewritten before search, and how to keep the rewrite faithful. It covers conversational condensing, multi-query rewriting, hypothetical document embeddings (HyDE), decomposition, and the gate and preservation check around them. It matters because some misses are caused by the query itself, which no index or ranker can fix, and because a rewriter is a second probabilistic component whose errors produce fluent queries, confident retrieval, and wrong answers.
+
+| Topic | Question it answers | Open it when |
+|---|---|---|
+| Vector Index Fundamentals | How does an ANN index find near neighbors, and how much recall does it trade for speed and memory? | Sizing memory for a new corpus; recall drops with no model change; filtered queries return too few results; deletes or inserts degrade quality over time |
+| Choosing a Vector Store | Should embeddings live in the existing database or in a dedicated engine, and what does each cost to run? | Starting a new retrieval system; the database hits a scaling or contention wall; deleted documents keep appearing; a usage-based bill grows faster than traffic |
+| Hybrid Search and Reranking | How are lexical and dense results merged, and how deep should the reranker read? | Queries contain codes, identifiers, or legal references; the right chunk is retrieved but not kept; reranker latency or a score floor changes after a release |
+| Query Transformation | Which queries should be rewritten, decomposed, or expanded before search, and how is intent preserved? | Follow-up questions fail; comparisons come back with one side missing; users and documents use different vocabulary; a rewriter model changes |
+
+## One Recall Budget, Four Places to Lose It
+
+Read together, the pages describe a single recall budget spent across stages whose losses multiply, as the recall bound in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) states. What holds the chapter together is that each stage has its own reference to measure against, one that does not depend on the stage's own success signal.
+
+```mermaid
+flowchart TD
+    Q["Query stage"] -->|"ablation: transform on vs off, preservation rate"| QM["Did the rewrite keep intent and add recall?"]
+    I["Index stage"] -->|"exact scan over same vectors and filters"| IM["Recall at depth per filter band"]
+    S["Store stage"] -->|"marker write polled until visible"| SM["Write-to-visible lag, orphan count"]
+    L["Leg stage"] -->|"per-leg results and unique contribution"| LM["Is each leg still adding evidence?"]
+    R["Rerank stage"] -->|"recall at depth vs hit rate at final k"| RM["Gap the reranker closes or leaves"]
+    QM --> G["Golden-set recall and hit rate, by slice"]
+    IM --> G
+    SM --> G
+    LM --> G
+    RM --> G
+```
+*Each stage of the chapter with the reference it is measured against. The stage references localize a regression; the golden set, segmented by query type and filter selectivity, tells whether it reached users.*
+
+The first shared conclusion is that a regression is attributable only when every stage is measured separately. A global recall figure moves little when one leg goes empty, one filter band loses most of its neighbors, or one language loses its lexical matches, because the other legs and slices absorb the average. The pages therefore converge on two habits: keep a cheap, label-free reference per stage (exact search for the index, marker records for the store, per-leg unique contribution for hybrid retrieval, the recall-at-depth gap for the reranker, a preservation rate for rewrites), and report golden-set results by slice, never only as an average. The attribution procedure is [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/), the metrics are defined in [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/), and the labeled sets are built as in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/).
+
+The second is that the stages fail by succeeding, and their graceful degradation is a hazard when nobody watches it. An IVF index probing one partition returns a full result list. A fusion window left at a small engine default hands the reranker few distinct candidates. A reranker that misses its deadline falls back to the fused order, and a rewriter that times out falls back to the original query; both are correct designs, built on the protection patterns in [Timeouts](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/timeouts/) and [Fallback Strategies](https://gorkemsari.github.io/distributed-systems/en/resilience/protection-patterns/fallback-strategies/), and both lower recall at the cut-off while every availability dashboard stays green. The pages require the degraded state in each request's trace, its rate on an alert, and answers produced in it to be eligible for re-evaluation, in line with [Fallback Chains and Graceful Degradation](/ai-systems-architecture/en/reliability/provider-failures/fallback-degradation/).
+
+The third is that every tuned value belongs to a version of something else. Index parameters are tuned for a data distribution and an embedding generation; a blend weight and a reranker score floor are tuned for a specific pair of models and stop meaning anything when either changes; an analyzer must match between index and query time; a rewriter's behavior belongs to one model snapshot and one prompt version, and a provider alias can move it without a release. A model, analyzer, or chunking change is therefore also a re-tuning event for this chapter, even when another team made it.
+
+The fourth is that the request path has its own attack and data surfaces. An authorization filter must be applied in every leg and every sub-query, because a filter present only in the dense leg turns the lexical leg into a path around it, and post-filtering a selective permission predicate turns a recall bug into a security one; the model is in [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/). BM25 rewards a planted rare term, and an LLM reranker or rewriter reads untrusted text whose instructions can steer what is ranked or searched, the routes covered in [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/) and [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/). A hosted reranker receives more of the corpus per query than the generator does, and a hosted rewriter receives the conversation, so both fall under the same residency and logging terms as generation.
+
+## Suggested Reading Order
+
+Read the index page first, because it defines recall against exact search, the measurement every later page reuses, and because its filter and delete behavior is what the store page compares across products. Read the store page second: it takes the index as given and decides the write path, visibility, and cost around it, which sets what the dense leg can promise. Read hybrid search and reranking third, because it assumes a working dense leg and adds the lexical leg, fusion, and the reranker on top. Read query transformation last, because it changes the input to all of the above and is justified only for misses that remain after the legs, fusion, and reranker have been measured.
+
+Two shortcuts are reasonable. A team whose answers miss identifiers, codes, or exact names can start with hybrid search; a team whose assistant answers first questions well and follow-ups poorly can start with query transformation.
+
+## Prerequisites and Where the Chapter Leads
+
+The chapter assumes the decisions in [RAG Architecture](/ai-systems-architecture/en/retrieval/rag-architecture/), in particular that retrieval is the right shape for the corpus and which evidence path it serves, and the index built in [Ingestion and Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/): the chunk boundaries, the embedding space identity, and the freshness contract that this chapter searches over. On the distributed-systems side, the store page builds on [The Outbox Pattern: Atomic DB Write + Message Publishing](https://gorkemsari.github.io/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/) for keeping a derived vector store in step with the system of record.
+
+After ranking, the kept chunks are placed into the prompt under a token budget, which is [Context Window Economics: Budgets, Priorities, and Lost-in-the-Middle](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), and their claims are tied to sources as in [Grounding and Citation](/ai-systems-architecture/en/retrieval/rag-architecture/grounding-citation/). Reusing earlier results for similar queries is [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/), which carries its own correctness risks. A complete assembly of the chapter's choices is in [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).
