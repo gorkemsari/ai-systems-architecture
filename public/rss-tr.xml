@@ -6,7 +6,14 @@
     <atom:link href="https://gorkemsari.github.io/ai-systems-architecture/rss-tr.xml" rel="self" type="application/rss+xml"/>
     <description>AI Systems Architecture Handbook&#x27;un yeni ve yeniden yazılan sayfaları.</description>
     <language>tr</language>
-    <lastBuildDate>Fri, 01 Jan 2027 06:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Sat, 02 Jan 2027 06:00:00 +0000</lastBuildDate>
+    <item>
+      <title>Retrieval &amp; Bilgi Mimarisi</title>
+      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/</link>
+      <guid isPermaLink="false">retrieval#2027-01-02</guid>
+      <pubDate>Sat, 02 Jan 2027 06:00:00 +0000</pubDate>
+      <description>Dokümanların versiyonlu, yetki taşıyan index&#x27;lere dönüşümü ve her isteğin cevabın dayandığı kanıtı nasıl bulup sıraladığı, yetkilendirdiği ve kaynak gösterdiği.</description>
+    </item>
     <item>
       <title>Arama ve Sıralama</title>
       <link>https://gorkemsari.github.io/ai-systems-architecture/tr/retrieval/search-ranking/</link>
@@ -349,13 +356,6 @@
       <guid isPermaLink="false">foundations/ai-component-model/deterministic-vs-probabilistic#2026-11-11</guid>
       <pubDate>Wed, 11 Nov 2026 06:00:00 +0000</pubDate>
       <description>Bir bileşen hesaplanmış bir sonuç yerine bir dağılımdan örnek döndürdüğünde sözleşme, retry, cache, test, versiyonlama ve denetimin nasıl değiştiği.</description>
-    </item>
-    <item>
-      <title>Tool Call Idempotency, Retry ve Compensation</title>
-      <link>https://gorkemsari.github.io/ai-systems-architecture/tr/agents/reliable-execution/idempotency-compensation/</link>
-      <guid isPermaLink="false">agents/reliable-execution/idempotency-compensation#2026-11-10</guid>
-      <pubDate>Tue, 10 Nov 2026 06:00:00 +0000</pubDate>
-      <description>Agent&#x27;lar retry ve yeniden planlama yoluyla yan etkileri nasıl çoğaltır, idempotency key niyetten nasıl türetilir, yarım kalan plan nasıl geri alınır.</description>
     </item>
   </channel>
 </rss>

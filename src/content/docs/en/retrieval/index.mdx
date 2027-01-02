@@ -1,3 +1,91 @@
 ---
 title: Retrieval & Knowledge Architecture
+description: How documents become versioned, permission-carrying indexes, and how each request finds, ranks, authorizes, and cites the evidence an answer rests on.
+lastUpdated: 2027-01-02
 ---
+
+Retrieval and knowledge architecture is the part of an LLM system that decides what evidence a model sees when the answer is not in its weights or in the prompt. It has two halves that run on different clocks. Offline, source files are parsed, cut into chunks, embedded, and written into an index that has to keep agreeing with its sources as they change. Online, each request rewrites its query, searches that index with the caller's permissions, fuses and reranks the candidates, places a few of them in the context window, and ties the answer's claims back to them. This part covers both halves and the architecture that joins them.
+
+The tension that runs through the part is that answer quality is capped by evidence the generator never sees, while every mechanism that raises that cap adds a stage that can lose evidence silently. A layout-aware parser, a larger embedding model, a second retrieval leg, a deeper reranker, a query rewriter, and a corrective loop each recover misses. Each also adds a version that other stages depend on, a latency or cost line, and a new way to return a well-formed result that is worse than before. The part's answer, reached independently in all three chapters, is to treat every stage output as a versioned artifact with a recorded identity, measure each stage against its own reference rather than against the final score, and enforce permissions, freshness, and citation validity in deterministic code at the boundaries of the model, never inside a prompt.
+
+The part sits fourth in the handbook because it fills a budget the previous part defines and produces the evidence the following parts consume. Context Engineering sets how many tokens of evidence a route can afford and where they sit; this part decides which tokens those are. Agents reuse retrieval as a tool, evaluation measures it, security treats it as an injection and leakage channel, and data governance extends its deletion and lineage rules to every derived store. Products, defaults, papers, and prices appear in the topic pages as dated examples verified in December 2026; the designs hold as of December 2026.
+
+## Where the Part Sits in the Handbook
+
+The part has three chapters. The first decides how the evidence path is assembled and governed; the second builds the index offline; the third searches it at request time.
+
+```mermaid
+flowchart LR
+    MS["II Model strategy: is RAG the right lever"] --> RA
+    CE["III Context engineering: evidence budget, long context vs retrieval"] --> RA
+    DS["DS Handbook: CDC, outbox, identity, tracing"] -.-> II
+    RA["4.1 RAG architecture"] -->|"stages, ACL model, evidence record"| II["4.2 Ingestion and indexing"]
+    RA -->|"recall bound, filters inside search"| SR["4.3 Search and ranking"]
+    II -->|"chunks, space identity, live versions"| SR
+    SR -->|"ranked, cut-off evidence"| RA
+    RA -->|"retrieval as a tool"| AG["V Agents"]
+    RA -->|"per-stage recall, faithfulness"| EV["VI Evaluation"]
+    II -->|"untrusted content, poisoning"| SEC["VII Security"]
+    SR -->|"similar-query reuse"| PL["X Platform: semantic cache"]
+    II -->|"lineage and erasure"| DG["XIII Data governance"]
+```
+*The part's three chapters, what they assume from earlier parts and the companion handbook, and what they hand to later parts. Edge labels name what is passed; the edge from search back to RAG architecture closes the request path.*
+
+RAG Architecture comes first even though its pipeline runs on the other two chapters' components, because it fixes the constraints those components are built under: authorization filters that must run inside the search rather than after it, chunks that must carry stable span identifiers for citations, and an evidence record that both later chapters must write into. Ingestion and Indexing hands Search and Ranking a fixed object, the index generation, defined by its chunker, its embedding space identity, and the live version of each document. Search and Ranking returns the cut-off list that RAG Architecture places in context, grounds, and diagnoses. The edges leaving the part carry obligations: agents inherit the caps and abstention rules of the agentic pattern, evaluation inherits the per-stage metrics, security inherits every document an attacker can edit, and data governance inherits every store a deleted document's text survives in.
+
+## The Chapters
+
+[RAG Architecture](/ai-systems-architecture/en/retrieval/rag-architecture/) answers how the evidence path is wired and governed as a whole. It compares pipeline shapes from a fixed line to corrective loops, agentic search, and graph indexes, with the recall bound that relates retrieval to answer correctness; keeps every passage inside the caller's tenant and document permissions, including after revocation; binds each claim to a verifiable span of a specific source version; and traces a wrong answer back through the chain to the stage that lost the evidence. It matters because its decisions about what a model may control and what code must enforce cannot be added to a pipeline after it has been tuned.
+
+[Ingestion and Indexing](/ai-systems-architecture/en/retrieval/ingestion-indexing/) answers how source bytes become a searchable index that keeps agreeing with its sources. It covers parsing and OCR into a canonical document model, chunk boundaries, embedding model selection and the cost of replacing one, and freshness contracts with change detection, deletes, and per-document replacement. It matters because everything retrieval can return was decided here, and a flattened table, a boundary that splits an answer, or a lapsed change feed produces valid output that no search, reranker, or prompt downstream can repair.
+
+[Search and Ranking](/ai-systems-architecture/en/retrieval/search-ranking/) answers which handful of chunks, out of millions, reaches the generator on each request. It covers approximate nearest neighbor indexes and quantization, the choice of vector store, hybrid lexical and dense retrieval with fusion and reranking, and query rewriting, decomposition, and hypothetical document embeddings. It matters because recall at the final cut-off is spent across stages whose losses multiply, and most of those stages degrade by returning a full, plausible, worse list while every availability dashboard stays green.
+
+| Chapter | Question it answers | Open it when |
+|---|---|---|
+| RAG Architecture | Which pipeline shape does this route justify, how is every passage kept within the caller's permissions, how are claims tied to sources, and which stage lost a wrong answer? | Designing a new RAG route; indexing sources with per-document permissions; answers must be auditable; quality falls with no obvious cause |
+| Ingestion and Indexing | How does each file become clean, chunked, embedded, versioned index content, and how stale may it be? | Adding a source system; the corpus has scans, tables, or complex layouts; an embedding model is deprecated; deleted or withdrawn documents are still cited |
+| Search and Ranking | How does a request find, merge, rerank, and cut off candidates, and where is recall lost? | Sizing an index or choosing a store; queries contain codes or identifiers; the right chunk is retrieved but not kept; follow-up questions fail |
+
+## One Evidence Supply Chain
+
+Read across its three chapters, the part describes one supply chain: offline stages produce artifacts identified by what produced them, and online stages consume one generation of those artifacts and record which one they used.
+
+```mermaid
+flowchart TD
+    SRC["Source bytes and ACLs"] --> PARSE["Canonical document: pipeline version"]
+    PARSE --> CHUNK["Chunks: chunker version, span ids, ACL tokens"]
+    CHUNK --> VEC["Vectors: embedding space identity"]
+    VEC --> GEN["Index generation and live version per document"]
+    Q["Request: principal and query"] --> QT["Query transformation"]
+    QT --> SRCH["Filtered search: lexical and dense legs"]
+    GEN --> SRCH
+    SRCH --> RR["Fusion, rerank, cut-off"]
+    RR --> CTX["Context with span ids"]
+    CTX --> ANS["Answer with verified citations"]
+    GEN --> REC["Evidence record"]
+    SRCH --> REC
+    ANS --> REC
+    REC --> DIAG["Diagnosis and evaluation"]
+```
+*The part as one supply chain. The upper chain is built offline and the lower one runs per request; both meet at the index generation, and both write the evidence record that diagnosis and audit read.*
+
+The first conclusion the diagram makes visible is that recall is a product of stage survival rates, and each factor has its own owner. A passage must survive extraction and chunking, be embedded near its queries, be found by the approximate index under the caller's filter, and survive fusion, reranking, and the cut-off. The recall bound in [RAG Architecture Patterns](/ai-systems-architecture/en/retrieval/rag-architecture/rag-patterns/) states why the generator cannot exceed that product, and every chapter therefore gives its stages a reference that does not depend on their own success signal: structural counts against the previous parse, boundary-cut rates, overlap at k against the old embedding generation, exact search over the same vectors and filters, per-leg unique contribution, and the gap between recall at depth and the hit rate at the final k. [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/) turns those references into an attribution of real failures, and [Metric Design: Task Metrics and RAG Metrics](/ai-systems-architecture/en/evaluation/measuring-quality/metric-design/) defines the metrics, reported by slice rather than as an average, because a loss confined to one source, language, or access cohort barely moves a corpus-wide figure.
+
+The second is that every tuned value in the part is bound to a version of something else. A chunk identifier depends on the document version and the chunker version; a vector is meaningless outside its space identity; index parameters are tuned for one data distribution and one embedding generation; a fusion weight or a reranker score floor belongs to a specific pair of models; a rewriter's behavior belongs to one model snapshot and prompt version. A change at any stage is therefore a re-run below its entry point and a re-tuning event for the online half, and the part keeps that cost bounded by storing each stage's output, switching index generations atomically in the blue/green shape described in [Blue/Green Deployment](https://gorkemsari.github.io/distributed-systems/en/deployment/deployment-patterns/blue-green-deployment/), and recording which generation served each answer.
+
+The third is that the guarantees the part can give are all enforced outside the model. Which passages a caller may see is decided by filters compiled from the authenticated principal, propagated as in [End-User Identity Propagation](https://gorkemsari.github.io/distributed-systems/en/security/authentication-authorization/identity-propagation/), and applied in every leg and every sub-query. Whether a citation points at a real supplied span is decided by resolving it; whether the span supports the claim can only be estimated by a verifier with a measured error rate. How many times an agentic loop searches is capped by configuration. A system prompt asking the model to respect permissions is not a control, because the model has no access to permission data and its compliance is probabilistic.
+
+The fourth is that derived data and removal are where the part's guarantees fail first. A deleted document leaves no file to detect; approximate indexes mark vectors rather than remove them, and embeddings can be inverted to recover much of their text; summaries, merged chunks, enrichment fields, graph communities, and answer caches outlive the source they came from and may combine sources with different access lists. The part's rule is the same in every chapter: a derived unit is readable only by someone who may read every source it came from, and a deletion is complete only when everything derived from the source has been invalidated or rebuilt. The offline path is also an input channel: every editable document reaches the enrichment model, the reranker, and the generator with the same standing as legitimate text.
+
+## Reading the Part
+
+Read the chapters in sidebar order. RAG Architecture comes first because it defines the stages, the recall bound, the authorization model, and the evidence record that the other two chapters are built to satisfy. Ingestion and Indexing comes second because it produces the index generation that search takes as given, and because its versioning and deletion rules bind the stores and indexes of the search chapter. Search and Ranking comes last because its stages are tuned against a fixed index and justified only by misses that remain once the offline path has been measured.
+
+Four entry points serve readers with a specific problem. A team whose RAG quality is falling for no known reason should start with [Diagnosing RAG Failures](/ai-systems-architecture/en/retrieval/rag-architecture/rag-failure-diagnosis/) and open the page that owns the stage it names. A team preparing an enterprise rollout over sources with document-level permissions should start with [Retrieval Authorization and Tenant Isolation](/ai-systems-architecture/en/retrieval/rag-architecture/retrieval-authorization/), because a source whose permissions cannot be mapped faithfully should not be indexed. A team facing a forced embedding model deprecation should start with [Embedding Model Selection and Re-Indexing Cost](/ai-systems-architecture/en/retrieval/ingestion-indexing/embedding-models/). A team whose answers miss product codes, identifiers, or legal references should start with [Hybrid Search and Reranking](/ai-systems-architecture/en/retrieval/search-ranking/hybrid-search-reranking/).
+
+## Prerequisites and Where the Ideas Are Applied
+
+Inside the handbook, the part assumes two decisions made earlier. [Prompting vs. RAG vs. Fine-Tuning: A Decision Framework](/ai-systems-architecture/en/model-strategy/lifecycle-and-adaptation/prompting-rag-finetuning/) decides whether retrieval is the right lever for a quality gap, and [Long Context vs. Retrieval: Quality, Cost, and Latency](/ai-systems-architecture/en/context-engineering/context-design/long-context-vs-retrieval/) decides whether a corpus is retrieved per query at all. How many retrieved tokens a route can afford and where they sit is set in [Context Window Economics](/ai-systems-architecture/en/context-engineering/context-design/context-window-economics/), and the rule that evidence enters the data layer and cannot raise its own authority comes from [Prompt Architecture](/ai-systems-architecture/en/context-engineering/context-design/prompt-architecture/). From the companion handbook, the offline half builds on [Change Data Capture (CDC)](https://gorkemsari.github.io/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) and [The Outbox Pattern](https://gorkemsari.github.io/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/) for keeping derived indexes in step with systems of record, and the evidence record travels on spans as in [Distributed Tracing](https://gorkemsari.github.io/distributed-systems/en/observability/logs-metrics-traces/distributed-tracing/).
+
+The next part, [Tool Use & Agent Architecture](/ai-systems-architecture/en/agents/), turns search into a tool an agent calls in a loop, with the caps described in [Agent Loop Patterns](/ai-systems-architecture/en/agents/agent-patterns/agent-loops/), and adds memory stores that inherit this part's permission and deletion rules in [Agent State and Memory Management](/ai-systems-architecture/en/agents/agent-patterns/state-and-memory/). [Evaluation & Quality Engineering](/ai-systems-architecture/en/evaluation/) builds the labeled questions every stage is measured against in [Designing and Maintaining Golden Datasets](/ai-systems-architecture/en/evaluation/measuring-quality/golden-datasets/). The threats carried by retrieved content are analyzed in [Prompt Injection: Direct and Indirect](/ai-systems-architecture/en/security/threats/prompt-injection/) and [Memory and Retrieval Poisoning](/ai-systems-architecture/en/security/threats/poisoning/), and personal data is handled before indexing as in [PII and Sensitive Data](/ai-systems-architecture/en/security/defenses/pii-handling/). Reusing answers for similar queries, with its own invalidation and permission risks, is [Semantic Caching](/ai-systems-architecture/en/platform/ai-gateway/semantic-caching/). Lineage and erasure across every derived store are in [Data Lineage and Provenance for AI Outputs](/ai-systems-architecture/en/data-governance/quality-provenance/lineage-provenance/) and [Retention and the Right to Erasure Across AI Stores](/ai-systems-architecture/en/data-governance/data-lifecycle/retention-erasure/), and a complete assembly of the part's choices is [Reference Architecture: Enterprise RAG Assistant](/ai-systems-architecture/en/reference/reference-architectures/enterprise-rag/).
